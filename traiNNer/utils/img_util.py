@@ -12,7 +12,7 @@ from torch import Tensor
 
 from traiNNer.utils.zip_util import (
     has_cached_or_existing_zip,
-    read_zip_bytes,
+    read_zip_member,
     split_zip_path,
 )
 
@@ -351,7 +351,7 @@ def vipsimfrombuffer(buf: bytes) -> pyvips.Image:
 def vipsimfrompath(path: str) -> pyvips.Image:
     split = split_zip_path(path)
     if split is not None and has_cached_or_existing_zip(split[0]):
-        return vipsimfrombuffer(read_zip_bytes(path))
+        return vipsimfrombuffer(read_zip_member(*split))
     img = pyvips.Image.new_from_file(path, access="sequential", fail=True)
     return _vips_to_srgb(img)
 

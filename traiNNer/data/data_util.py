@@ -1,4 +1,5 @@
 import posixpath
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from os import path as osp
 
@@ -6,10 +7,11 @@ import numpy as np
 
 from traiNNer.utils import get_root_logger, scandir
 from traiNNer.utils.zip_util import (
-    common_root_prefix,
+    is_role_wrapper,
     is_zip_archive,
     list_zip_members,
     make_zip_path,
+    wrapper_prefixes,
 )
 
 
@@ -21,14 +23,92 @@ def _join_root_and_rel(root: str, rel: str, is_zip: bool | None = None) -> str:
     return osp.join(root, rel)
 
 
-def _strip_prefix(name: str, prefix: str | None) -> str:
-    norm = name.replace("\\", "/")
-    if prefix and norm.startswith(prefix):
-        return norm[len(prefix) :]
-    return norm
+def strip_wrapper(names: list[str], prefix: str) -> list[tuple[str, str]]:
+    """Return ``(relative_name, raw_name)`` for each name under ``prefix``.
+
+    Relative names use ``/`` separators. Names outside ``prefix`` (stray files
+    at the archive root) are dropped.
+    """
+    if not prefix:
+        return [(name.replace("\\", "/"), name) for name in names]
+    plen = len(prefix)
+    return [(name[plen:], name) for name in names if name.startswith(prefix)]
 
 
-def check_missing_paths(missing_from_paths: set[str], key: str, folder: str) -> None:
+def select_wrapper_prefixes(
+    names: tuple[list[str], list[str]],
+    roots: tuple[str, str],
+    is_zip: tuple[bool, bool],
+    score: Callable[[str, str], tuple[bool, int]],
+) -> tuple[tuple[str, str], str]:
+    """Choose wrapper folders to strip from two datasets before pairing them.
+
+    ``score(prefix_a, prefix_b)`` returns ``(all_paired, pair_count)`` for names
+    with those prefixes stripped. Unstripped names are kept whenever they pair
+    completely. Otherwise only wrapper folders of zip archives that name the
+    archive or its HR/LR role (``hr.zip`` holding ``hr/``, ``lr/``, ``gt/``,
+    ...) are candidates, and stripping is used only if it pairs more files.
+    Folders such as ``scene1/`` vs ``scene2/`` are never stripped, so archives
+    holding different folders still fail to pair.
+
+    Returns the chosen ``(prefix_a, prefix_b)`` and a hint for error messages.
+    """
+    best = ("", "")
+    best_score = score(*best)
+    if best_score[0]:
+        return best, ""
+
+    options: list[list[str]] = []
+    blocked: list[str] = []
+    for side_names, root, side_is_zip in zip(names, roots, is_zip, strict=True):
+        side_options = [""]
+        if side_is_zip:
+            for prefix in wrapper_prefixes(side_names):
+                if is_role_wrapper(prefix, root):
+                    side_options.append(prefix)
+                else:
+                    blocked.append(f"'{prefix}' in {root}")
+        options.append(side_options)
+
+    candidates = sorted(
+        ((a, b) for a in options[0] for b in options[1] if a or b),
+        key=lambda c: c[0].count("/") + c[1].count("/"),
+    )
+    for candidate in candidates:
+        candidate_score = score(*candidate)
+        if candidate_score > best_score:
+            best, best_score = candidate, candidate_score
+
+    if best != ("", ""):
+        get_root_logger().info(
+            "Stripped wrapper folder(s) to pair %s with %s: %r from %s, %r from %s.",
+            roots[0],
+            roots[1],
+            best[0],
+            roots[0],
+            best[1],
+            roots[1],
+        )
+        return best, ""
+    if blocked:
+        return best, (
+            "\nWrapper folder(s) "
+            + ", ".join(blocked)
+            + " were not stripped, because only folders named like the archive or "
+            "an HR/LR role (hr, lr, gt, lq, x4, ...) are stripped automatically."
+        )
+    return best, ""
+
+
+def _templated_stem(stem: str, filename_tmpl: str) -> str:
+    stem_dir = posixpath.dirname(stem)
+    templated = filename_tmpl.format(posixpath.basename(stem))
+    return f"{stem_dir}/{templated}" if stem_dir else templated
+
+
+def check_missing_paths(
+    missing_from_paths: set[str], key: str, folder: str, hint: str = ""
+) -> None:
     if len(missing_from_paths) == 0:
         return
 
@@ -36,6 +116,7 @@ def check_missing_paths(missing_from_paths: set[str], key: str, folder: str) -> 
     raise ValueError(
         f"{len(missing_from_paths)} files are missing from {key}_paths ({folder}). The first few missing files are:\n"
         + "\n".join(missing_subset)
+        + hint
     )
 
 
@@ -300,27 +381,36 @@ def paired_paths_from_folder(
                 gt_folder,
             )
 
-        input_prefix = common_root_prefix(input_names) if is_in_zip else None
-        gt_prefix = common_root_prefix(gt_names) if is_gt_zip else None
-        if input_prefix and not is_gt_zip:
-            gt_folder_root = common_root_prefix(
-                [name.replace("\\", "/") for name in gt_names]
-            )
-            if gt_folder_root == input_prefix:
-                input_prefix = None
-        if gt_prefix and not is_in_zip:
-            in_folder_root = common_root_prefix(
-                [name.replace("\\", "/") for name in input_names]
-            )
-            if in_folder_root == gt_prefix:
-                gt_prefix = None
+        def stem_map(names: list[str], prefix: str) -> dict[str, str]:
+            return {
+                osp.splitext(rel)[0]: raw for rel, raw in strip_wrapper(names, prefix)
+            }
 
-        gt_stem_to_name: dict[str, str] = {
-            osp.splitext(_strip_prefix(f, gt_prefix))[0]: f for f in gt_names
-        }
-        input_stem_to_name: dict[str, str] = {
-            osp.splitext(_strip_prefix(f, input_prefix))[0]: f for f in input_names
-        }
+        def score(
+            in_prefix: str,
+            gt_prefix: str,
+            input_names: list[str] = input_names,
+            gt_names: list[str] = gt_names,
+        ) -> tuple[bool, int]:
+            in_map = stem_map(input_names, in_prefix)
+            gt_map = stem_map(gt_names, gt_prefix)
+            if filename_tmpl == "{}":
+                matched = len(in_map.keys() & gt_map.keys())
+                return matched == len(in_map) == len(gt_map), matched
+            matched = sum(
+                _templated_stem(stem, filename_tmpl) in in_map for stem in gt_map
+            )
+            return matched == len(gt_map), matched
+
+        (input_prefix, gt_prefix), hint = select_wrapper_prefixes(
+            (input_names, gt_names),
+            (input_folder, gt_folder),
+            (is_in_zip, is_gt_zip),
+            score,
+        )
+
+        gt_stem_to_name = stem_map(gt_names, gt_prefix)
+        input_stem_to_name = stem_map(input_names, input_prefix)
 
         gt_stems = set(gt_stem_to_name.keys())
         input_stems = set(input_stem_to_name.keys())
@@ -329,8 +419,8 @@ def paired_paths_from_folder(
             missing_from_gt = input_stems - gt_stems
             missing_from_input = gt_stems - input_stems
 
-            check_missing_paths(missing_from_gt, gt_key, gt_folder)
-            check_missing_paths(missing_from_input, input_key, input_folder)
+            check_missing_paths(missing_from_gt, gt_key, gt_folder, hint)
+            check_missing_paths(missing_from_input, input_key, input_folder, hint)
 
             assert len(input_stems) == len(gt_stems), (
                 f"{input_key} and {gt_key} datasets have different number of images: "
@@ -349,15 +439,10 @@ def paired_paths_from_folder(
                     }
                 )
         else:
-            for gt_name in sorted(gt_names):
-                gt_rel = _strip_prefix(gt_name, gt_prefix)
-                gt_dir = posixpath.dirname(gt_rel)
-                gt_basename = osp.splitext(posixpath.basename(gt_rel))[0]
-
-                templated_basename = filename_tmpl.format(gt_basename)
-                input_stem = (
-                    f"{gt_dir}/{templated_basename}" if gt_dir else templated_basename
-                )
+            for gt_rel, gt_name in sorted(
+                strip_wrapper(gt_names, gt_prefix), key=lambda item: item[1]
+            ):
+                input_stem = _templated_stem(osp.splitext(gt_rel)[0], filename_tmpl)
 
                 if input_stem in input_stem_to_name:
                     paired_paths.append(

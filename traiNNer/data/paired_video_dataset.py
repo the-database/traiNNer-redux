@@ -6,6 +6,7 @@ import random
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
+from traiNNer.data.data_util import select_wrapper_prefixes, strip_wrapper
 from traiNNer.data.transforms import (
     augment_vips,
     augment_vips_pair,
@@ -20,7 +21,6 @@ from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
 from traiNNer.utils.zip_util import (
-    common_root_prefix,
     is_zip_archive,
     list_zip_members,
     make_zip_path,
@@ -41,13 +41,13 @@ def _join_video_path(root: str, member: str, is_zip: bool) -> str:
     return os.path.join(root, member)
 
 
-def _strip_common_root(files: list[str], is_zip: bool) -> list[tuple[str, str]]:
-    """Return ``(matching_rel_path, raw_member_path)`` pairs."""
-    prefix = common_root_prefix(files) if is_zip else None
-    if prefix is None:
-        return [(f, f) for f in files]
-    plen = len(prefix)
-    return [(f[plen:], f) for f in files]
+def _video_pair_score(
+    lr_files: list[str], hr_files: list[str], lr_prefix: str, hr_prefix: str
+) -> tuple[bool, int]:
+    lr_rels = {rel for rel, _ in strip_wrapper(lr_files, lr_prefix)}
+    hr_rels = {rel for rel, _ in strip_wrapper(hr_files, hr_prefix)}
+    matched = len(lr_rels & hr_rels)
+    return matched == len(lr_rels), matched
 
 
 @DATASET_REGISTRY.register()
@@ -92,8 +92,23 @@ class PairedVideoDataset(BaseDataset):
                 continue
 
             hr_files = _list_video_files(gt_path, gt_is_zip)
-            lr_pairs = _strip_common_root(lr_files, lq_is_zip)
-            hr_rel_to_raw = dict(_strip_common_root(hr_files, gt_is_zip))
+            (lr_prefix, hr_prefix), hint = select_wrapper_prefixes(
+                (lr_files, hr_files),
+                (lq_path, gt_path),
+                (lq_is_zip, gt_is_zip),
+                lambda lp, hp, lr=lr_files, hr=hr_files: _video_pair_score(
+                    lr, hr, lp, hp
+                ),
+            )
+            lr_pairs = strip_wrapper(lr_files, lr_prefix)
+            hr_rel_to_raw = dict(strip_wrapper(hr_files, hr_prefix))
+            if not any(rel in hr_rel_to_raw for rel, _ in lr_pairs):
+                logger.warning(
+                    "No LR frames in %s have a matching HR frame in %s.%s",
+                    lq_path,
+                    gt_path,
+                    hint,
+                )
 
             scenes: dict[str, list[tuple[str, str]]] = {}
             for rel, raw in lr_pairs:

@@ -6,8 +6,11 @@ overhead. On POSIX systems this uses ``os.pread`` against a per-process cached
 file descriptor; on Windows it uses a per-process cached binary file handle.
 
 The central-directory index is serialized once into a compact, sorted binary
-file in the system temp directory and ``mmap``ed across processes so DataLoader
-workers start up immediately with minimal per-worker memory overhead.
+file in a per-user cache directory and ``mmap``ed across processes, so
+DataLoader workers and later runs start up immediately with minimal per-worker
+memory overhead. Index files are kept between runs; files unused for
+``_INDEX_MAX_AGE_S`` and leftover temporary files are cleaned up automatically.
+Set ``TRAINNER_ZIP_INDEX_DIR`` to use a different cache directory.
 """
 
 from __future__ import annotations
@@ -15,19 +18,26 @@ from __future__ import annotations
 import atexit
 import hashlib
 import io
+import logging
 import mmap
 import os
 import posixpath
 import re
 import struct
-import tempfile
 import threading
+import time
 import zipfile
+from collections.abc import Callable, Iterable
 from os import path as osp
 from typing import IO
 
+_LOGGER = logging.getLogger("traiNNer")
+
 _LFH_SIGNATURE = b"PK\x03\x04"
 _LFH_SIZE = 30
+_LFH_FLAG_DATA_DESCRIPTOR = 0x08
+_LFH_FLAG_UTF8 = 0x800
+_UNICODE_PATH_EXTRA_ID = 0x7075
 _INDEX_MAGIC = b"TRZIDX01"
 _INDEX_HEADER_FMT = "<8sQ"
 _INDEX_HEADER_SIZE = struct.calcsize(_INDEX_HEADER_FMT)
@@ -37,11 +47,27 @@ _PREAD = getattr(os, "pread", None)
 _ZIP_SEP_RE = re.compile(r"\.[zZ][iI][pP][/\\]")
 _MAX_CACHED_OFFSETS = 8192
 
-# Extensions expected to be readable image/video payloads inside dataset zips.
+_INDEX_DIR_ENV = "TRAINNER_ZIP_INDEX_DIR"
+_INDEX_FILE_PREFIX = "trainner_zip_idx_"
+# Index files not opened for this long are deleted by the cleanup pass.
+_INDEX_MAX_AGE_S = 30 * 24 * 3600
+# Temporary files older than this are leftovers from a killed or failed build.
+_TMP_MAX_AGE_S = 3600
+# Opening an index refreshes its mtime at most this often, so that the cleanup
+# pass only removes indexes that nobody has used recently.
+_INDEX_TOUCH_INTERVAL_S = 24 * 3600
+# The tail of a zip holds the end of its central directory, so hashing it into
+# the cache key catches most archives rebuilt with the same size and mtime.
+_KEY_TAIL_BYTES = 64 * 1024
+
+# Image formats that may appear in dataset zips. Compressed entries with these
+# extensions raise an error; other compressed entries are skipped with a warning.
 _MEDIA_EXTS = (
     ".png",
     ".jpg",
     ".jpeg",
+    ".jpe",
+    ".jfif",
     ".webp",
     ".bmp",
     ".tif",
@@ -49,11 +75,55 @@ _MEDIA_EXTS = (
     ".tga",
     ".avif",
     ".jxl",
+    ".exr",
+    ".gif",
+    ".hdr",
+    ".pfm",
+    ".pbm",
+    ".pgm",
+    ".ppm",
+    ".pnm",
+    ".heic",
+    ".heif",
+    ".jp2",
+    ".j2k",
+    ".qoi",
+    ".svg",
 )
+
+# Wrapper folder names (or name tokens) that mark a folder as naming the HR/LR
+# role of an archive rather than its content, e.g. ``hr/`` or ``DIV2K_train_HR/``.
+_ROLE_TOKENS = frozenset(
+    {
+        "hr",
+        "lr",
+        "gt",
+        "lq",
+        "hq",
+        "highres",
+        "lowres",
+        "input",
+        "inputs",
+        "target",
+        "targets",
+        "groundtruth",
+    }
+)
+_SCALE_TOKEN_RE = re.compile(r"x\d+|\d+x")
+_TOKEN_SPLIT_RE = re.compile(r"[^0-9a-z]+")
+
+
+def _strip_trailing_sep(path: str) -> str:
+    stripped = path.rstrip("/\\")
+    return stripped or path
 
 
 def is_zip_archive(path: str) -> bool:
-    """Return True if ``path`` points to an existing ``.zip`` file on disk."""
+    """Return True if ``path`` points to an existing ``.zip`` file on disk.
+
+    Trailing path separators (``hr.zip/``) are ignored.
+    """
+    path = _strip_trailing_sep(path)
     return path.lower().endswith(".zip") and osp.isfile(path)
 
 
@@ -63,7 +133,7 @@ def make_zip_path(zip_path: str, member: str) -> str:
     Using ``/`` ensures ``os.path.basename`` always returns the member filename
     cleanly on both POSIX and Windows.
     """
-    return f"{zip_path}/{member.lstrip('/')}"
+    return f"{_strip_trailing_sep(zip_path)}/{member.lstrip('/')}"
 
 
 def split_zip_path(virtual_path: str) -> tuple[str, str] | None:
@@ -71,31 +141,57 @@ def split_zip_path(virtual_path: str) -> tuple[str, str] | None:
 
     Avoids calling ``.lower()`` on the whole path so Unicode case-folding that
     changes string length cannot shift slice indices, and skips matches where
-    the ``.zip`` prefix is an actual directory on disk.
+    the ``.zip`` prefix is an actual directory on disk. Archives that already
+    have an open handle are recognized without touching the filesystem.
     """
     for match in _ZIP_SEP_RE.finditer(virtual_path):
         zip_path = virtual_path[: match.start() + 4]
         member = virtual_path[match.end() :].replace("\\", "/")
         if not member:
             continue
+        if zip_path in _RAW_PATH_HANDLES:
+            return zip_path, member
         if osp.isdir(zip_path):
             continue
         return zip_path, member
     return None
 
 
-def common_root_prefix(names: list[str]) -> str | None:
-    """Return ``'<root>/'`` if every relative path shares a single top-level folder."""
-    if not names:
-        return None
-    first = names[0]
-    slash = first.find("/")
-    if slash <= 0:
-        return None
-    prefix = first[: slash + 1]
-    if all(name.startswith(prefix) for name in names[1:]):
-        return prefix
-    return None
+def wrapper_prefixes(names: Iterable[str]) -> list[str]:
+    """Return the wrapper folders shared by every member, outermost first.
+
+    For members that all live under ``ds/hr/`` this returns
+    ``['ds/', 'ds/hr/']``. Non-image files at the archive root (``readme.txt``,
+    ``Thumbs.db``) do not prevent a wrapper from being detected.
+    """
+    content = [n for n in names if "/" in n or n.lower().endswith(_MEDIA_EXTS)]
+    if not content:
+        return []
+    common = osp.commonprefix(content)
+    common = common[: common.rfind("/") + 1]
+    prefixes: list[str] = []
+    pos = common.find("/")
+    while pos > 0:
+        prefixes.append(common[: pos + 1])
+        pos = common.find("/", pos + 1)
+    return prefixes
+
+
+def is_role_wrapper(prefix: str, root: str) -> bool:
+    """Return True if wrapper folder ``prefix`` names the archive or its HR/LR role.
+
+    Such folders (``hr.zip`` holding ``hr/``, or ``lr/``, ``gt/``, ``X4/``,
+    ``DIV2K_train_HR/``) can be stripped safely. Other names, like ``scene1/``,
+    may identify the content and must match on both sides.
+    """
+    last = prefix.rstrip("/").rsplit("/", 1)[-1].lower()
+    stem = osp.splitext(osp.basename(_strip_trailing_sep(root)))[0].lower()
+    if last == stem:
+        return True
+    return any(
+        token in _ROLE_TOKENS or _SCALE_TOKEN_RE.fullmatch(token)
+        for token in _TOKEN_SPLIT_RE.split(last)
+    )
 
 
 def _compressed_error(zip_path: str, member: str, compress_type: int) -> ValueError:
@@ -149,30 +245,397 @@ def _encode_index_bytes(zip_path: str) -> bytes:
     return bytes(buf)
 
 
-_CREATED_INDEX_LOCK = threading.Lock()
-_CREATED_INDEX_FILES: set[str] = set()
+def _index_count(buf: mmap.mmap | bytes) -> int | None:
+    """Return the entry count of a well-formed index buffer, or None if corrupt."""
+    size = len(buf)
+    if size < _INDEX_HEADER_SIZE:
+        return None
+    magic, count = struct.unpack_from(_INDEX_HEADER_FMT, buf, 0)
+    if magic != _INDEX_MAGIC:
+        return None
+    names_offset = _INDEX_HEADER_SIZE + count * _INDEX_ENTRY_SIZE
+    if names_offset > size:
+        return None
+    names_size = (
+        struct.unpack_from("<Q", buf, names_offset - _INDEX_ENTRY_SIZE)[0]
+        if count
+        else 0
+    )
+    if names_offset + names_size != size:
+        return None
+    return count
 
 
-def _index_cache_path(zip_path: str) -> str:
+class _ZipIndex:
+    """Immutable view over a sorted index buffer (``mmap`` or in-memory bytes)."""
+
+    __slots__ = ("buf", "count", "mm", "names_offset")
+
+    def __init__(self, buf: mmap.mmap | bytes, count: int) -> None:
+        self.buf = buf
+        self.mm = buf if isinstance(buf, mmap.mmap) else None
+        self.count = count
+        self.names_offset = _INDEX_HEADER_SIZE + count * _INDEX_ENTRY_SIZE
+
+    def entry_at(self, idx: int) -> tuple[bytes, int, int, int]:
+        pos = _INDEX_HEADER_SIZE + idx * _INDEX_ENTRY_SIZE
+        name_end, header_offset, size_and_type = struct.unpack_from(
+            _INDEX_ENTRY_FMT, self.buf, pos
+        )
+        if idx == 0:
+            name_start = 0
+        else:
+            prev_pos = pos - _INDEX_ENTRY_SIZE
+            name_start = struct.unpack_from("<Q", self.buf, prev_pos)[0]
+        name_bytes = self.buf[
+            self.names_offset + name_start : self.names_offset + name_end
+        ]
+        file_size = size_and_type >> 8
+        compress_type = size_and_type & 0xFF
+        return name_bytes, header_offset, file_size, compress_type
+
+    def find(self, target: bytes) -> tuple[int, int, int] | None:
+        lo = 0
+        hi = self.count
+        while lo < hi:
+            mid = (lo + hi) // 2
+            name_bytes, header_offset, file_size, compress_type = self.entry_at(mid)
+            if name_bytes == target:
+                return header_offset, file_size, compress_type
+            if name_bytes < target:
+                lo = mid + 1
+            else:
+                hi = mid
+        return None
+
+
+def _unicode_path_extra(extra: bytes) -> str | None:
+    pos = 0
+    while pos + 4 <= len(extra):
+        field_id, field_len = struct.unpack_from("<HH", extra, pos)
+        data = extra[pos + 4 : pos + 4 + field_len]
+        if field_id == _UNICODE_PATH_EXTRA_ID and len(data) > 5 and data[0] == 1:
+            try:
+                return data[5:].decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+        pos += 4 + field_len
+    return None
+
+
+def _check_local_header(
+    read_at: Callable[[int, int], bytes],
+    header_offset: int,
+    name_bytes: bytes,
+    file_size: int,
+    compress_type: int,
+) -> int | None:
+    """Return the member's data offset if its local file header agrees with the
+    index entry (name, method and size), or None if it does not.
+
+    The common case costs a single read of the header plus the expected name.
+    """
+    try:
+        head = read_at(header_offset, _LFH_SIZE + len(name_bytes))
+    except OSError:
+        return None
+    if len(head) < _LFH_SIZE or head[:4] != _LFH_SIGNATURE:
+        return None
+    flags, method = struct.unpack_from("<HH", head, 6)
+    comp_size = struct.unpack_from("<I", head, 18)[0]
+    name_len, extra_len = struct.unpack_from("<HH", head, 26)
+    if (method & 0xFF) != compress_type:
+        return None
+    if (
+        compress_type == zipfile.ZIP_STORED
+        and not flags & _LFH_FLAG_DATA_DESCRIPTOR
+        and comp_size != 0xFFFFFFFF
+        and comp_size != file_size
+    ):
+        return None
+    if name_len != len(name_bytes) or head[_LFH_SIZE:] != name_bytes:
+        # Legacy cp437 names, backslash separators and Unicode Path extra
+        # fields make the raw header name differ from the normalized index name.
+        try:
+            raw = read_at(header_offset + _LFH_SIZE, name_len + extra_len)
+        except OSError:
+            return None
+        expected = name_bytes.decode("utf-8")
+        encoding = "utf-8" if flags & _LFH_FLAG_UTF8 else "cp437"
+        decoded = raw[:name_len].decode(encoding, errors="replace").replace("\\", "/")
+        if decoded != expected:
+            unicode_name = _unicode_path_extra(raw[name_len:])
+            if unicode_name is None or unicode_name.replace("\\", "/") != expected:
+                return None
+    return header_offset + _LFH_SIZE + name_len + extra_len
+
+
+def _spot_check_index(index: _ZipIndex, read_at: Callable[[int, int], bytes]) -> bool:
+    """Check a few entries of a cached index against the archive's local headers."""
+    if index.count == 0:
+        return True
+    for idx in sorted({0, index.count // 2, index.count - 1}):
+        name_bytes, header_offset, file_size, compress_type = index.entry_at(idx)
+        if (
+            _check_local_header(
+                read_at, header_offset, name_bytes, file_size, compress_type
+            )
+            is None
+        ):
+            return False
+    return True
+
+
+def zip_index_cache_dir() -> str:
+    """Return the per-user directory that holds shared ZIP index files.
+
+    ``%LOCALAPPDATA%\\traiNNer-redux\\zip_index`` on Windows and
+    ``$XDG_CACHE_HOME/traiNNer-redux/zip_index`` (default ``~/.cache``)
+    elsewhere. ``TRAINNER_ZIP_INDEX_DIR`` overrides it.
+    """
+    override = os.environ.get(_INDEX_DIR_ENV)
+    if override:
+        return override
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or osp.join(
+            osp.expanduser("~"), "AppData", "Local"
+        )
+    else:
+        base = os.environ.get("XDG_CACHE_HOME", "")
+        if not osp.isabs(base):
+            base = osp.join(osp.expanduser("~"), ".cache")
+    return osp.join(base, "traiNNer-redux", "zip_index")
+
+
+_DIR_LOCK = threading.Lock()
+_PREPARED_DIRS: set[str] = set()
+_WARNED_DIRS: set[str] = set()
+
+
+def _warn_no_cache(cache_dir: str, exc: BaseException) -> None:
+    with _DIR_LOCK:
+        if cache_dir in _WARNED_DIRS:
+            return
+        _WARNED_DIRS.add(cache_dir)
+    _LOGGER.warning(
+        "Cannot write ZIP index cache directory '%s' (%s). Each process will "
+        "build its own in-memory ZIP index, which costs startup time and memory "
+        "for every DataLoader worker. Set %s to a writable directory to fix this.",
+        cache_dir,
+        exc,
+        _INDEX_DIR_ENV,
+    )
+
+
+def cleanup_zip_index_cache(cache_dir: str | None = None) -> None:
+    """Delete index files unused for ``_INDEX_MAX_AGE_S`` and stale temp files.
+
+    Files that are still in use (Windows refuses to delete mapped files) are
+    skipped silently.
+    """
+    if cache_dir is None:
+        cache_dir = zip_index_cache_dir()
+    now = time.time()
+    try:
+        entries = list(os.scandir(cache_dir))
+    except OSError:
+        return
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(_INDEX_FILE_PREFIX):
+            continue
+        if name.endswith(".tmp"):
+            max_age = _TMP_MAX_AGE_S
+        elif name.endswith(".bin"):
+            max_age = _INDEX_MAX_AGE_S
+        else:
+            continue
+        try:
+            if now - entry.stat().st_mtime > max_age:
+                os.unlink(entry.path)
+        except OSError:
+            pass
+
+
+def _prepare_cache_dir() -> str | None:
+    """Create the cache directory and run the cleanup pass once per process."""
+    cache_dir = zip_index_cache_dir()
+    if cache_dir in _PREPARED_DIRS:
+        return cache_dir
+    try:
+        os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        _warn_no_cache(cache_dir, exc)
+        return None
+    cleanup_zip_index_cache(cache_dir)
+    with _DIR_LOCK:
+        _PREPARED_DIRS.add(cache_dir)
+    return cache_dir
+
+
+def _index_file_names(zip_path: str, zf: IO[bytes]) -> tuple[str, str]:
+    """Return ``(file_name, per_archive_prefix)`` for the index of ``zip_path``.
+
+    The key covers the archive's real path, size, mtime and the hash of its
+    tail (end of central directory). The prefix depends on the path only, so
+    older indexes of the same archive can be found and removed.
+    """
     real_path = osp.realpath(zip_path)
-    st = os.stat(real_path)
-    key = f"{real_path}|{st.st_size}|{st.st_mtime_ns}".encode()
-    digest = hashlib.sha256(key).hexdigest()[:24]
-    return osp.join(tempfile.gettempdir(), f"trainner_zip_idx_{digest}.bin")
+    st = os.fstat(zf.fileno())
+    tail_len = min(st.st_size, _KEY_TAIL_BYTES)
+    zf.seek(st.st_size - tail_len)
+    tail = zf.read(tail_len)
+    path_digest = hashlib.sha256(os.fsencode(real_path)).hexdigest()[:16]
+    key = hashlib.sha256(f"{st.st_size}|{st.st_mtime_ns}|".encode())
+    key.update(tail)
+    prefix = f"{_INDEX_FILE_PREFIX}{path_digest}_"
+    return f"{prefix}{key.hexdigest()[:24]}.bin", prefix
+
+
+def zip_index_path(zip_path: str) -> str:
+    """Return the path of the shared index file used for ``zip_path``."""
+    zip_path = _strip_trailing_sep(zip_path)
+    with open(zip_path, "rb") as zf:
+        name, _ = _index_file_names(zip_path, zf)
+    return osp.join(zip_index_cache_dir(), name)
+
+
+def _map_index_file(idx_path: str) -> mmap.mmap | None:
+    """Map a valid index file; None if it is missing, unreadable or corrupt."""
+    try:
+        with open(idx_path, "rb") as f:
+            mtime = os.fstat(f.fileno()).st_mtime
+            # mmap raises ValueError for empty files
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    except (OSError, ValueError):
+        return None
+    try:
+        valid = _index_count(mm) is not None
+    except struct.error:
+        valid = False
+    if not valid:
+        mm.close()
+        return None
+    if time.time() - mtime > _INDEX_TOUCH_INTERVAL_S:
+        try:
+            os.utime(idx_path)
+        except OSError:
+            pass
+    return mm
+
+
+def _same_bytes(mm: mmap.mmap, data: bytes) -> bool:
+    if len(mm) != len(data):
+        return False
+    with memoryview(mm) as view:
+        return view == data
+
+
+def _publish_index(cache_dir: str, idx_path: str, data: bytes) -> mmap.mmap | None:
+    """Write ``data`` to ``idx_path`` and map it, or return None.
+
+    If another process already published the index (on Windows ``os.replace``
+    then fails because that process has the file mapped), the existing file is
+    used when its contents match ``data``. The temporary file is always removed.
+    """
+    tmp_path = f"{idx_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    replaced = False
+    try:
+        with open(tmp_path, "wb") as fout:
+            fout.write(data)
+        try:
+            os.replace(tmp_path, idx_path)
+            replaced = True
+        except OSError:
+            pass
+    except OSError as exc:
+        _warn_no_cache(cache_dir, exc)
+    finally:
+        if not replaced:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    mm = None
+    for attempt in range(3):
+        # opening can briefly fail on Windows while another process replaces it
+        mm = _map_index_file(idx_path)
+        if mm is not None or not osp.exists(idx_path):
+            break
+        time.sleep(0.01 * (attempt + 1))
+    if mm is not None and not _same_bytes(mm, data):
+        mm.close()
+        return None
+    return mm
+
+
+def _remove_other_versions(cache_dir: str, prefix: str, keep_name: str) -> None:
+    """Delete indexes of earlier versions of the same archive, if not in use."""
+    try:
+        names = os.listdir(cache_dir)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith(prefix) and name.endswith(".bin") and name != keep_name:
+            try:
+                os.unlink(osp.join(cache_dir, name))
+            except OSError:
+                pass
+
+
+def _load_index(zip_path: str, force_rebuild: bool = False) -> tuple[_ZipIndex, bool]:
+    """Return ``(index, built_here)`` for ``zip_path``.
+
+    Uses the shared index file when it is valid and agrees with the archive;
+    otherwise builds the index and publishes it for other processes.
+    ``built_here`` is True when the index was built from the archive by this
+    call (or is byte-identical to such a build).
+    """
+    with io.FileIO(zip_path, "rb") as zf:
+
+        def read_at(offset: int, size: int) -> bytes:
+            zf.seek(offset)
+            return zf.read(size)
+
+        cache_dir = _prepare_cache_dir()
+        idx_name, prefix = _index_file_names(zip_path, zf)
+        idx_path = osp.join(cache_dir, idx_name) if cache_dir is not None else None
+
+        if idx_path is not None and not force_rebuild:
+            mm = _map_index_file(idx_path)
+            if mm is not None:
+                index = _ZipIndex(mm, _index_count(mm) or 0)
+                if _spot_check_index(index, read_at):
+                    return index, False
+                mm.close()
+                _LOGGER.info(
+                    "Cached ZIP index for '%s' does not match the archive; rebuilding.",
+                    zip_path,
+                )
+
+    data = _encode_index_bytes(zip_path)
+    count = _index_count(data) or 0
+    if cache_dir is not None and idx_path is not None:
+        mm = _publish_index(cache_dir, idx_path, data)
+        if mm is not None:
+            _remove_other_versions(cache_dir, prefix, idx_name)
+            return _ZipIndex(mm, count), True
+    return _ZipIndex(data, count), True
 
 
 class _ZipArchiveHandle:
     """Per-process cached handle and mmap'd sorted index for a Store ZIP."""
 
     __slots__ = (
-        "_buf",
-        "_count",
         "_fd",
         "_file",
-        "_idx_mmap",
+        "_index",
+        "_index_lock",
         "_lock",
-        "_names_offset",
         "_offsets",
+        "_retired",
+        "_trusted",
+        "_warned_skipped",
         "zip_path",
     )
 
@@ -180,71 +643,57 @@ class _ZipArchiveHandle:
         self.zip_path = zip_path
         self._fd: int | None = None
         self._file: IO[bytes] | None = None
-        self._idx_mmap: mmap.mmap | None = None
-        self._buf: mmap.mmap | bytes
         self._offsets: dict[str, int] = {}
         self._lock = threading.Lock()
+        self._index_lock = threading.Lock()
+        self._retired: list[mmap.mmap] = []
+        self._warned_skipped = False
+        # True when the index was built from this archive by this process; then
+        # local-header name/size mismatches are not treated as a stale index.
+        self._index, self._trusted = _load_index(zip_path)
 
-        loaded = self._open_or_build_mmap_index(zip_path)
-        if loaded is None:
-            self._buf = _encode_index_bytes(zip_path)
-        else:
-            self._idx_mmap = loaded
-            self._buf = self._idx_mmap
+    @property
+    def uses_shared_index(self) -> bool:
+        """Return True if the index is the shared ``mmap``ed cache file."""
+        return self._index.mm is not None
 
-        magic, count = struct.unpack_from(_INDEX_HEADER_FMT, self._buf, 0)
-        if magic != _INDEX_MAGIC:
-            raise OSError(f"Corrupt ZIP index buffer for '{zip_path}'.")
-        self._count: int = count
-        self._names_offset = _INDEX_HEADER_SIZE + count * _INDEX_ENTRY_SIZE
+    @property
+    def built_from_archive(self) -> bool:
+        """Return True if this process built (or verified) the index from the archive."""
+        return self._trusted
 
-    def _open_or_build_mmap_index(self, zip_path: str) -> mmap.mmap | None:
-        try:
-            idx_path = _index_cache_path(zip_path)
-            if not osp.isfile(idx_path):
-                data = _encode_index_bytes(zip_path)
-                tmp_path = f"{idx_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-                with open(tmp_path, "wb") as fout:
-                    fout.write(data)
-                os.replace(tmp_path, idx_path)
-                with _CREATED_INDEX_LOCK:
-                    _CREATED_INDEX_FILES.add(idx_path)
-
-            with open(idx_path, "rb") as f:
-                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-            if len(mm) < _INDEX_HEADER_SIZE or mm[:8] != _INDEX_MAGIC:
-                mm.close()
-                return None
-            return mm
-        except OSError:
-            return None
-
-    def _entry_at(self, idx: int) -> tuple[bytes, int, int, int]:
-        pos = _INDEX_HEADER_SIZE + idx * _INDEX_ENTRY_SIZE
-        name_end, header_offset, size_and_type = struct.unpack_from(
-            _INDEX_ENTRY_FMT, self._buf, pos
-        )
-        if idx == 0:
-            name_start = 0
-        else:
-            prev_pos = pos - _INDEX_ENTRY_SIZE
-            name_start = struct.unpack_from("<Q", self._buf, prev_pos)[0]
-        name_bytes = self._buf[
-            self._names_offset + name_start : self._names_offset + name_end
-        ]
-        file_size = size_and_type >> 8
-        compress_type = size_and_type & 0xFF
-        return name_bytes, header_offset, file_size, compress_type
+    def _rebuild_index(self, stale: _ZipIndex) -> bool:
+        """Replace a stale cached index; return False if it was already fresh."""
+        with self._index_lock:
+            if self._index is not stale:
+                return True
+            if self._trusted:
+                return False
+            _LOGGER.warning(
+                "ZIP index for '%s' does not match the archive (it was probably "
+                "rebuilt in place with the same size and timestamp); rebuilding it.",
+                self.zip_path,
+            )
+            index, _ = _load_index(self.zip_path, force_rebuild=True)
+            if stale.mm is not None:
+                # other threads may still be reading it; closed in close()
+                self._retired.append(stale.mm)
+            self._offsets = {}
+            self._index = index
+            self._trusted = True
+            return True
 
     def list_members(self, suffix: str | tuple[str, ...] | None = None) -> list[str]:
         if isinstance(suffix, str):
             suffix = (suffix,)
         lower_suffix = tuple(s.lower() for s in suffix) if suffix is not None else None
 
+        index = self._index
         members: list[str] = []
+        skipped: list[str] = []
         stored_count = 0
-        for idx in range(self._count):
-            name_bytes, _header_offset, _file_size, compress_type = self._entry_at(idx)
+        for idx in range(index.count):
+            name_bytes, _header_offset, _file_size, compress_type = index.entry_at(idx)
             name = name_bytes.decode("utf-8")
             lower_name = name.lower()
 
@@ -259,14 +708,23 @@ class _ZipArchiveHandle:
                 if compress_type != zipfile.ZIP_STORED:
                     if lower_name.endswith(_MEDIA_EXTS):
                         raise _compressed_error(self.zip_path, name, compress_type)
+                    skipped.append(name)
                     continue
                 stored_count += 1
                 members.append(name)
 
-        if self._count > 0 and stored_count == 0:
-            first_bytes, _, _, first_ctype = self._entry_at(0)
+        if index.count > 0 and stored_count == 0:
+            first_bytes, _, _, first_ctype = index.entry_at(0)
             raise _compressed_error(
                 self.zip_path, first_bytes.decode("utf-8"), first_ctype
+            )
+        if skipped and not self._warned_skipped:
+            self._warned_skipped = True
+            _LOGGER.warning(
+                "Skipping %d compressed non-image file(s) in '%s': %s",
+                len(skipped),
+                self.zip_path,
+                ", ".join(skipped[:5]) + (", ..." if len(skipped) > 5 else ""),
             )
         return members
 
@@ -286,21 +744,18 @@ class _ZipArchiveHandle:
         """Return True if an OS payload file handle is currently open."""
         return self._fd is not None or self._file is not None
 
-    def _pread_exact(self, offset: int, size: int) -> bytes:
+    def _pread(self, offset: int, size: int) -> bytes:
         self._ensure_open()
         if _PREAD is not None:
             assert self._fd is not None
-            buf: bytes = _PREAD(self._fd, size, offset)
-            if len(buf) != size:
-                raise OSError(
-                    f"Short read from '{self.zip_path}' at offset {offset}: "
-                    f"expected {size} bytes, got {len(buf)}."
-                )
-            return buf
+            return _PREAD(self._fd, size, offset)
         assert self._file is not None
         with self._lock:
             self._file.seek(offset)
-            buf = self._file.read(size)
+            return self._file.read(size)
+
+    def _pread_exact(self, offset: int, size: int) -> bytes:
+        buf = self._pread(offset, size)
         if len(buf) != size:
             raise OSError(
                 f"Short read from '{self.zip_path}' at offset {offset}: "
@@ -308,48 +763,65 @@ class _ZipArchiveHandle:
             )
         return buf
 
-    def _resolve_data_offset(self, member: str, header_offset: int) -> int:
-        data_offset = self._offsets.get(member)
+    def _resolve_data_offset(
+        self,
+        member: str,
+        header_offset: int,
+        file_size: int,
+        compress_type: int,
+        trusted: bool,
+    ) -> int | None:
+        """Return the data offset of ``member``, or None if the index is stale."""
+        offsets = self._offsets
+        data_offset = offsets.get(member)
         if data_offset is not None:
             return data_offset
-        lfh = self._pread_exact(header_offset, _LFH_SIZE)
-        if lfh[:4] != _LFH_SIGNATURE:
-            raise OSError(
-                f"Invalid ZIP local file header in '{self.zip_path}' for '{member}'."
-            )
-        name_len, extra_len = struct.unpack("<HH", lfh[26:30])
-        data_offset = header_offset + _LFH_SIZE + name_len + extra_len
-        if len(self._offsets) >= _MAX_CACHED_OFFSETS:
-            self._offsets.clear()
-        self._offsets[member] = data_offset
+        data_offset = _check_local_header(
+            self._pread, header_offset, member.encode("utf-8"), file_size, compress_type
+        )
+        if data_offset is None:
+            if not trusted:
+                return None
+            # The index was built from this archive, so a name or size mismatch
+            # is the archive's own quirk; trust the central directory.
+            lfh = self._pread_exact(header_offset, _LFH_SIZE)
+            if lfh[:4] != _LFH_SIGNATURE:
+                raise OSError(
+                    f"Invalid ZIP local file header in '{self.zip_path}' for '{member}'."
+                )
+            name_len, extra_len = struct.unpack("<HH", lfh[26:30])
+            data_offset = header_offset + _LFH_SIZE + name_len + extra_len
+        if len(offsets) >= _MAX_CACHED_OFFSETS:
+            offsets.clear()
+        offsets[member] = data_offset
         return data_offset
 
-    def _find_member(self, member: str) -> tuple[int, int, int] | None:
-        target = member.encode("utf-8")
-        lo = 0
-        hi = self._count
-        while lo < hi:
-            mid = (lo + hi) // 2
-            name_bytes, header_offset, file_size, compress_type = self._entry_at(mid)
-            if name_bytes == target:
-                return header_offset, file_size, compress_type
-            if name_bytes < target:
-                lo = mid + 1
-            else:
-                hi = mid
-        return None
-
     def read_member(self, member: str) -> bytes:
-        entry = self._find_member(member)
-        if entry is None:
-            raise KeyError(f"Member '{member}' not found in '{self.zip_path}'.")
-        header_offset, file_size, compress_type = entry
-        if compress_type != zipfile.ZIP_STORED:
-            raise _compressed_error(self.zip_path, member, compress_type)
-        if file_size == 0:
-            return b""
-        data_offset = self._resolve_data_offset(member, header_offset)
-        return self._pread_exact(data_offset, file_size)
+        target = member.encode("utf-8")
+        while True:
+            index = self._index
+            trusted = self._trusted
+            entry = index.find(target)
+            if entry is None:
+                if not trusted and self._rebuild_index(index):
+                    continue
+                raise KeyError(f"Member '{member}' not found in '{self.zip_path}'.")
+            header_offset, file_size, compress_type = entry
+            if compress_type != zipfile.ZIP_STORED:
+                raise _compressed_error(self.zip_path, member, compress_type)
+            data_offset = self._resolve_data_offset(
+                member, header_offset, file_size, compress_type, trusted
+            )
+            if data_offset is None:
+                if self._rebuild_index(index):
+                    continue
+                raise OSError(
+                    f"ZIP index for '{self.zip_path}' does not match the archive "
+                    f"at member '{member}'."
+                )
+            if file_size == 0:
+                return b""
+            return self._pread_exact(data_offset, file_size)
 
     def close(self) -> None:
         if self._fd is not None:
@@ -364,37 +836,44 @@ class _ZipArchiveHandle:
             except OSError:
                 pass
             self._file = None
-        if self._idx_mmap is not None:
-            try:
-                self._idx_mmap.close()
-            except OSError:
-                pass
-            self._idx_mmap = None
+        for mm in [self._index.mm, *self._retired]:
+            if mm is not None:
+                try:
+                    mm.close()
+                except (OSError, BufferError):
+                    pass
+        self._retired.clear()
 
 
 _CACHE_LOCK = threading.Lock()
 _HANDLE_CACHE: dict[tuple[int, str], _ZipArchiveHandle] = {}
+# Per-archive locks, so that indexes of different archives (HR and LR) can be
+# built in parallel while each archive is still only indexed once per process.
+_BUILD_LOCKS: dict[tuple[int, str], threading.Lock] = {}
+# Fast path keyed by the path string exactly as datasets pass it.
+_RAW_PATH_HANDLES: dict[str, tuple[int, _ZipArchiveHandle]] = {}
 
 
-def _close_all_handles() -> None:
+def close_zip_handles() -> None:
+    """Close and forget every cached handle of this process.
+
+    Shared index files are kept for later runs.
+    """
     with _CACHE_LOCK:
         for handle in _HANDLE_CACHE.values():
             handle.close()
         _HANDLE_CACHE.clear()
-    with _CREATED_INDEX_LOCK:
-        for idx_path in list(_CREATED_INDEX_FILES):
-            try:
-                os.unlink(idx_path)
-            except OSError:
-                pass
-        _CREATED_INDEX_FILES.clear()
+        _BUILD_LOCKS.clear()
+        _RAW_PATH_HANDLES.clear()
 
 
-atexit.register(_close_all_handles)
+atexit.register(close_zip_handles)
 
 
 def has_cached_or_existing_zip(zip_path: str) -> bool:
     """Fast check for whether ``zip_path`` is an open cached zip or a file on disk."""
+    if zip_path in _RAW_PATH_HANDLES:
+        return True
     key = (os.getpid(), osp.normpath(osp.abspath(zip_path)))
     if key in _HANDLE_CACHE:
         return True
@@ -403,16 +882,24 @@ def has_cached_or_existing_zip(zip_path: str) -> bool:
 
 def get_zip_handle(zip_path: str) -> _ZipArchiveHandle:
     """Return a per-process cached ``_ZipArchiveHandle`` for ``zip_path``."""
-    key = (os.getpid(), osp.normpath(osp.abspath(zip_path)))
+    pid = os.getpid()
+    raw = _RAW_PATH_HANDLES.get(zip_path)
+    if raw is not None and raw[0] == pid:
+        return raw[1]
+    norm_path = _strip_trailing_sep(zip_path)
+    key = (pid, osp.normpath(osp.abspath(norm_path)))
     handle = _HANDLE_CACHE.get(key)
-    if handle is not None:
-        return handle
-    with _CACHE_LOCK:
-        handle = _HANDLE_CACHE.get(key)
-        if handle is None:
-            handle = _ZipArchiveHandle(zip_path)
-            _HANDLE_CACHE[key] = handle
-        return handle
+    if handle is None:
+        with _CACHE_LOCK:
+            build_lock = _BUILD_LOCKS.setdefault(key, threading.Lock())
+        with build_lock:
+            handle = _HANDLE_CACHE.get(key)
+            if handle is None:
+                handle = _ZipArchiveHandle(norm_path)
+                with _CACHE_LOCK:
+                    _HANDLE_CACHE[key] = handle
+    _RAW_PATH_HANDLES[zip_path] = (pid, handle)
+    return handle
 
 
 def list_zip_members(
@@ -422,10 +909,14 @@ def list_zip_members(
     return get_zip_handle(zip_path).list_members(suffix=suffix)
 
 
+def read_zip_member(zip_path: str, member: str) -> bytes:
+    """Read raw bytes of ``member`` from the Store ZIP at ``zip_path``."""
+    return get_zip_handle(zip_path).read_member(member)
+
+
 def read_zip_bytes(virtual_path: str) -> bytes:
     """Read raw bytes for a virtual path ``<zip_path>/<member>``."""
     split = split_zip_path(virtual_path)
     if split is None:
         raise ValueError(f"Not a valid zip virtual path: {virtual_path}")
-    zip_path, member = split
-    return get_zip_handle(zip_path).read_member(member)
+    return read_zip_member(*split)

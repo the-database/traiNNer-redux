@@ -12,7 +12,6 @@ from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
 from traiNNer.utils.zip_util import (
-    common_root_prefix,
     is_zip_archive,
     list_zip_members,
     make_zip_path,
@@ -44,12 +43,11 @@ class SingleVideoDataset(BaseDataset):
         for _i, lq_path in enumerate(self.dataroot_lq):
             if is_zip_archive(lq_path):
                 files = list_zip_members(lq_path, suffix=_VIDEO_IMAGE_EXTS)
-                root_prefix = common_root_prefix(files)
-                plen = len(root_prefix) if root_prefix else 0
                 for f in files:
-                    rel = f[plen:] if plen else f
-                    rel_dir = posixpath.dirname(rel)
-                    prefix = posixpath.basename(rel).split("_")[0]
+                    # scene keys are per dataroot, so a wrapper folder shared by
+                    # every member does not change the grouping
+                    rel_dir = posixpath.dirname(f)
+                    prefix = posixpath.basename(f).split("_")[0]
                     show_prefix = f"{rel_dir}/{prefix}" if rel_dir else prefix
                     scene_key = f"{lq_path}_{show_prefix}"
                     lr_path = make_zip_path(lq_path, f)

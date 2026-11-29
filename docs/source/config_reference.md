@@ -323,12 +323,12 @@
   Type: int
 ### dataroot_gt
 
-  Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; optional single top-level wrapper folders in zips are stripped automatically).
+  Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; wrapper folders in zips named like the archive or an HR/LR role, such as hr/ or lr/, are stripped when needed to pair files).
 
   Type: str, list
 ### dataroot_lq
 
-  Path to the LR (low res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; optional single top-level wrapper folders in zips are stripped automatically).
+  Path to the LR (low res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; wrapper folders in zips named like the archive or an HR/LR role, such as hr/ or lr/, are stripped when needed to pair files).
 
   Type: str, list
 ### lq_resize_mode
