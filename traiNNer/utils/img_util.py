@@ -334,11 +334,16 @@ def vipsimfrompath(path: str) -> pyvips.Image:
     assert isinstance(img, pyvips.Image)
     # Only invoke LittleCMS when an ICC profile is embedded or the image is not
     # already in sRGB/grayscale; avoids per-pixel lcms2 work on plain sRGB PNGs.
-    if img.get_typeof("icc-profile-data") != 0 or img.interpretation not in (
-        "srgb",
-        "b-w",
-        "rgb16",
-        "grey16",
+    if (
+        img.get_typeof("icc-profile-data") != 0
+        or img.bands not in (1, 3, 4)
+        or img.interpretation
+        not in (
+            "srgb",
+            "b-w",
+            "rgb16",
+            "grey16",
+        )
     ):
         # This might be a bottleneck if training at 32+ bpc is attempted; icc_transform docs only mention 8/16 bit
         depth = 16 if img.format in ["ushort", "short"] else 8

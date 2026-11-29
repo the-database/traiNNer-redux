@@ -20,7 +20,10 @@ def get_local_weights(residual: Tensor, ksize: int) -> Tensor:
     """
 
     pad = (ksize - 1) // 2
-    residual_pad = F.pad(residual, pad=[pad, pad, pad, pad], mode="reflect")
+    # Shift by the per-image mean before squaring to prevent catastrophic
+    # cancellation in flat regions with a large residual.
+    shifted = residual - residual.mean(dim=(-2, -1), keepdim=True)
+    residual_pad = F.pad(shifted, pad=[pad, pad, pad, pad], mode="reflect")
     mean = F.avg_pool2d(residual_pad, kernel_size=ksize, stride=1)
     mean_sq = F.avg_pool2d(residual_pad * residual_pad, kernel_size=ksize, stride=1)
     n = ksize * ksize

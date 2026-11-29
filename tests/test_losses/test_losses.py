@@ -15,7 +15,8 @@ from traiNNer.losses.basic_loss import (
 )
 from traiNNer.losses.cosim_loss import CosimLoss
 from traiNNer.losses.dists_loss import DISTSLoss
-from traiNNer.losses.ldl_loss import LDLLoss
+from traiNNer.losses.flip_loss import FLIPLoss
+from traiNNer.losses.ldl_loss import LDLLoss, get_local_weights
 from traiNNer.losses.mssim_loss import MSSIMLoss, SSIMLoss
 from traiNNer.losses.perceptual_loss import (
     VGG19_CONV_LAYER_WEIGHTS,
@@ -266,3 +267,30 @@ class TestLosses:
 
         print(mssimlum_fn(pred, gt))
         print(mssimnolum_fn(pred, gt))
+
+    def test_flip_inference_mode_then_train_backward(self) -> None:
+        loss_fn = FLIPLoss(1.0)
+        ref = torch.rand(1, 3, 16, 16)
+        with torch.inference_mode():
+            _ = loss_fn(torch.rand(1, 3, 16, 16), ref)
+
+        pred = torch.rand(1, 3, 16, 16, requires_grad=True)
+        loss = loss_fn(pred, ref)
+        loss.backward()
+        assert pred.grad is not None
+        assert torch.isfinite(pred.grad).all()
+
+    def test_ldl_local_weights_flat_region_precision(self) -> None:
+        torch.manual_seed(0)
+        residual = torch.full((1, 1, 24, 24), 1.0) + torch.randn(1, 1, 24, 24) * 1e-4
+        pad = 3
+        ref_unfold = (
+            torch.nn.functional.pad(residual, [pad, pad, pad, pad], mode="reflect")
+            .unfold(2, 7, 1)
+            .unfold(3, 7, 1)
+            .var(dim=(-1, -2), unbiased=True, keepdim=True)
+            .squeeze(-1)
+            .squeeze(-1)
+        )
+        actual = get_local_weights(residual, 7)
+        torch.testing.assert_close(actual, ref_unfold, atol=1e-10, rtol=1e-4)

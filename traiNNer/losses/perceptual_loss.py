@@ -208,8 +208,6 @@ class PerceptualLoss(nn.Module):
         self.vgg = VGG(list(layer_weights.keys()), antialiased=antialiased).to(
             memory_format=torch.channels_last
         )  # pyright: ignore[reportCallIssue]
-        self._fp16_conv_cache: dict[int, tuple[Tensor, Tensor]] = {}
-        self._fp16_cache_device: torch.device | None = None
 
         if alpha is None:
             alpha = []
@@ -339,17 +337,6 @@ class PerceptualLoss(nn.Module):
         matters more the closer x gets to gt. That lets the convs run in fp16 and
         still be more accurate than separate fp32 (TF32) passes."""
         vgg = self.vgg
-        if self._fp16_cache_device != x.device:
-            self._fp16_conv_cache.clear()
-            for stage in vgg.stages.values():
-                for m in stage.children():
-                    if isinstance(m, nn.Conv2d):
-                        assert m.bias is not None
-                        self._fp16_conv_cache[id(m)] = (
-                            m.weight.detach().half(),
-                            m.bias.detach().half(),
-                        )
-            self._fp16_cache_device = x.device
         with torch.autocast(x.device.type, enabled=False):
             x, gt = x.float(), gt.detach().float()
             d, token = _UnscaleInputGrad.apply((x - gt) / vgg.std)  # pyright: ignore[reportGeneralTypeIssues,reportOperatorIssue]
@@ -359,9 +346,10 @@ class PerceptualLoss(nn.Module):
             for stage in vgg.stages.values():
                 for m in stage.children():
                     if isinstance(m, nn.Conv2d):
-                        weight, bias = self._fp16_conv_cache[id(m)]
+                        assert m.bias is not None
+                        weight = m.weight.half()
                         with torch.no_grad():
-                            a = _conv_fp16(m, a, weight, bias)
+                            a = _conv_fp16(m, a, weight, m.bias.half())
                         d = _conv_fp16(m, d, weight, None)
                     else:
                         with torch.no_grad():
@@ -378,9 +366,7 @@ class PerceptualLoss(nn.Module):
         if self.criterion2 is None and self.criterion1 is not None:
             return self._reduce_delta(self.forward_delta(x, gt))
 
-        x_vgg = self.forward_once(x)
-        with torch.no_grad():
-            gt_vgg = self.forward_once(gt.detach())
+        x_vgg, gt_vgg = self.forward_once(x), self.forward_once(gt.detach())
 
         losses: dict[str, Tensor] = {}
         total = torch.zeros((), device=x.device)

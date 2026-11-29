@@ -206,8 +206,7 @@ class ADISTSLoss(torch.nn.Module):
         assert x.shape == y.shape
 
         feats_x = self.forward_once(x)
-        with torch.no_grad():
-            feats_y = self.forward_once(y)
+        feats_y = self.forward_once(y)
 
         ps_x = self.compute_prob(feats_x)
 

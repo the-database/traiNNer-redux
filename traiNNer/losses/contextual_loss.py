@@ -90,14 +90,13 @@ class ContextualLoss(nn.Module):
 
     def forward(self, images: Tensor, gt: Tensor) -> Tensor:
         if hasattr(self, "vgg_model"):
-            assert images.shape[1] == 3 and gt.shape[1] == 3, (
-                "VGG model takes 3 channel images."
-            )
+            assert (
+                images.shape[1] == 3 and gt.shape[1] == 3
+            ), "VGG model takes 3 channel images."
 
             loss = images.new_zeros(())
             vgg_images = self.vgg_model(images)
-            with torch.no_grad():
-                vgg_gt = self.vgg_model(gt)
+            vgg_gt = self.vgg_model(gt)
 
             for key in self.layer_weights:
                 if self.crop_quarter:

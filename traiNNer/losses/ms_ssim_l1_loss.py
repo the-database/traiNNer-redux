@@ -55,18 +55,6 @@ class MSSSIML1Loss(nn.Module):
         g /= g.sum()
         return g.reshape(-1)
 
-    def _fspecial_gauss_2d(self, size: int, sigma: float) -> Tensor:
-        """Create 2-D gauss kernel
-        Args:
-            size (int): the size of gauss kernel
-            sigma (float): sigma of normal distribution
-
-        Returns:
-            torch.Tensor: 2D kernel (size x size)
-        """
-        gaussian_vec = self._fspecial_gauss_1d(size, sigma)
-        return torch.outer(gaussian_vec, gaussian_vec)
-
     def _gaussian_conv(self, inp: Tensor) -> Tensor:
         assert isinstance(self.g_masks_v, Tensor)
         assert isinstance(self.g_masks_h, Tensor)
@@ -80,10 +68,9 @@ class MSSSIML1Loss(nn.Module):
         assert isinstance(self.g_masks_v, Tensor)
         assert isinstance(self.g_masks_h, Tensor)
         mux = self._gaussian_conv(x)
-        with torch.no_grad():
-            muy = self._gaussian_conv(y)
-            muy2 = muy * muy
-            sigmay2 = self._gaussian_conv(y * y) - muy2
+        muy = self._gaussian_conv(y)
+        muy2 = muy * muy
+        sigmay2 = self._gaussian_conv(y * y) - muy2
 
         mux2 = mux * mux
         muxy = mux * muy

@@ -160,8 +160,7 @@ class DISTSLoss(nn.Module):
     def forward(self, x: Tensor, y: Tensor) -> Tensor:
         if self.as_loss:
             feats0 = self.forward_once(x)
-            with torch.no_grad():
-                feats1 = self.forward_once(y)
+            feats1 = self.forward_once(y)
         else:
             with torch.no_grad():
                 feats0 = self.forward_once(x)

@@ -8,7 +8,9 @@ import msgspec
 import numpy as np
 import pytest
 import torch
+from PIL import Image
 from traiNNer.data.paired_image_dataset import PairedImageDataset
+from traiNNer.utils.img_util import img2rgb, vipsimfrompath
 from traiNNer.utils.options import derive_train_patch_size
 from traiNNer.utils.redux_options import DatasetOptions
 
@@ -227,3 +229,15 @@ def test_corrupt_cached_image_names_its_file(tmp_path: Path) -> None:
     dataset.paths[0]["gt_path"] = str(path)
     with pytest.raises(OSError, match=r"truncated\.png"):
         dataset[0]
+
+
+def test_gray_alpha_png_loads_without_error(tmp_path: Path) -> None:
+    gray = np.full((16, 16), 128, dtype=np.uint8)
+    alpha = np.full((16, 16), 200, dtype=np.uint8)
+    la_img = Image.fromarray(np.stack([gray, alpha], axis=-1), mode="LA")
+    png_path = tmp_path / "gray_alpha.png"
+    la_img.save(png_path)
+
+    vips_img = vipsimfrompath(str(png_path))
+    rgb = img2rgb(vips_img.numpy())
+    assert rgb.shape == (16, 16, 3)

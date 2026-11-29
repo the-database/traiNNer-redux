@@ -63,13 +63,14 @@ from traiNNer.utils.registry import LOSS_REGISTRY
 
 @lru_cache(maxsize=8)
 def _cached_illuminants(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    ref = torch.tensor(
-        [[[0.950428545]], [[1.000000000]], [[1.088900371]]], device=device
-    )
-    inv = torch.tensor(
-        [[[1.052156925]], [[1.000000000]], [[0.918357670]]], device=device
-    )
-    return ref, inv
+    with torch.inference_mode(False):
+        ref = torch.tensor(
+            [[[0.950428545]], [[1.000000000]], [[1.088900371]]], device=device
+        )
+        inv = torch.tensor(
+            [[[1.052156925]], [[1.000000000]], [[0.918357670]]], device=device
+        )
+        return ref, inv
 
 
 @lru_cache(maxsize=16)
@@ -94,16 +95,17 @@ def _cached_xyz_matrix(to_xyz: bool, device: torch.device) -> torch.Tensor:
         a31 = 0.055639423
         a32 = -0.204011202
         a33 = 1.057148933
-    return torch.tensor(
-        [[a11, a12, a13], [a21, a22, a23], [a31, a32, a33]],
-        dtype=torch.float32,
-        device=device,
-    )
+    with torch.inference_mode(False):
+        return torch.tensor(
+            [[a11, a12, a13], [a21, a22, a23], [a31, a32, a33]],
+            dtype=torch.float32,
+            device=device,
+        )
 
 
 @lru_cache(maxsize=16)
 def _cached_cmax(qc: float, eps: float) -> float:
-    with torch.no_grad():
+    with torch.inference_mode(False), torch.no_grad():
         green = hunt_adjustment(
             color_space_transform(
                 torch.tensor([[[0.0]], [[1.0]], [[0.0]]]).unsqueeze(0), "linrgb2lab"
@@ -154,9 +156,8 @@ class FLIPLoss(nn.Module):
         :return: float containing the mean FLIP error (in the range [0,1]) between the LDR reference and test images in the batch
         """
         # LDR-FLIP expects non-NaN values in [0,1] as input
-        with torch.no_grad():
-            reference = torch.clamp(reference, 0, 1)
-            reference_opponent = color_space_transform(reference, "srgb2ycxcz")
+        reference = torch.clamp(reference, 0, 1)
+        reference_opponent = color_space_transform(reference, "srgb2ycxcz")
         test = torch.clamp(test, 0, 1)
         test_opponent = color_space_transform(test, "srgb2ycxcz")
 
@@ -198,11 +199,10 @@ def compute_ldrflip(test, reference, pixels_per_degree, qc, qf, pc, pt, eps):
     s_rg, radius_rg = generate_spatial_filter(pixels_per_degree, "RG", device)
     s_by, radius_by = generate_spatial_filter(pixels_per_degree, "BY", device)
     radius = max(radius_a, radius_rg, radius_by)
-    with torch.no_grad():
-        filtered_reference = spatial_filter(reference, s_a, s_rg, s_by, radius)
-        preprocessed_reference = hunt_adjustment(
-            color_space_transform(filtered_reference, "linrgb2lab")
-        )
+    filtered_reference = spatial_filter(reference, s_a, s_rg, s_by, radius)
+    preprocessed_reference = hunt_adjustment(
+        color_space_transform(filtered_reference, "linrgb2lab")
+    )
     filtered_test = spatial_filter(test, s_a, s_rg, s_by, radius)
 
     # Perceptually Uniform Color Space
@@ -218,10 +218,9 @@ def compute_ldrflip(test, reference, pixels_per_degree, qc, qf, pc, pt, eps):
 
     # --- Feature pipeline ---
     # Extract and normalize Yy component
-    with torch.no_grad():
-        ref_y = (reference[:, 0:1, :, :] + 16) / 116
-        edges_reference = feature_detection(ref_y, pixels_per_degree, "edge")
-        points_reference = feature_detection(ref_y, pixels_per_degree, "point")
+    ref_y = (reference[:, 0:1, :, :] + 16) / 116
+    edges_reference = feature_detection(ref_y, pixels_per_degree, "edge")
+    points_reference = feature_detection(ref_y, pixels_per_degree, "point")
     test_y = (test[:, 0:1, :, :] + 16) / 116
 
     # Edge and point detection
@@ -299,7 +298,8 @@ def generate_spatial_filter(pixels_per_degree, channel, device=None):
         np.pi / b2
     ) * np.exp(-(np.pi**2) * z / b2)
     g = g / np.sum(g)
-    g = torch.tensor(g, dtype=torch.float32, device=device).unsqueeze(0).unsqueeze(0)
+    with torch.inference_mode(False):
+        g = torch.tensor(g, dtype=torch.float32, device=device).unsqueeze(0).unsqueeze(0)
 
     return g, r
 
@@ -392,12 +392,13 @@ def _cached_feature_kernel(pixels_per_degree, feature_type, device):
         Gx = np.multiply(x**2 / (sd * sd) - 1, g)
     negative_weights_sum = -np.sum(Gx[Gx < 0])
     positive_weights_sum = np.sum(Gx[Gx > 0])
-    Gx_t = torch.tensor(Gx, dtype=torch.float32, device=device)
-    Gx_t = torch.where(
-        Gx_t < 0, Gx_t / negative_weights_sum, Gx_t / positive_weights_sum
-    )
-    Gx_t = Gx_t.unsqueeze(0).unsqueeze(0)
-    Gy_t = torch.transpose(Gx_t, 2, 3).contiguous()
+    with torch.inference_mode(False):
+        Gx_t = torch.tensor(Gx, dtype=torch.float32, device=device)
+        Gx_t = torch.where(
+            Gx_t < 0, Gx_t / negative_weights_sum, Gx_t / positive_weights_sum
+        )
+        Gx_t = Gx_t.unsqueeze(0).unsqueeze(0)
+        Gy_t = torch.transpose(Gx_t, 2, 3).contiguous()
     return Gx_t, Gy_t, radius
 
 

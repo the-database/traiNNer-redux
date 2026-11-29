@@ -122,36 +122,21 @@ class CUDAPrefetcher(CPUPrefetcher):
             else torch.preserve_format
         )
 
-    def _transfer(self, batch: Any) -> Any:
-        with torch.cuda.stream(self.stream):
-            for key, value in batch.items():
-                if isinstance(value, torch.Tensor):
-                    batch[key] = value.to(
-                        device=self.stream.device,
-                        memory_format=self.memory_format
-                        if value.ndim == 4
-                        else torch.preserve_format,
-                        non_blocking=True,
-                    )
-        return batch
-
     def __iter__(self) -> Iterator:
-        it = iter(self.ori_loader)
-        try:
-            current = self._transfer(next(it))
-        except StopIteration:
-            return
-
-        while True:
+        for batch in self.ori_loader:
+            with torch.cuda.stream(self.stream):
+                for key, value in batch.items():
+                    if isinstance(value, torch.Tensor):
+                        batch[key] = value.to(
+                            device=self.stream.device,
+                            memory_format=self.memory_format
+                            if value.ndim == 4
+                            else torch.preserve_format,
+                            non_blocking=True,
+                        )
             consumer = torch.cuda.current_stream(self.stream.device)
             consumer.wait_stream(self.stream)
-            for value in current.values():
+            for value in batch.values():
                 if isinstance(value, torch.Tensor):
                     value.record_stream(consumer)
-            try:
-                nxt = self._transfer(next(it))
-            except StopIteration:
-                yield current
-                return
-            yield current
-            current = nxt
+            yield batch
