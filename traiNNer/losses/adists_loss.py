@@ -206,12 +206,12 @@ class ADISTSLoss(torch.nn.Module):
         assert x.shape == y.shape
 
         feats_x = self.forward_once(x)
-        feats_y = self.forward_once(y)
+        with torch.no_grad():
+            feats_y = self.forward_once(y)
 
         ps_x = self.compute_prob(feats_x)
 
-        pad = nn.ReflectionPad2d(0)
-        d = torch.tensor(0, device=x.device)
+        d = x.new_zeros(())
         weight = []
         for k in range(len(self.chns)):
             weight.append(self.entropy(feats_x[k]))
@@ -233,14 +233,14 @@ class ADISTSLoss(torch.nn.Module):
             feat_y = F.normalize(feats_y[k], dim=(2, 3))  # type: ignore
             try:
                 x_mean = F.conv2d(
-                    pad(feat_x),
+                    feat_x,
                     self.windows[k],
                     stride=1,
                     padding=0,
                     groups=self.chns[k],
                 )
                 y_mean = F.conv2d(
-                    pad(feat_y),
+                    feat_y,
                     self.windows[k],
                     stride=1,
                     padding=0,
@@ -248,7 +248,7 @@ class ADISTSLoss(torch.nn.Module):
                 )
                 x_var = (
                     F.conv2d(
-                        pad(feat_x**2),
+                        feat_x**2,
                         self.windows[k],
                         stride=1,
                         padding=0,
@@ -258,7 +258,7 @@ class ADISTSLoss(torch.nn.Module):
                 )
                 y_var = (
                     F.conv2d(
-                        pad(feat_y**2),
+                        feat_y**2,
                         self.windows[k],
                         stride=1,
                         padding=0,
@@ -268,7 +268,7 @@ class ADISTSLoss(torch.nn.Module):
                 )
                 xy_cov = (
                     F.conv2d(
-                        pad(feat_x * feat_y),
+                        feat_x * feat_y,
                         self.windows[k],
                         stride=1,
                         padding=0,

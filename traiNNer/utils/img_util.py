@@ -102,7 +102,7 @@ def tensor2float32(tensor: Tensor) -> Tensor:
     else:
         max_val = torch.iinfo(tensor.dtype).max
         tensor = tensor.to(dtype=torch.float32)
-        tensor = tensor / max_val
+        tensor.div_(max_val)
 
     return tensor
 

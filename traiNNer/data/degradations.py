@@ -1,6 +1,7 @@
 import math
 import random
 from collections.abc import Sequence
+from functools import lru_cache
 
 import cv2
 import numpy as np
@@ -37,6 +38,14 @@ def sigma_matrix2(sig_x: float, sig_y: float, theta: float) -> np.ndarray:
     return np.dot(u_matrix, np.dot(d_matrix, u_matrix.T))
 
 
+def _inv2x2(m: np.ndarray) -> np.ndarray:
+    a, b = float(m[0, 0]), float(m[0, 1])
+    c, d = float(m[1, 0]), float(m[1, 1])
+    inv_det = 1.0 / (a * d - b * c)
+    return np.array([[d * inv_det, -b * inv_det], [-c * inv_det, a * inv_det]])
+
+
+@lru_cache(maxsize=16)
 def mesh_grid(kernel_size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Generate the mesh grid, centering at zero.
 
@@ -56,6 +65,9 @@ def mesh_grid(kernel_size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             yy.reshape(kernel_size * kernel_size, 1),
         )
     ).reshape(kernel_size, kernel_size, 2)
+    xy.setflags(write=False)
+    xx.setflags(write=False)
+    yy.setflags(write=False)
     return xy, xx, yy
 
 
@@ -70,7 +82,7 @@ def pdf2(sigma_matrix: np.ndarray, grid: np.ndarray) -> np.ndarray:
     Returns:
         kernel (ndarrray): un-normalized kernel.
     """
-    inverse_sigma = np.linalg.inv(sigma_matrix)
+    inverse_sigma = _inv2x2(sigma_matrix)
     kernel = np.exp(-0.5 * np.sum(np.dot(grid, inverse_sigma) * grid, 2))
     return kernel
 
@@ -161,7 +173,7 @@ def bivariate_generalized_gaussian(
         sigma_matrix = np.array([[sig_x**2, 0], [0, sig_x**2]])
     else:
         sigma_matrix = sigma_matrix2(sig_x, sig_y, theta)
-    inverse_sigma = np.linalg.inv(sigma_matrix)
+    inverse_sigma = _inv2x2(sigma_matrix)
     kernel = np.exp(
         -0.5 * np.power(np.sum(np.dot(grid, inverse_sigma) * grid, 2), beta)
     )
@@ -204,7 +216,7 @@ def bivariate_plateau(
         sigma_matrix = np.array([[sig_x**2, 0], [0, sig_x**2]])
     else:
         sigma_matrix = sigma_matrix2(sig_x, sig_y, theta)
-    inverse_sigma = np.linalg.inv(sigma_matrix)
+    inverse_sigma = _inv2x2(sigma_matrix)
     kernel = np.reciprocal(
         np.power(np.sum(np.dot(grid, inverse_sigma) * grid, 2), beta) + 1
     )

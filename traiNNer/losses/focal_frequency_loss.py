@@ -72,42 +72,34 @@ class FFLoss(nn.Module):
     def loss_formulation(
         self, recon_freq: Tensor, real_freq: Tensor, matrix: Tensor | None = None
     ) -> Tensor:
+        # frequency distance using (squared) Euclidean distance
+        tmp = (recon_freq - real_freq) ** 2
+        freq_distance = tmp[..., 0] + tmp[..., 1]
+
         # spectrum weight matrix
         if matrix is not None:
             # if the matrix is predefined
             weight_matrix = matrix.detach()
         else:
             # if the matrix is calculated online: continuous, dynamic, based on current Euclidean distance
-            matrix_tmp = (recon_freq - real_freq) ** 2
-            matrix_tmp = (
-                torch.sqrt(matrix_tmp[..., 0] + matrix_tmp[..., 1]) ** self.alpha
-            )
+            with torch.no_grad():
+                matrix_tmp = torch.sqrt(freq_distance) ** self.alpha
 
-            # whether to adjust the spectrum weight matrix by logarithm
-            if self.log_matrix:
-                matrix_tmp = torch.log(matrix_tmp + 1.0)
+                # whether to adjust the spectrum weight matrix by logarithm
+                if self.log_matrix:
+                    matrix_tmp = torch.log(matrix_tmp + 1.0)
 
-            # whether to calculate the spectrum weight matrix using batch-based statistics
-            if self.batch_matrix:
-                matrix_tmp = matrix_tmp / matrix_tmp.max()
-            else:
-                matrix_tmp = (
-                    matrix_tmp
-                    / matrix_tmp.max(-1).values.max(-1).values[:, :, :, None, None]
-                )
+                # whether to calculate the spectrum weight matrix using batch-based statistics
+                if self.batch_matrix:
+                    matrix_tmp = matrix_tmp / matrix_tmp.max()
+                else:
+                    matrix_tmp = (
+                        matrix_tmp
+                        / matrix_tmp.max(-1).values.max(-1).values[:, :, :, None, None]
+                    )
 
-            matrix_tmp[torch.isnan(matrix_tmp)] = 0.0
-            matrix_tmp = torch.clamp(matrix_tmp, min=0.0, max=1.0)
-            weight_matrix = matrix_tmp.clone().detach()
-
-        assert weight_matrix.min().item() >= 0 and weight_matrix.max().item() <= 1, (
-            "The values of spectrum weight matrix should be in the range [0, 1], "
-            f"but got Min: {weight_matrix.min().item():.10f} Max: {weight_matrix.max().item():.10f}"
-        )
-
-        # frequency distance using (squared) Euclidean distance
-        tmp = (recon_freq - real_freq) ** 2
-        freq_distance = tmp[..., 0] + tmp[..., 1]
+                matrix_tmp = torch.nan_to_num(matrix_tmp, nan=0.0)
+                weight_matrix = torch.clamp(matrix_tmp, min=0.0, max=1.0)
 
         # dynamic spectrum weighting (Hadamard product)
         loss = weight_matrix * freq_distance
@@ -126,7 +118,8 @@ class FFLoss(nn.Module):
                 Default: None (If set to None: calculated online, dynamic).
         """
         pred_freq = self.tensor2freq(pred)
-        target_freq = self.tensor2freq(target)
+        with torch.no_grad():
+            target_freq = self.tensor2freq(target)
 
         # whether to use minibatch average spectrum
         if self.ave_spectrum:

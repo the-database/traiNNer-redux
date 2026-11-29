@@ -89,18 +89,15 @@ class ContextualLoss(nn.Module):
             self.calculate_loss = self.calculate_cx_loss
 
     def forward(self, images: Tensor, gt: Tensor) -> Tensor:
-        device = images.device
-
         if hasattr(self, "vgg_model"):
             assert images.shape[1] == 3 and gt.shape[1] == 3, (
                 "VGG model takes 3 channel images."
             )
 
-            loss = torch.tensor(0, device=images.device)
+            loss = images.new_zeros(())
             vgg_images = self.vgg_model(images)
-            vgg_images = {k: v.clone().to(device) for k, v in vgg_images.items()}
-            vgg_gt = self.vgg_model(gt)
-            vgg_gt = {k: v.to(device) for k, v in vgg_gt.items()}
+            with torch.no_grad():
+                vgg_gt = self.vgg_model(gt)
 
             for key in self.layer_weights:
                 if self.crop_quarter:
@@ -142,15 +139,10 @@ class ContextualLoss(nn.Module):
         tensor = tensor.view(n, c, s)
         device = tensor.device
         if indices is None:
-            indices = torch.randperm(s)[:num].contiguous().type_as(tensor).long()
-
-            indices = indices.clamp(
-                indices.min(),
-                tensor.shape[-1] - 1,  # type: ignore
-            )
-            assert indices is not None
+            indices = torch.randperm(s, device=device)[:num]
             indices = indices.view(1, 1, -1).expand(n, c, -1)
-        indices = indices.to(device)
+        elif indices.device != device:
+            indices = indices.to(device)
 
         res = torch.gather(tensor, index=indices, dim=-1)
         return res, indices
@@ -221,21 +213,9 @@ class ContextualLoss(nn.Module):
 
         square_i = torch.sum(ivecs * ivecs, dim=1, keepdim=False)
         square_t = torch.sum(tvecs * tvecs, dim=1, keepdim=False)
-        # raw_distance
-        raw_distance = []
-        for i in range(n):
-            ivec, tvec, s_i, s_t = (
-                ivecs[i, ...],
-                tvecs[i, ...],
-                square_i[i, ...],
-                square_t[i, ...],
-            )
-            # matrix multiplication
-            ab = ivec.permute(1, 0) @ tvec
-            dist = s_i.view(-1, 1) + s_t.view(1, -1) - 2 * ab
-            raw_distance.append(dist.view(1, h, w, h * w))
-        raw_distance = torch.cat(raw_distance, dim=0)
-        raw_distance = torch.clamp(raw_distance, 0.0)
+        ab = torch.bmm(ivecs.transpose(1, 2), tvecs)
+        dist = square_i.unsqueeze(2) + square_t.unsqueeze(1) - 2 * ab
+        raw_distance = dist.view(n, h, w, h * w).clamp(min=0.0)
         return raw_distance
 
     @staticmethod

@@ -26,16 +26,18 @@ class MSSSIML1Loss(nn.Module):
         self.pad = int(2 * gaussian_sigmas[-1])
         self.alpha = alpha
         filter_size = int(4 * gaussian_sigmas[-1] + 1)
-        g_masks = torch.zeros((3 * len(gaussian_sigmas), 1, filter_size, filter_size))
+        g_masks_v = torch.zeros((3 * len(gaussian_sigmas), 1, filter_size, 1))
+        g_masks_h = torch.zeros((3 * len(gaussian_sigmas), 1, 1, filter_size))
         for idx, sigma in enumerate(gaussian_sigmas):
+            g1d = self._fspecial_gauss_1d(filter_size, sigma)
             # r0,g0,b0,r1,g1,b1,...,rM,gM,bM
-            g_masks[3 * idx + 0, 0, :, :] = self._fspecial_gauss_2d(filter_size, sigma)
-            g_masks[3 * idx + 1, 0, :, :] = self._fspecial_gauss_2d(filter_size, sigma)
-            g_masks[3 * idx + 2, 0, :, :] = self._fspecial_gauss_2d(filter_size, sigma)
-        self.g_masks = g_masks.to(
-            torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            # "cpu"
-        )
+            for c in range(3):
+                g_masks_v[3 * idx + c, 0, :, 0] = g1d
+                g_masks_h[3 * idx + c, 0, 0, :] = g1d
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.register_buffer("g_masks_v", g_masks_v.to(device))
+        self.register_buffer("g_masks_h", g_masks_h.to(device))
+        self.num_groups_out = 3 * len(gaussian_sigmas)
         self.loss_weight = loss_weight
 
     def _fspecial_gauss_1d(self, size: int, sigma: float) -> Tensor:
@@ -65,18 +67,29 @@ class MSSSIML1Loss(nn.Module):
         gaussian_vec = self._fspecial_gauss_1d(size, sigma)
         return torch.outer(gaussian_vec, gaussian_vec)
 
+    def _gaussian_conv(self, inp: Tensor) -> Tensor:
+        assert isinstance(self.g_masks_v, Tensor)
+        assert isinstance(self.g_masks_h, Tensor)
+        out = F.conv2d(inp, self.g_masks_v, groups=3, padding=(self.pad, 0))
+        return F.conv2d(
+            out, self.g_masks_h, groups=self.num_groups_out, padding=(0, self.pad)
+        )
+
     @torch.amp.custom_fwd(cast_inputs=torch.float32, device_type="cuda")  # pyright: ignore[reportPrivateImportUsage] # https://github.com/pytorch/pytorch/issues/131765
     def forward(self, x: Tensor, y: Tensor) -> Tensor:
-        mux = F.conv2d(x, self.g_masks, groups=3, padding=self.pad)
-        muy = F.conv2d(y, self.g_masks, groups=3, padding=self.pad)
+        assert isinstance(self.g_masks_v, Tensor)
+        assert isinstance(self.g_masks_h, Tensor)
+        mux = self._gaussian_conv(x)
+        with torch.no_grad():
+            muy = self._gaussian_conv(y)
+            muy2 = muy * muy
+            sigmay2 = self._gaussian_conv(y * y) - muy2
 
         mux2 = mux * mux
-        muy2 = muy * muy
         muxy = mux * muy
 
-        sigmax2 = F.conv2d(x * x, self.g_masks, groups=3, padding=self.pad) - mux2
-        sigmay2 = F.conv2d(y * y, self.g_masks, groups=3, padding=self.pad) - muy2
-        sigmaxy = F.conv2d(x * y, self.g_masks, groups=3, padding=self.pad) - muxy
+        sigmax2 = self._gaussian_conv(x * x) - mux2
+        sigmaxy = self._gaussian_conv(x * y) - muxy
 
         # l(j), cs(j) in MS-SSIM
         l = (2 * muxy + self.C1) / (mux2 + muy2 + self.C1)  # [B, 15, H, W]
@@ -90,10 +103,15 @@ class MSSSIML1Loss(nn.Module):
         loss_l1 = F.l1_loss(x, y, reduction="none")  # [B, 3, H, W]
         # average l1 loss in 3 channels
         gaussian_l1 = F.conv2d(
-            loss_l1,
-            self.g_masks.narrow(dim=0, start=-3, length=3),
+            F.conv2d(
+                loss_l1,
+                self.g_masks_v.narrow(dim=0, start=-3, length=3),
+                groups=3,
+                padding=(self.pad, 0),
+            ),
+            self.g_masks_h.narrow(dim=0, start=-3, length=3),
             groups=3,
-            padding=self.pad,
+            padding=(0, self.pad),
         ).mean(1)  # [B, H, W]
 
         loss_mix = self.alpha * loss_ms_ssim + (1 - self.alpha) * gaussian_l1 / self.DR

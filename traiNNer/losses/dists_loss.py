@@ -109,8 +109,12 @@ class DISTSLoss(nn.Module):
 
         self.chns = [3, 64, 128, 256, 512, 512]
 
-        alpha_param = nn.Parameter(torch.randn(1, sum(self.chns), 1, 1))
-        beta_param = nn.Parameter(torch.randn(1, sum(self.chns), 1, 1))
+        alpha_param = nn.Parameter(
+            torch.randn(1, sum(self.chns), 1, 1), requires_grad=False
+        )
+        beta_param = nn.Parameter(
+            torch.randn(1, sum(self.chns), 1, 1), requires_grad=False
+        )
         assert isinstance(alpha_param, nn.Parameter) and isinstance(
             beta_param, nn.Parameter
         )
@@ -156,13 +160,14 @@ class DISTSLoss(nn.Module):
     def forward(self, x: Tensor, y: Tensor) -> Tensor:
         if self.as_loss:
             feats0 = self.forward_once(x)
-            feats1 = self.forward_once(y)
+            with torch.no_grad():
+                feats1 = self.forward_once(y)
         else:
             with torch.no_grad():
                 feats0 = self.forward_once(x)
                 feats1 = self.forward_once(y)
-        dist1 = torch.tensor(0, device=x.device)
-        dist2 = torch.tensor(0, device=x.device)
+        dist1 = x.new_zeros(())
+        dist2 = x.new_zeros(())
         c1 = 1e-6
         c2 = 1e-6
 
