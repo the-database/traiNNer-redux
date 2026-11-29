@@ -20,10 +20,26 @@ def get_desc(field_type: type) -> str:
     return ""
 
 
+def literal_values(field_type: Any) -> list[str]:
+    """Values of a Literal field, including an optional one (Literal[...] | None).
+
+    Empty for anything else, including unions with other types (Literal[...] | int).
+    """
+    if get_origin(field_type) is Literal:
+        return list(get_args(field_type))
+    if get_origin(field_type) in {Union, UnionType}:
+        members = [t for t in get_args(field_type) if t is not NoneType]
+        if all(get_origin(t) is Literal for t in members):
+            return [v for t in members for v in get_args(t)]
+    return []
+
+
 def type_to_str(field_name: str, field_type: type) -> str:
     origin_type = get_origin(field_type)
     if origin_type is Annotated:
         args = get_args(field_type)
+        if literal_values(args[0]):
+            return "Literal"
         if get_origin(args[0]) in {Union, UnionType}:
             types = [
                 t.__name__ for t in get_args(args[0]) if t is not NoneType
@@ -41,13 +57,8 @@ def type_to_str(field_name: str, field_type: type) -> str:
 
 
 def get_literal_options(field_type: type) -> str:
-    origin_type = get_origin(field_type)
-    if origin_type is Annotated:
-        args = get_args(field_type)
-        if get_origin(args[0]) is Literal:
-            literals = get_args(args[0])
-            # print("ohno", field_type, literals)
-            return ", ".join(literals)
+    if get_origin(field_type) is Annotated:
+        return ", ".join(literal_values(get_args(field_type)[0]))
     return ""
 
 

@@ -1314,6 +1314,36 @@ upsampler: pixelshuffle
 resi_connection: 1conv
 num_feat: 64
 ```
+### HEART
+#### heart
+
+
+```yaml
+type: heart
+img_size: 64
+patch_size: 1
+in_chans: 3
+embed_dim: 180
+depths: [6, 6, 6, 6, 6, 6]
+num_heads: [6, 6, 6, 6, 6, 6]
+window_size: 32
+compress_ratio: 3
+squeeze_factor: 30
+conv_scale: 0.01
+mlp_ratio: 2.0
+drop_rate: 0.0
+drop_path_rate: 0.1
+ape: false
+patch_norm: true
+use_checkpoint: false
+upsampler: pixelshuffle
+resi_connection: 1conv
+num_feat: 64
+rank: 8
+rib_hidden_dim: 32
+rib_n_freqs: 10
+attention_freq: 2
+```
 ### HiT_SIR
 #### hit_sir
 
@@ -1567,6 +1597,17 @@ width: 64
 enc_blk_nums: ~
 middle_blk_num: 12
 dec_blk_nums: ~
+```
+### NERVE
+#### nerve
+
+
+```yaml
+type: nerve
+in_ch: 3
+out_ch: 3
+dim: 64
+n_blocks: 24
 ```
 ### OmniSR
 #### omnisr
@@ -2362,19 +2403,6 @@ num_blocks: 6
 residual: true
 img_range: 255.0
 use_checkpoint: false
-```
-### TemporalSPAN
-#### temporalspan
-
-
-```yaml
-type: temporalspan
-num_in_ch: 3
-num_out_ch: 3
-num_frames: 5
-feature_channels: 48
-bias: true
-history_channels: 12
 ```
 ### Unet
 #### unetsegmentation
