@@ -427,6 +427,11 @@
   Type: bool
 
 
+### reuse_d_fake_forward
+
+  Whether the discriminator's update reuses the discriminator forward on the generator output from the generator's GAN loss, instead of running it again. Saves one of the three discriminator forwards per iteration. The gradients are the same, except that spectral norm runs one power iteration fewer per iteration, and a discriminator with batch norm or dropout sees one forward fewer.
+
+  Type: bool
 ### optim_g
 
   The optimizer to use for the generator model.
