@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 # docres_arch.py
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -192,18 +194,14 @@ class DocRes(nn.Module):
         inp_channels: int = 3,
         out_channels: int = 3,
         dim: int = 48,
-        num_blocks: list[int] | None = None,
+        num_blocks: Sequence[int] = (2, 3, 3, 4),
         num_refinement_blocks: int = 4,
-        heads: list[int] | None = None,
+        heads: Sequence[int] = (1, 2, 4, 8),
         ffn_expansion_factor: float = 2.66,
         bias: bool = False,
         LayerNorm_type: str = "WithBias",  # noqa: N803
         dual_pixel_task: bool = True,
     ) -> None:
-        if heads is None:
-            heads = [1, 2, 4, 8]
-        if num_blocks is None:
-            num_blocks = [2, 3, 3, 4]
         super().__init__()
 
         # Auto-detect logic
@@ -421,19 +419,15 @@ def docres_base(
     inp_channels: int = 3,
     out_channels: int = 3,
     dim: int = 48,
-    num_blocks: list[int] | None = None,
+    num_blocks: Sequence[int] = (2, 3, 3, 4),
     num_refinement_blocks: int = 4,
-    heads: list[int] | None = None,
+    heads: Sequence[int] = (1, 2, 4, 8),
     ffn_expansion_factor: float = 2.66,
     bias: bool = False,
     LayerNorm_type: str = "WithBias",  # noqa: N803
     dual_pixel_task: bool = True,
     scale: int | None = None,
 ) -> DocRes:
-    if heads is None:
-        heads = [1, 2, 4, 8]
-    if num_blocks is None:
-        num_blocks = [2, 3, 3, 4]
     return DocRes(
         inp_channels=inp_channels,
         out_channels=out_channels,
@@ -454,19 +448,15 @@ def docres_large(
     inp_channels: int = 3,
     out_channels: int = 3,
     dim: int = 64,
-    num_blocks: list[int] | None = None,
+    num_blocks: Sequence[int] = (3, 4, 4, 6),
     num_refinement_blocks: int = 6,
-    heads: list[int] | None = None,
+    heads: Sequence[int] = (2, 4, 8, 16),
     ffn_expansion_factor: float = 2.66,
     bias: bool = False,
     LayerNorm_type: str = "WithBias",  # noqa: N803
     dual_pixel_task: bool = True,
     scale: int | None = None,
 ) -> DocRes:
-    if heads is None:
-        heads = [2, 4, 8, 16]
-    if num_blocks is None:
-        num_blocks = [3, 4, 4, 6]
     return DocRes(
         inp_channels=inp_channels,
         out_channels=out_channels,
@@ -488,16 +478,12 @@ def docres_discriminator(
     inp_channels: int = 3,
     out_channels: int = 1,
     dim: int = 64,
-    num_blocks: list[int] | None = None,
-    heads: list[int] | None = None,
+    num_blocks: Sequence[int] = (1, 2, 2, 3),
+    heads: Sequence[int] = (1, 2, 4, 8),
     ffn_expansion_factor: float = 2.0,
     bias: bool = False,
     LayerNorm_type: str = "WithBias",  # noqa: N803
 ) -> nn.Module:
-    if heads is None:
-        heads = [1, 2, 4, 8]
-    if num_blocks is None:
-        num_blocks = [1, 2, 2, 3]
 
     class Discriminator(nn.Module):
         def __init__(self) -> None:
