@@ -2,8 +2,18 @@ import shutil
 from pathlib import Path
 
 import pytest
-from traiNNer.archs.arch_info import ALL_ARCHS, arch_folder_name, template_filename
-from traiNNer.utils.options import create_train_config, yaml_load
+from traiNNer.archs import ARCH_REGISTRY, SPANDREL_REGISTRY, TESTARCH_REGISTRY
+from traiNNer.archs.arch_info import (
+    ALL_ARCHS,
+    DEPRECATED_ARCHS,
+    arch_folder_name,
+    template_filename,
+)
+from traiNNer.utils.options import (
+    create_train_config,
+    list_train_variants,
+    yaml_load,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -21,6 +31,7 @@ def test_every_variant_has_all_training_templates() -> None:
         f"{arch_folder_name(arch)}/{template_filename(variant, otf, fromscratch)}"
         for arch in ALL_ARCHS
         for variant in arch["names"]
+        if variant.lower() not in DEPRECATED_ARCHS
         for otf in (False, True)
         for fromscratch in (False, True)
         if not (
@@ -31,6 +42,53 @@ def test_every_variant_has_all_training_templates() -> None:
         ).is_file()
     ]
     assert missing == []
+
+
+def test_deprecated_archs_have_no_training_templates() -> None:
+    leftover = [
+        f"{arch_folder_name(arch)}/{template_filename(variant, otf, fromscratch)}"
+        for arch in ALL_ARCHS
+        for variant in arch["names"]
+        if variant.lower() in DEPRECATED_ARCHS
+        for otf in (False, True)
+        for fromscratch in (False, True)
+        if (
+            REPO_ROOT
+            / "options/_templates/train"
+            / arch_folder_name(arch)
+            / template_filename(variant, otf, fromscratch)
+        ).is_file()
+    ]
+    assert leftover == []
+
+
+def test_deprecated_archs_are_still_registered() -> None:
+    # Deprecated archs must keep loading so existing models still work.
+    variants = {n.lower() for arch in ALL_ARCHS for n in arch["names"]}
+    for name, reason in DEPRECATED_ARCHS.items():
+        assert reason
+        assert name in variants
+        assert (
+            name in SPANDREL_REGISTRY
+            or name in ARCH_REGISTRY
+            or name in TESTARCH_REGISTRY
+        )
+
+
+@pytest.mark.parametrize("variant", sorted(DEPRECATED_ARCHS))
+def test_new_rejects_deprecated_variant(root: Path, variant: str) -> None:
+    with pytest.raises(ValueError, match="is deprecated"):
+        create_train_config(root, variant.upper())
+    assert not (root / "options/train").exists()
+
+
+def test_variant_list_hides_deprecated_archs() -> None:
+    listed = {
+        name.strip()
+        for line in list_train_variants().splitlines()
+        for name in line.split(":", 1)[1].split(",")
+    }
+    assert listed.isdisjoint(DEPRECATED_ARCHS)
 
 
 def test_variant_names_are_unique_case_insensitively() -> None:

@@ -1,8 +1,11 @@
 import inspect
+import typing
 from collections.abc import Callable
 from inspect import signature
 
+from torch import nn
 from traiNNer.archs import ARCH_REGISTRY, SPANDREL_REGISTRY
+from traiNNer.archs.arch_info import DEPRECATED_ARCHS
 from traiNNer.utils.misc import is_json_compatible
 
 EXCLUDE_BENCHMARK_ARCHS = {
@@ -18,7 +21,7 @@ EXCLUDE_BENCHMARK_ARCHS = {
 FILTERED_REGISTRY = [
     (name, arch)
     for name, arch in list(SPANDREL_REGISTRY) + list(ARCH_REGISTRY)
-    if name not in EXCLUDE_BENCHMARK_ARCHS
+    if name not in EXCLUDE_BENCHMARK_ARCHS and name not in DEPRECATED_ARCHS
 ]
 
 
@@ -78,6 +81,27 @@ def class_to_markdown(cls: type, header: str) -> str:
     return function_to_markdown(init_method, header)
 
 
+def arch_class_name(arch: Callable | type) -> str:
+    """Name of the class an arch builds, used to group the docs.
+
+    Read from the factory's return annotation where it names a class, so
+    documenting an arch doesn't build it (or need its optional dependencies).
+    """
+    if not inspect.isfunction(arch):
+        return arch.__name__
+    try:
+        ret = typing.get_type_hints(arch).get("return")
+    except NameError:
+        # A quoted annotation naming a class from an optional dependency.
+        ret = signature(arch).return_annotation
+    if isinstance(ret, str):
+        return ret.rsplit(".", 1)[-1]
+    if isinstance(ret, type) and ret is not nn.Module:
+        return ret.__name__
+    # The class depends on the arguments (e.g. realcugan's scale), so build it.
+    return arch(scale=4).__class__.__name__
+
+
 def callable_to_markdown(callable: Callable | type, header: str) -> str:
     if inspect.isfunction(callable):
         return function_to_markdown(callable, header)
@@ -103,18 +127,8 @@ if __name__ == "__main__":
     output_path = "docs/source/arch_reference.md"
 
     for _, arch in FILTERED_REGISTRY:
-        # print("arch", arch)
-        if inspect.isfunction(arch):
-            net = arch(scale=4)
-            cls: type = net.__class__
-        else:
-            cls = arch  # type: ignore
-        if cls.__name__.lower() not in discriminators:
-            doc = g_docs
-        else:
-            doc = d_docs
-
-        cls_key = cls.__name__
+        cls_key = arch_class_name(arch)
+        doc = d_docs if cls_key.lower() in discriminators else g_docs
 
         if cls_key not in doc:
             doc[cls_key] = {}

@@ -15,11 +15,13 @@ spandrel_name = "spandrel"
 # automatically scan and import arch modules for registry
 # scan all the files under the 'archs' folder and collect files ending with '_arch.py'
 arch_folder = osp.dirname(osp.abspath(__file__))
-arch_filenames = [
+# Sorted so the registries are filled in the same order on every platform
+# (os.scandir order differs between filesystems).
+arch_filenames = sorted(
     osp.splitext(osp.basename(v))[0]
     for v in scandir(arch_folder)
     if v.endswith("_arch.py")
-]
+)
 # import all the arch modules
 _arch_modules = [
     import_module(f"traiNNer.archs.{file_name}") for file_name in arch_filenames
@@ -27,11 +29,16 @@ _arch_modules = [
 
 
 def build_network(opt: dict[str, Any]) -> nn.Module:
+    from traiNNer.archs.arch_info import DEPRECATED_ARCHS
     from traiNNer.utils.logger import get_root_logger
 
     opt = deepcopy(opt)
     network_type = opt.pop("type")
     logger = get_root_logger()
+
+    deprecated = DEPRECATED_ARCHS.get(network_type.lower())
+    if deprecated:
+        logger.warning("Network %s is deprecated: %s", network_type, deprecated)
 
     # try loading from spandrel first
     if network_type in SPANDREL_REGISTRY:
