@@ -4,7 +4,7 @@
 # https://trainner-redux.readthedocs.io/en/latest/config_reference.html#top-level-options
 #########################################################################################
 name: 4x_DIS2_Balanced_OTF_fromscratch
-scale: 4  # 1, 2, 3, 4, 8
+scale: 4  # 1, 2, 3, 4
 use_amp: true  # Speed up training and reduce VRAM usage. NVIDIA only.
 amp_bf16: false  # Use bf16 instead of fp16 for AMP, RTX 3000 series or newer only. Only recommended if fp16 doesn't work.
 use_channels_last: true  # Enable channels last memory format while using AMP. Reduces VRAM and speeds up training for most architectures, but some architectures are slower with channels last.
@@ -54,7 +54,7 @@ jpeg_range2: [75, 95]
 resize_mode_list3: ['bilinear', 'bicubic', 'nearest-exact', 'lanczos']  # bilinear, bicubic, nearest-exact, lanczos
 resize_mode_prob3: [0.25, 0.25, 0.25, 0.25]  # Probability each resize mode is selected.
 
-queue_size: 120
+queue_size: 128
 
 ########################################################################################################################
 # Dataset and Dataloader Settings
@@ -122,16 +122,9 @@ datasets:
 # Generator model settings
 network_g:
   type: dis2_balanced
-  # Capacity knobs. num_convs is the best quality-per-cost lever here: it buys
-  # receptive field (RF = 2*(num_convs+2)+1 LR pixels) as well as capacity,
-  # while num_features buys capacity only and costs more GLSL passes
-  # (ceil(num_features/4) per layer). depth_multiplier is FREE at inference --
-  # it only grows the training-time rep branch, which collapses into the same
-  # plain 3x3 conv either way -- so raise it (4 -> 6 -> 8) before paying for
-  # width or depth. Trades more VRAM and slower training for nothing at deploy.
-  num_features: 32
-  num_convs: 16
-  depth_multiplier: 4.0
+  num_features: 32  # width c; glsl pass count scales with ceil(c/4) per layer.
+  num_convs: 16  # body depth (rf = 2*(num_convs+2)+1 lr pixels); best quality-per-cost knob.
+  depth_multiplier: 4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.
 
 #########################################################################################
 # Pretrain and Resume Paths

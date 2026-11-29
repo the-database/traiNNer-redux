@@ -36,7 +36,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import nn
 
-from traiNNer.utils.registry import ARCH_REGISTRY, SPANDREL_REGISTRY
+from traiNNer.utils.registry import ARCH_REGISTRY
 
 
 class SeqConv3x3(nn.Module):
@@ -181,6 +181,9 @@ class ECB(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.deploy:
             return self.rep_conv(x)
+        if not self.training:
+            k, b = self.rep_params()
+            return F.conv2d(x, k, b, padding=1)
         assert self.conv1x1.bias is not None
         y = (
             self.conv3x3(x)
@@ -336,6 +339,21 @@ class DIS2(nn.Module):
         if not deploy and residual_init_std is not None:
             self._normalise_residual(residual_init_std)
 
+    def _base_skip(self, x: torch.Tensor) -> torch.Tensor | None:
+        if self.in_channels == self.out_channels:
+            src = x
+        elif self.out_channels == 1:
+            src = x.mean(dim=1, keepdim=True)
+        elif self.in_channels == 1:
+            src = x.expand(-1, self.out_channels, -1, -1)
+        else:
+            return None
+        if self.scale == 1:
+            return src
+        return F.interpolate(
+            src, scale_factor=self.scale, mode="bilinear", align_corners=False
+        )
+
     @torch.no_grad()
     def _normalise_residual(self, target: float, size: int = 64) -> None:
         """Rescale the tail so the residual starts at roughly `target` std.
@@ -349,32 +367,51 @@ class DIS2(nn.Module):
         was_training = self.training
         self.eval()
         try:
-            base = (
-                x
-                if self.scale == 1
-                else F.interpolate(
-                    x, scale_factor=self.scale, mode="bilinear", align_corners=False
-                )
-            )
-            std = (self(x) - base).std().item()
+            base = self._base_skip(x)
+            out = self(x)
+            residual = out - base if base is not None else out
+            std = residual.std().item()
         finally:
             self.train(was_training)
         if std > 0 and math.isfinite(std):
             self.tail.scale_init_(target / std)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.scale == 1:
-            base = x
-        else:
-            base = F.interpolate(
-                x, scale_factor=self.scale, mode="bilinear", align_corners=False
-            )
+        base = self._base_skip(x)
 
         y = self.head_act(self.head(x))
         for conv, act in zip(self.body, self.body_acts, strict=True):
             y = act(conv(y))
         y = self.upsampler(self.tail(y))
-        return y + base
+        return y + base if base is not None else y
+
+    def load_state_dict(  # type: ignore[override]
+        self,
+        state_dict: dict[str, torch.Tensor],
+        strict: bool = True,
+        assign: bool = False,
+    ) -> nn.modules.module._IncompatibleKeys:
+        if (
+            self.head.deploy
+            and "head.conv3x3.weight" in state_dict
+            and "head.rep_conv.weight" not in state_dict
+        ):
+            k0 = state_dict["head.conv1x1_3x3.k0"]
+            depth_multiplier = k0.shape[0] / self.head.out_channels
+            tmp = DIS2(
+                in_channels=self.in_channels,
+                out_channels=self.out_channels,
+                num_features=self.head.out_channels,
+                num_convs=len(self.body),
+                scale=self.scale,
+                depth_multiplier=depth_multiplier,
+                residual_init_std=None,
+                deploy=False,
+            )
+            tmp.load_state_dict(state_dict, strict=strict)
+            tmp.switch_to_deploy()
+            state_dict = tmp.state_dict()
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def switch_to_deploy(self) -> DIS2:
         """Collapse all rep branches into plain 3x3 convs (in place)."""
@@ -385,7 +422,6 @@ class DIS2(nn.Module):
 
 
 @ARCH_REGISTRY.register()
-@SPANDREL_REGISTRY.register()
 def dis2_fast(
     in_channels: int = 3,
     out_channels: int = 3,
@@ -409,7 +445,6 @@ def dis2_fast(
 
 
 @ARCH_REGISTRY.register()
-@SPANDREL_REGISTRY.register()
 def dis2_balanced(
     in_channels: int = 3,
     out_channels: int = 3,

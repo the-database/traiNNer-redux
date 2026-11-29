@@ -3,7 +3,7 @@
 # General Settings
 ####################
 name: 4x_DIS2_Fast
-scale: 4  # 1, 2, 3, 4, 8
+scale: 4  # 1, 2, 3, 4
 use_amp: true  # Speed up training and reduce VRAM usage. NVIDIA only.
 amp_bf16: false  # Use bf16 instead of fp16 for AMP, RTX 3000 series or newer only.
 num_gpu: auto
@@ -30,6 +30,9 @@ datasets:
 # Generator model settings
 network_g:
   type: dis2_fast
+  num_features: 32  # width c; glsl pass count scales with ceil(c/4) per layer.
+  num_convs: 10  # body depth (rf = 2*(num_convs+2)+1 lr pixels); best quality-per-cost knob.
+  depth_multiplier: 4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.
 
 ############################
 # Pretrain and Resume Paths

@@ -101,6 +101,7 @@ ARCHS_WITHOUT_CHANNELS_LAST = {
     "temporalspan",
     "temporalspanv2",
     "tfdat",
+    "tfdatv2",
 }
 
 # A set of arch names whose arch requires a minimum
@@ -132,7 +133,7 @@ REQUIRE_64_HW = {
     "swin2sr_s",
     "sst_large",
 }
-TEMPORAL_ARCHS = {"tscunet", "temporalspan", "temporalspanv2", "tfdat"}
+TEMPORAL_ARCHS = {"tscunet", "temporalspan", "temporalspanv2", "tfdat", "tfdatv2"}
 
 # Deprecated archs, mapped to the reason shown to users. A deprecated arch stays
 # registered so existing models still train, test and export, but building it
@@ -142,6 +143,8 @@ TEMPORAL_ARCHS = {"tscunet", "temporalspan", "temporalspanv2", "tfdat"}
 DEPRECATED_ARCHS: dict[str, str] = {
     "temporalspan": "superseded by temporalspanv2. Existing temporalspan models "
     "still train, test and export; use type: temporalspanv2 for new models.",
+    "tfdat": "superseded by tfdatv2. Existing tfdat models "
+    "still train, test and export; use type: tfdatv2 for new models.",
 }
 
 # Urban100
@@ -1362,6 +1365,17 @@ ALL_ARCHS: list[ArchInfo] = [
         "video_override": True,
     },
     {
+        "names": ["TFDATv2"],
+        "scales": [1, 2, 4],
+        "pth_override": True,
+        "video_override": True,
+        "extras": {
+            "flow_aux_weight": "0.1  # auxiliary optical-flow supervision weight (annealed to 0 over flow_aux_anneal_iters); set 0 to disable.",
+            "flow_aux_smooth_weight": "0.1",
+            "flow_aux_anneal_iters": "100000",
+        },
+    },
+    {
         "names": ["SCUNet_aaf6aa"],
         "scales": [1, 2, 4, 8],
         "pth_override": True,
@@ -1448,8 +1462,24 @@ ALL_ARCHS: list[ArchInfo] = [
         "scales": ALL_SCALES,
     },
     {
-        "names": ["DIS2_Balanced", "DIS2_Fast"],
-        "scales": ALL_SCALES,
+        "names": ["DIS2_Balanced"],
+        "folder_name_override": "DIS2",
+        "scales": [1, 2, 3, 4],
+        "extras": {
+            "num_features": "32  # width c; glsl pass count scales with ceil(c/4) per layer.",
+            "num_convs": "16  # body depth (rf = 2*(num_convs+2)+1 lr pixels); best quality-per-cost knob.",
+            "depth_multiplier": "4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.",
+        },
+    },
+    {
+        "names": ["DIS2_Fast"],
+        "folder_name_override": "DIS2",
+        "scales": [1, 2, 3, 4],
+        "extras": {
+            "num_features": "32  # width c; glsl pass count scales with ceil(c/4) per layer.",
+            "num_convs": "10  # body depth (rf = 2*(num_convs+2)+1 lr pixels); best quality-per-cost knob.",
+            "depth_multiplier": "4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.",
+        },
     },
     {
         "names": ["LKFMixer_T", "LKFMixer_B", "LKFMixer_L"],

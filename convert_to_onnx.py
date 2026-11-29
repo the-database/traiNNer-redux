@@ -708,6 +708,9 @@ def convert_pipeline(root_path: str) -> None:
 
     assert model.net_g is not None
     model.net_g.eval()
+    bare_g = model.get_bare_model(model.net_g)
+    if hasattr(bare_g, "switch_to_deploy"):
+        bare_g.switch_to_deploy()  # pyright: ignore[reportCallIssue]
     logger = get_root_logger()
 
     out_dir = "./onnx"

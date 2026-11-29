@@ -388,19 +388,6 @@ num_blocks: 8
 use_depthwise: false
 ```
 ### DIS2
-#### dis2_fast
-
-
-```yaml
-type: dis2_fast
-in_channels: 3
-out_channels: 3
-num_features: 32
-num_convs: 10
-depth_multiplier: 4.0
-residual_init_std: 0.2
-deploy: false
-```
 #### dis2_balanced
 
 
@@ -410,6 +397,19 @@ in_channels: 3
 out_channels: 3
 num_features: 32
 num_convs: 16
+depth_multiplier: 4.0
+residual_init_std: 0.2
+deploy: false
+```
+#### dis2_fast
+
+
+```yaml
+type: dis2_fast
+in_channels: 3
+out_channels: 3
+num_features: 32
+num_convs: 10
 depth_multiplier: 4.0
 residual_init_std: 0.2
 deploy: false
@@ -2346,12 +2346,12 @@ upsampler: pixelshuffledirect
 resi_connection: 1conv
 start_unshuffle: 1
 ```
-### TFDAT
-#### tfdat
+### TFDATv2
+#### tfdatv2
 
 
 ```yaml
-type: tfdat
+type: tfdatv2
 num_in_ch: 3
 num_out_ch: 3
 clip_size: 5
