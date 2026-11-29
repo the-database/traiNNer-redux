@@ -711,6 +711,22 @@ class TFDATv2(nn.Module):
         self._flow_aux_ended = weight <= 0.0
         self._flow_aux_weight_buf.fill_(weight)
 
+    @property
+    def has_aux_losses(self) -> bool:
+        """Whether training uses the flow aux loss at all (read by SRModel)."""
+        return self.flow_aux_weight > 0
+
+    @property
+    def aux_loss_state(self) -> bool:
+        """Whether the next training forward computes the flow aux loss.
+
+        This is a Python-side branch, so SRModel keys its CUDA graph recording
+        on it: after the anneal ends the step is recorded again without the
+        flow loss, instead of replaying one that still computes it at weight 0
+        (where a non-finite raw loss would turn into NaN).
+        """
+        return self.flow_aux_weight > 0 and not self._flow_aux_ended
+
     def __deepcopy__(self, memo: dict[int, Any]) -> TFDATv2:
         # Exclude any non-leaf autograd tensor left over from a training forward.
         saved = self.flow_aux_loss
@@ -737,10 +753,10 @@ class TFDATv2(nn.Module):
         losses: dict[str, Tensor] = {}
         if self.flow_aux_loss is None:
             return losses
-        if current_iter is None:
-            losses["l_g_flow_aux"] = self.flow_aux_loss * self._flow_aux_weight_buf
-            return losses
-        if self._iter_synced:
+        if current_iter is None or self._iter_synced:
+            # CUDA-graph mode (None) reads the weight from the in-place buffer
+            # so a replay follows the anneal. Once it has ended nothing is
+            # returned, so no 0-weighted flow loss is logged or summed.
             if self._flow_aux_ended:
                 return losses
             losses["l_g_flow_aux"] = self.flow_aux_loss * self._flow_aux_weight_buf

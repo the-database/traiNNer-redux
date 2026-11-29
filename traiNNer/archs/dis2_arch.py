@@ -31,6 +31,9 @@ it adds training capacity at zero deploy cost.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -132,17 +135,15 @@ class SeqConv3x3(nn.Module):
             ) * self.b0.view(1, -1, 1, 1)
             rb = F.conv2d(rb, self.k1).view(-1) + self.b1
         else:
+            # The depthwise edge filter only maps channel o to itself, so the
+            # fold reduces to per-channel products (no dense [out, out, 3, 3]
+            # kernel and no per-channel Python loop, which launched one
+            # small kernel per channel on every eval forward):
+            #   rk[o, i] = tmp[o] * k0[o, i]
+            #   rb[o]    = b0[o] * sum(tmp[o]) + bias[o]
             tmp = self.scale * self.mask  # [out, 1, 3, 3] depthwise
-            k1 = torch.zeros(
-                self.out_channels, self.out_channels, 3, 3, device=device, dtype=dtype
-            )
-            for i in range(self.out_channels):
-                k1[i, i, :, :] = tmp[i, 0, :, :]
-            rk = F.conv2d(k1, self.k0.permute(1, 0, 2, 3))
-            rb = torch.ones(
-                1, self.out_channels, 3, 3, device=device, dtype=dtype
-            ) * self.b0.view(1, -1, 1, 1)
-            rb = F.conv2d(rb, k1).view(-1) + self.bias
+            rk = tmp * self.k0  # [out, 1, 3, 3] * [out, in, 1, 1]
+            rb = self.b0 * tmp.sum(dim=(1, 2, 3)) + self.bias
         return rk, rb
 
 
@@ -163,6 +164,10 @@ class ECB(nn.Module):
         self.out_channels = out_channels
         self.deploy = deploy
         self.with_idt = with_idt and (in_channels == out_channels)
+        # Fused (kernel, bias) reused across eval forwards, only inside
+        # DIS2.cache_rep_params(); see there for why it isn't automatic.
+        self._cache_rep = False
+        self._rep_cache: tuple[torch.Tensor, torch.Tensor] | None = None
 
         if deploy:
             self.rep_conv = nn.Conv2d(in_channels, out_channels, 3, padding=1)
@@ -182,7 +187,14 @@ class ECB(nn.Module):
         if self.deploy:
             return self.rep_conv(x)
         if not self.training:
-            k, b = self.rep_params()
+            # Reuse only without autograd: a cached kernel that carries a
+            # graph would be backpropagated through twice.
+            if self._cache_rep and not torch.is_grad_enabled():
+                if self._rep_cache is None:
+                    self._rep_cache = self.rep_params()
+                k, b = self._rep_cache
+            else:
+                k, b = self.rep_params()
             return F.conv2d(x, k, b, padding=1)
         assert self.conv1x1.bias is not None
         y = (
@@ -201,6 +213,19 @@ class ECB(nn.Module):
         if self.with_idt:
             y = y + x
         return y
+
+    def train(self, mode: bool = True) -> ECB:
+        # a training step changes the weights the cached kernel was fused from
+        self._rep_cache = None
+        return super().train(mode)
+
+    def __getstate__(self) -> dict[str, Any]:
+        # A copy or pickle (deepcopy for an EMA, torch.save) is outside the
+        # cache_rep_params() block, so it starts without the cache.
+        state = super().__getstate__()
+        state["_cache_rep"] = False
+        state["_rep_cache"] = None
+        return state
 
     def scale_init_(self, s: float) -> None:
         """Scale this block's output at init by `s` (training form only).
@@ -241,8 +266,10 @@ class ECB(nn.Module):
             b += rb
 
         if self.with_idt:
-            for i in range(self.out_channels):
-                k[i, i, 1, 1] += 1.0
+            # identity: +1 at the centre tap of each channel's own kernel
+            k[:, :, 1, 1] += torch.eye(
+                self.out_channels, device=k.device, dtype=k.dtype
+            )
         return k, b
 
     def switch_to_deploy(self) -> None:
@@ -385,33 +412,96 @@ class DIS2(nn.Module):
         y = self.upsampler(self.tail(y))
         return y + base if base is not None else y
 
+    @contextmanager
+    def cache_rep_params(self) -> Iterator[None]:
+        """Fuse each ECB once and reuse the kernel for every eval forward
+        inside this block, instead of re-fusing on every forward (a tiled
+        validation runs one forward per tile).
+
+        The weights must not change inside the block. That can't be checked
+        automatically: ema_pytorch writes the EMA weights through ``.data``,
+        which bumps no version counter, so an always-on cache would go stale
+        there. The cache is used only without autograd and is dropped on exit
+        and on ``train()``.
+        """
+        ecbs = [m for m in self.modules() if isinstance(m, ECB) and not m.deploy]
+        previous = [m._cache_rep for m in ecbs]  # noqa: SLF001
+        for m in ecbs:
+            m._cache_rep = True  # noqa: SLF001
+        try:
+            yield
+        finally:
+            for m, was_on in zip(ecbs, previous, strict=True):
+                m._cache_rep = was_on  # noqa: SLF001
+                if not was_on:
+                    m._rep_cache = None  # noqa: SLF001
+
+    @torch.no_grad()
+    def map_state_dict(self, state_dict: dict[str, torch.Tensor]) -> dict[str, Any]:
+        """Bring a checkpoint into this model's form before its keys are compared.
+
+        traiNNer's load_network calls this before checking keys, so the
+        conversions below also work with ``strict_load_g: true``.
+
+        - Fused model, training checkpoint: each ECB is fused on load. The
+          1x1->3x3 width is read from the checkpoint itself, so this works
+          whatever depth_multiplier the checkpoint was trained with.
+        - Training model, fused checkpoint: there are no branch weights to
+          load, so this raises instead of loading only the PReLUs.
+        """
+        out = dict(state_dict)
+        for name, m in self.named_modules():
+            if not isinstance(m, ECB):
+                continue
+            prefix = f"{name}."
+            if not m.deploy:
+                if f"{prefix}rep_conv.weight" in state_dict:
+                    raise RuntimeError(
+                        "This DIS2 checkpoint is already fused (deploy form) and "
+                        "can't be loaded into the training form, which has no "
+                        "place for the fused weights. Set `deploy: true` in "
+                        "network_g to run it, or load the unfused training "
+                        "checkpoint to keep training."
+                    )
+                continue
+            k0_key = f"{prefix}conv1x1_3x3.k0"
+            if f"{prefix}conv3x3.weight" not in state_dict or k0_key not in state_dict:
+                continue
+            sub = {
+                k[len(prefix) :]: v
+                for k, v in state_dict.items()
+                if k.startswith(prefix)
+            }
+            mid = state_dict[k0_key].shape[0]
+            # +0.5 so int(out * multiplier) inside SeqConv3x3 lands on `mid`
+            tmp = ECB(
+                m.in_channels,
+                m.out_channels,
+                (mid + 0.5) / m.out_channels,
+                with_idt=m.with_idt,
+            )
+            try:
+                tmp.load_state_dict(sub, strict=True)
+            except RuntimeError:
+                # shapes don't fit this model: leave the keys for the caller's
+                # strict/non-strict key handling to report or skip
+                continue
+            k, b = tmp.rep_params()
+            for key in sub:
+                del out[prefix + key]
+            out[f"{prefix}rep_conv.weight"] = k
+            out[f"{prefix}rep_conv.bias"] = b
+        return out
+
     def load_state_dict(  # type: ignore[override]
         self,
         state_dict: dict[str, torch.Tensor],
         strict: bool = True,
         assign: bool = False,
     ) -> nn.modules.module._IncompatibleKeys:
-        if (
-            self.head.deploy
-            and "head.conv3x3.weight" in state_dict
-            and "head.rep_conv.weight" not in state_dict
-        ):
-            k0 = state_dict["head.conv1x1_3x3.k0"]
-            depth_multiplier = k0.shape[0] / self.head.out_channels
-            tmp = DIS2(
-                in_channels=self.in_channels,
-                out_channels=self.out_channels,
-                num_features=self.head.out_channels,
-                num_convs=len(self.body),
-                scale=self.scale,
-                depth_multiplier=depth_multiplier,
-                residual_init_std=None,
-                deploy=False,
-            )
-            tmp.load_state_dict(state_dict, strict=strict)
-            tmp.switch_to_deploy()
-            state_dict = tmp.state_dict()
-        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        return super().load_state_dict(
+            self.map_state_dict(state_dict), strict=strict, assign=assign
+        )
 
     def switch_to_deploy(self) -> DIS2:
         """Collapse all rep branches into plain 3x3 convs (in place)."""

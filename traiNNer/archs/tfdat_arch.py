@@ -463,6 +463,21 @@ class TFDAT(nn.Module):
             with torch.no_grad():
                 self.shallow_stem[-1].weight.mul_(0.1)
 
+    def map_state_dict(self, state_dict: StateDict) -> StateDict:
+        """Reject TFDAT v2 checkpoints with a pointer to the right arch.
+
+        traiNNer's load_network calls this before comparing keys, so the
+        message also shows with ``strict_load_g: true`` instead of a generic
+        key-mismatch error.
+        """
+        if any(
+            k.startswith(("flow_net.enc1.", "temporal_fusion.")) for k in state_dict
+        ):
+            raise RuntimeError(
+                "This checkpoint uses the TFDAT v2 architecture; set `type: tfdatv2` in your config instead of `type: tfdat`."
+            )
+        return state_dict
+
     def load_state_dict(
         self,
         state_dict: StateDict,
@@ -470,12 +485,7 @@ class TFDAT(nn.Module):
         *args,
         **kwargs,
     ) -> _IncompatibleKeys:
-        if any(
-            k.startswith(("flow_net.enc1.", "temporal_fusion.")) for k in state_dict
-        ):
-            raise RuntimeError(
-                "This checkpoint uses the TFDAT v2 architecture; set `type: tfdatv2` in your config instead of `type: tfdat`."
-            )
+        state_dict = self.map_state_dict(state_dict)
         state_dict["upsampler.MetaUpsample"] = self.upsampler.MetaUpsample
         # Always use strict=False to allow loading FDAT pretrained weights
         return super().load_state_dict(state_dict, strict=False, *args, **kwargs)

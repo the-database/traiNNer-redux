@@ -6,7 +6,8 @@ import msgspec
 import onnx
 import pytest
 import torch
-from traiNNer.archs.dis2_arch import DIS2, dis2_balanced, dis2_fast
+import torch.nn.functional as F  # noqa: N812
+from traiNNer.archs.dis2_arch import DIS2, ECB, SeqConv3x3, dis2_balanced, dis2_fast
 from traiNNer.archs.tfdat_arch import tfdat
 from traiNNer.archs.tfdatv2_arch import tfdatv2
 from traiNNer.utils.redux_options import ReduxOptions
@@ -63,6 +64,140 @@ def test_dis2_3to1_channels_and_deploy_loads_train_ckpt() -> None:
     with torch.no_grad():
         y_deploy = deploy_model(x)
     torch.testing.assert_close(y_deploy, y_train, atol=1e-4, rtol=1e-4)
+
+
+def _loop_rep_params(ecb: ECB) -> tuple[torch.Tensor, torch.Tensor]:
+    """The per-channel-loop fusion the vectorised rep_params replaced."""
+    assert ecb.conv3x3.bias is not None and ecb.conv1x1.bias is not None
+    k = ecb.conv3x3.weight.clone() + F.pad(ecb.conv1x1.weight, (1, 1, 1, 1))
+    b = ecb.conv3x3.bias.clone() + ecb.conv1x1.bias
+    rk, rb = ecb.conv1x1_3x3.rep_params()
+    k, b = k + rk, b + rb
+    for br in (ecb.conv1x1_sbx, ecb.conv1x1_sby, ecb.conv1x1_lpl):
+        tmp = br.scale * br.mask
+        k1 = torch.zeros(br.out_channels, br.out_channels, 3, 3)
+        for i in range(br.out_channels):
+            k1[i, i] = tmp[i, 0]
+        k = k + F.conv2d(k1, br.k0.permute(1, 0, 2, 3))
+        ones = torch.ones(1, br.out_channels, 3, 3) * br.b0.view(1, -1, 1, 1)
+        b = b + F.conv2d(ones, k1).view(-1) + br.bias
+    if ecb.with_idt:
+        for i in range(ecb.out_channels):
+            k[i, i, 1, 1] += 1.0
+    return k, b
+
+
+def test_dis2_vectorised_rep_params_matches_loop_fusion() -> None:
+    torch.manual_seed(0)
+    model = dis2_fast(scale=3, num_features=16, num_convs=3)
+    with torch.no_grad():
+        # non-trivial edge-branch weights (they start near zero)
+        for m in model.modules():
+            if isinstance(m, SeqConv3x3) and m.seq_type != "conv1x1-conv3x3":
+                m.scale.normal_()
+                m.bias.normal_()
+        ecbs = [m for m in model.modules() if isinstance(m, ECB)]
+        assert any(e.with_idt for e in ecbs) and not all(e.with_idt for e in ecbs)
+        for ecb in ecbs:
+            k, b = ecb.rep_params()
+            k_ref, b_ref = _loop_rep_params(ecb)
+            torch.testing.assert_close(k, k_ref, rtol=1e-6, atol=1e-6)
+            torch.testing.assert_close(b, b_ref, rtol=1e-6, atol=1e-6)
+
+
+def _dis2_eval_inputs() -> tuple[DIS2, torch.Tensor, torch.Tensor]:
+    torch.manual_seed(0)
+    model = dis2_fast(scale=2, num_features=16, num_convs=3).eval()
+    x = torch.rand(1, 3, 16, 16)
+    with torch.no_grad():
+        ref = model(x)
+    return model, x, ref
+
+
+def test_dis2_cache_rep_params_is_exact_and_scoped() -> None:
+    model, x, ref = _dis2_eval_inputs()
+    ecbs = [m for m in model.modules() if isinstance(m, ECB)]
+    with torch.inference_mode(), model.cache_rep_params():
+        for _ in range(2):  # second pass reuses the cache
+            torch.testing.assert_close(model(x), ref, rtol=0, atol=0)
+        assert all(e._rep_cache is not None for e in ecbs)  # noqa: SLF001
+    assert all(e._rep_cache is None and not e._cache_rep for e in ecbs)  # noqa: SLF001
+
+    # train() inside the block drops the cache
+    with torch.no_grad(), model.cache_rep_params():
+        model(x)
+        model.train()
+        assert all(e._rep_cache is None for e in ecbs)  # noqa: SLF001
+        model.eval()
+
+
+def test_dis2_cache_rep_params_follows_weight_changes_outside_block() -> None:
+    model, x, _ = _dis2_eval_inputs()
+    with torch.inference_mode(), model.cache_rep_params():
+        model(x)
+    # ema_pytorch-style in-place update through .data (bumps no version counter)
+    for p in model.parameters():
+        p.data.mul_(0.5)
+    with torch.no_grad():
+        expected = model(x)  # uncached: fuses the current weights
+    with torch.inference_mode(), model.cache_rep_params():
+        torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
+
+
+def test_dis2_cache_rep_params_keeps_autograd_working() -> None:
+    model, x, ref = _dis2_eval_inputs()
+    with model.cache_rep_params():
+        with torch.inference_mode():
+            model(x)  # cache built under inference_mode
+        # with grad enabled the cache is bypassed, so backward works (twice:
+        # a shared cached graph would fail on the second backward)
+        for _ in range(2):
+            y = model(x.requires_grad_())
+            y.mean().backward()
+            torch.testing.assert_close(y.detach(), ref, rtol=1e-6, atol=1e-6)
+    assert all(p.grad is not None for p in model.parameters())
+
+
+def test_dis2_deepcopy_inside_cache_block() -> None:
+    model, x, ref = _dis2_eval_inputs()
+    with torch.no_grad(), model.cache_rep_params():
+        model(x)
+        clone = copy.deepcopy(model)
+    # the copy lives outside the block, so it must not carry the cache along:
+    # it would go stale once the copy's weights change
+    for m in clone.modules():
+        if isinstance(m, ECB):
+            assert not m._cache_rep  # noqa: SLF001
+            assert m._rep_cache is None  # noqa: SLF001
+    with torch.no_grad():
+        torch.testing.assert_close(clone(x), ref, rtol=0, atol=0)
+        for p in clone.parameters():
+            p.data.mul_(0.5)
+        assert not torch.equal(clone(x), ref)
+
+
+def test_dis2_fuse_on_load_non_integer_depth_multiplier() -> None:
+    # 16 * 2.3 = 36.8 -> 36 in the head but 27 * 2.3 = 62.1 -> 62 in the tail,
+    # so a multiplier guessed from the head's shape doesn't fit the tail
+    torch.manual_seed(0)
+    train_model = DIS2(num_features=16, num_convs=2, scale=3, depth_multiplier=2.3)
+    train_model.eval()
+    x = torch.rand(1, 3, 12, 12)
+    with torch.no_grad():
+        ref = train_model(x)
+    # the deploy config doesn't repeat the training-time multiplier
+    deploy_model = DIS2(num_features=16, num_convs=2, scale=3, deploy=True).eval()
+    deploy_model.load_state_dict(train_model.state_dict())
+    with torch.no_grad():
+        torch.testing.assert_close(deploy_model(x), ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_dis2_training_form_rejects_fused_checkpoint(strict: bool) -> None:
+    fused = dis2_fast(num_features=16, num_convs=2).switch_to_deploy()
+    train_model = dis2_fast(num_features=16, num_convs=2)
+    with pytest.raises(RuntimeError, match="already fused"):
+        train_model.load_state_dict(fused.state_dict(), strict=strict)
 
 
 def test_dis2_fused_onnx_export(tmp_path: Path) -> None:
@@ -129,8 +264,11 @@ def test_tfdatv2_forward_aux_annealing_and_deepcopy() -> None:
     model.set_current_iter(100)
     assert model._flow_aux_weight_buf.data_ptr() == buf_ptr  # noqa: SLF001
     assert model._flow_aux_weight_buf.item() == 0.0  # noqa: SLF001
-    assert model.get_aux_losses(None)["l_g_flow_aux"].item() == 0.0
-    # Eager mode skips computing aux term after anneal ends
+    # After the anneal nothing is returned, even for a stale loss from an
+    # earlier forward, so no 0-weighted (or 0 * inf) term is summed or logged
+    assert model.aux_loss_state is False
+    assert model.get_aux_losses(None) == {}
+    # The forward skips computing the aux term after the anneal ends
     _ = model(x)
     assert model.flow_aux_loss is None
 
