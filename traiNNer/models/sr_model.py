@@ -128,9 +128,9 @@ class SRModel(BaseModel):
                 {**opt.network_g_teacher, "scale": opt.scale}
             )
 
-            assert (
-                self.opt.path.pretrain_network_g_teacher is not None
-            ), "pretrain_network_g_teacher must be defined when using network_g_teacher"
+            assert self.opt.path.pretrain_network_g_teacher is not None, (
+                "pretrain_network_g_teacher must be defined when using network_g_teacher"
+            )
 
             self.load_network(
                 self.net_g_teacher, self.opt.path.pretrain_network_g_teacher, True, None
@@ -155,15 +155,15 @@ class SRModel(BaseModel):
         if self._eco_enabled:
             assert opt.train is not None
             eco_cfg = opt.train.eco
-            assert (
-                self.net_g_teacher is not None
-            ), "ECO requires network_g_teacher and pretrain_network_g_teacher"
-            assert (
-                isinstance(opt.scale, int) and opt.scale >= 2
-            ), f"ECO requires integer scale >= 2, got {opt.scale}"
-            assert (
-                0.0 < eco_cfg.end_ratio <= 1.0
-            ), f"train.eco.end_ratio must be in (0, 1], got {eco_cfg.end_ratio}"
+            assert self.net_g_teacher is not None, (
+                "ECO requires network_g_teacher and pretrain_network_g_teacher"
+            )
+            assert isinstance(opt.scale, int) and opt.scale >= 2, (
+                f"ECO requires integer scale >= 2, got {opt.scale}"
+            )
+            assert 0.0 < eco_cfg.end_ratio <= 1.0, (
+                f"train.eco.end_ratio must be in (0, 1], got {eco_cfg.end_ratio}"
+            )
             self._eco_end_iter = int(opt.train.total_iter * eco_cfg.end_ratio)
             self._eco_mode = eco_cfg.mode
             logger.info(
@@ -619,9 +619,9 @@ class SRModel(BaseModel):
                 non_blocking=True,
             )
             h, w = gt.shape[-2:]
-            assert (
-                h % self.opt.scale == 0 and w % self.opt.scale == 0
-            ), f"gt size ({h}x{w}) must be divisible by scale ({self.opt.scale})"
+            assert h % self.opt.scale == 0 and w % self.opt.scale == 0, (
+                f"gt size ({h}x{w}) must be divisible by scale ({self.opt.scale})"
+            )
             mode_field = data["lq_resize_mode"]
             mode = mode_field[0] if isinstance(mode_field, list) else mode_field
             self.gt = gt
@@ -669,9 +669,9 @@ class SRModel(BaseModel):
             self._real_hr = None
             return
 
-        assert (
-            self.lq is not None and self.gt is not None
-        ), "ECO post-process requires feed_data to have populated lq and gt"
+        assert self.lq is not None and self.gt is not None, (
+            "ECO post-process requires feed_data to have populated lq and gt"
+        )
         assert self.net_g_teacher is not None
 
         self._eco_alpha = compute_alpha(self.current_iter, self._eco_end_iter)
@@ -707,10 +707,9 @@ class SRModel(BaseModel):
 
     def set_current_iter(self, iter_: int) -> None:
         super().set_current_iter(iter_)
-        if self.net_g is not None:
-            fn = getattr(self.get_bare_model(self.net_g), "set_current_iter", None)
-            if callable(fn):
-                fn(iter_)
+        fn = getattr(self.get_bare_model(self.net_g), "set_current_iter", None)
+        if callable(fn):
+            fn(iter_)
 
     def optimize_parameters(
         self, current_iter: int, current_accum_iter: int, apply_gradient: bool
@@ -856,9 +855,9 @@ class SRModel(BaseModel):
                             self.l_g_gan_ema = l_g_gan_ema
 
                     elif label == "l_g_ldl":
-                        assert (
-                            self.net_g_ema is not None
-                        ), "ema_decay must be enabled for LDL loss"
+                        assert self.net_g_ema is not None, (
+                            "ema_decay must be enabled for LDL loss"
+                        )
                         with torch.inference_mode():
                             output_ema = pixelformat2rgb_pt(
                                 self.net_g_ema(lq),
@@ -1215,9 +1214,9 @@ class SRModel(BaseModel):
                             self.opt.path.visualization, f"{dataset_name} - {img_name}"
                         )
                     else:
-                        assert (
-                            dataloader.dataset.opt.dataroot_lq is not None
-                        ), "dataroot_lq is required for val set"
+                        assert dataloader.dataset.opt.dataroot_lq is not None, (
+                            "dataroot_lq is required for val set"
+                        )
                         lq_path = val_data["lq_path"][0]
 
                         # multiple root paths are supported, find the correct root path for each lq_path
