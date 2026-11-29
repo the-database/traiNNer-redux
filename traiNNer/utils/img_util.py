@@ -331,10 +331,19 @@ def imfrombytes(content: bytes, flag: str = "color", float32: bool = False) -> M
 
 def vipsimfrompath(path: str) -> pyvips.Image:
     img = pyvips.Image.new_from_file(path, access="sequential", fail=True)
-    # This might be a bottleneck if training at 32+ bpc is attempted; icc_transform docs only mention 8/16 bit
-    depth = 16 if img.format in ["ushort", "short"] else 8
-    img = img.icc_transform("srgb", depth=depth)  # pyright: ignore[reportAttributeAccessIssue,reportOptionalMemberAccess]
     assert isinstance(img, pyvips.Image)
+    # Only invoke LittleCMS when an ICC profile is embedded or the image is not
+    # already in sRGB/grayscale; avoids per-pixel lcms2 work on plain sRGB PNGs.
+    if img.get_typeof("icc-profile-data") != 0 or img.interpretation not in (
+        "srgb",
+        "b-w",
+        "rgb16",
+        "grey16",
+    ):
+        # This might be a bottleneck if training at 32+ bpc is attempted; icc_transform docs only mention 8/16 bit
+        depth = 16 if img.format in ["ushort", "short"] else 8
+        img = img.icc_transform("srgb", depth=depth)  # type: ignore
+        assert isinstance(img, pyvips.Image)
     return img
 
 

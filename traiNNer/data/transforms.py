@@ -368,6 +368,49 @@ def augment(
     return imgs
 
 
+def augment_np(
+    img: np.ndarray,
+    hflip: bool = True,
+    vflip: bool = True,
+    rot90: bool = True,
+    randomize: bool = True,
+) -> np.ndarray:
+    """Apply horizontal/vertical flip and 90-degree clockwise rotation to a HWC NumPy array."""
+    if randomize:
+        hflip = hflip and random.random() < 0.5
+        vflip = vflip and random.random() < 0.5
+        rot90 = rot90 and random.random() < 0.5
+
+    if hflip:
+        img = img[:, ::-1]
+    if vflip:
+        img = img[::-1, :]
+    if rot90:
+        img = np.rot90(img, k=-1)
+    if hflip or vflip or rot90:
+        img = np.ascontiguousarray(img)
+    return img
+
+
+def augment_np_pair(
+    imgs: tuple[np.ndarray, np.ndarray],
+    hflip: bool = True,
+    vflip: bool = True,
+    rot90: bool = True,
+    force_hflip: bool | None = None,
+    force_vflip: bool | None = None,
+    force_rot90: bool | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply identical flip/rotation augmentation to a pair of HWC NumPy arrays."""
+    do_hflip = hflip and random.random() < 0.5 if force_hflip is None else force_hflip
+    do_vflip = vflip and random.random() < 0.5 if force_vflip is None else force_vflip
+    do_rot90 = rot90 and random.random() < 0.5 if force_rot90 is None else force_rot90
+    return (
+        augment_np(imgs[0], do_hflip, do_vflip, do_rot90, randomize=False),
+        augment_np(imgs[1], do_hflip, do_vflip, do_rot90, randomize=False),
+    )
+
+
 def augment_vips(
     img: pyvips.Image,
     hflip: bool = True,
