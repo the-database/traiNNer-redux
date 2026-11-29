@@ -299,7 +299,11 @@ def generate_spatial_filter(pixels_per_degree, channel, device=None):
     ) * np.exp(-(np.pi**2) * z / b2)
     g = g / np.sum(g)
     with torch.inference_mode(False):
-        g = torch.tensor(g, dtype=torch.float32, device=device).unsqueeze(0).unsqueeze(0)
+        g = (
+            torch.tensor(g, dtype=torch.float32, device=device)
+            .unsqueeze(0)
+            .unsqueeze(0)
+        )
 
     return g, r
 
