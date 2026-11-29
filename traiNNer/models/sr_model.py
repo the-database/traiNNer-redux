@@ -707,6 +707,7 @@ class SRModel(BaseModel):
     ) -> None:
         assert self.lq is not None
         assert self.gt is not None
+        self.current_iter = current_iter
 
         n_samples = self.gt.shape[0]
 
@@ -868,6 +869,20 @@ class SRModel(BaseModel):
                         weighted_l_g_loss = l_g_loss * abs(loss.loss_weight)
                         l_g_total += weighted_l_g_loss
                         loss_dict[label] = weighted_l_g_loss
+
+                # Auxiliary losses exposed by the generator itself (e.g. TFDAT
+                # optical flow supervision). The arch computes and weights them
+                # during its forward pass; anything it returns here is already
+                # weighted and annealed.
+                get_aux_losses = getattr(
+                    self.get_bare_model(self.net_g), "get_aux_losses", None
+                )
+                if callable(get_aux_losses):
+                    aux_losses = get_aux_losses(self.current_iter)
+                    if isinstance(aux_losses, dict):
+                        for aux_label, aux_loss in aux_losses.items():
+                            l_g_total += aux_loss
+                            loss_dict[aux_label] = aux_loss
 
                 # A non-finite loss makes the grads non-finite, and the GradScaler then
                 # skips the optimizer step on the GPU. check_nonfinite_losses()

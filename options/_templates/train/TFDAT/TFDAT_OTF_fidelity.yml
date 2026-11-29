@@ -123,6 +123,14 @@ datasets:
 # Generator model settings
 network_g:
   type: tfdat
+  # Auxiliary optical-flow supervision (photometric + edge-aware smoothness),
+  # annealed linearly to zero over flow_aux_anneal_iters.
+  # Gives the flow network a direct training signal early on, which improves
+  # alignment quality and therefore temporal stability.
+  # Set flow_aux_weight: 0 to disable.
+  #flow_aux_weight: 0.1
+  #flow_aux_smooth_weight: 0.1
+  #flow_aux_anneal_iters: 100000
 
 #########################################################################################
 # Pretrain and Resume Paths

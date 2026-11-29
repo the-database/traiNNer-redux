@@ -1438,6 +1438,10 @@ ALL_ARCHS: list[ArchInfo] = [
         "scales": ALL_SCALES,
     },
     {
+        "names": ["DIS2_Balanced", "DIS2_Fast"],
+        "scales": ALL_SCALES,
+    },
+    {
         "names": ["LKFMixer_T", "LKFMixer_B", "LKFMixer_L"],
         "scales": ALL_SCALES,
         "folder_name_override": "LKFMixer",

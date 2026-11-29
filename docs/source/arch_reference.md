@@ -387,6 +387,33 @@ num_features: 32
 num_blocks: 8
 use_depthwise: false
 ```
+### DIS2
+#### dis2_fast
+
+
+```yaml
+type: dis2_fast
+in_channels: 3
+out_channels: 3
+num_features: 32
+num_convs: 10
+depth_multiplier: 4.0
+residual_init_std: 0.2
+deploy: false
+```
+#### dis2_balanced
+
+
+```yaml
+type: dis2_balanced
+in_channels: 3
+out_channels: 3
+num_features: 32
+num_convs: 16
+depth_multiplier: 4.0
+residual_init_std: 0.2
+deploy: false
+```
 ### DITN_Real
 #### ditn_real
 
@@ -2286,6 +2313,7 @@ start_unshuffle: 1
 type: tfdat
 num_in_ch: 3
 num_out_ch: 3
+clip_size: 5
 embed_dim: 120
 num_groups: 4
 depth_per_group: 3
@@ -2295,8 +2323,12 @@ ffn_expansion_ratio: 2.0
 aim_reduction_ratio: 8
 group_block_pattern: ~
 drop_path_rate: 0.1
-upsampler_type: transpose+conv
+mid_dim: 64
+upsampler_type: pixelshuffle
 flow_base_ch: 32
+flow_aux_weight: 0.1
+flow_aux_smooth_weight: 0.1
+flow_aux_anneal_iters: 100000
 ```
 ### TSCUNet
 #### tscunet
