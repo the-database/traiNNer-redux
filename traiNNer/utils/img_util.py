@@ -333,9 +333,12 @@ def vipsimfrompath(path: str) -> pyvips.Image:
     img = pyvips.Image.new_from_file(path, access="sequential", fail=True)
     assert isinstance(img, pyvips.Image)
     # Only invoke LittleCMS when an ICC profile is embedded or the image is not
-    # already in sRGB/grayscale; avoids per-pixel lcms2 work on plain sRGB PNGs.
+    # already 8/16-bit sRGB/grayscale; avoids per-pixel lcms2 work on plain sRGB
+    # PNGs. Other formats (float, int16/int32 TIFFs) still go through the transform,
+    # which also converts them to uchar/ushort as master does.
     if (
         img.get_typeof("icc-profile-data") != 0
+        or img.format not in ("uchar", "ushort")
         or img.bands not in (1, 3, 4)
         or img.interpretation
         not in (

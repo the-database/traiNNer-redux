@@ -2,6 +2,7 @@ import pickle
 import random
 from os import path as osp
 from pathlib import Path
+from typing import Any
 
 import cv2
 import msgspec
@@ -241,3 +242,36 @@ def test_gray_alpha_png_loads_without_error(tmp_path: Path) -> None:
     vips_img = vipsimfrompath(str(png_path))
     rgb = img2rgb(vips_img.numpy())
     assert rgb.shape == (16, 16, 3)
+
+
+@pytest.mark.parametrize("vips_format", ["uchar", "ushort", "short", "int", "float"])
+@pytest.mark.parametrize("bands", [1, 3])
+def test_vipsimfrompath_matches_always_transforming(
+    tmp_path: Path, vips_format: str, bands: int
+) -> None:
+    # Master ran icc_transform on every image. Skipping it must give the same pixels
+    # and dtype once img2rgb has run (plain gray stays 1 band until then), including
+    # for float and signed-int TIFFs tagged sRGB/b-w, which the transform converts
+    # to uchar.
+    import pyvips
+
+    # pyvips's generated methods aren't typed
+    vips_image: Any = pyvips.Image
+    rng = np.random.default_rng(0)
+    arr = rng.integers(0, 200, size=(8, 8, bands)).astype(np.float32)
+    if vips_format == "float":
+        arr /= 255.0
+    img: Any = vips_image.new_from_array(arr).cast(vips_format)
+    img = img.copy(interpretation="srgb" if bands == 3 else "b-w")
+    path = tmp_path / f"img_{vips_format}_{bands}.tif"
+    img.tiffsave(str(path))
+
+    master: Any = vips_image.new_from_file(str(path), access="sequential", fail=True)
+    depth = 16 if master.format in ["ushort", "short"] else 8
+    master = master.icc_transform("srgb", depth=depth)
+
+    loaded: Any = vipsimfrompath(str(path))
+    actual = img2rgb(loaded.numpy())
+    expected = img2rgb(master.numpy())
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual, expected)
