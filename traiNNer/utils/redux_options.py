@@ -263,6 +263,12 @@ class TrainOptions(StrictStruct):
     ] = False
     adaptive_d_ema_decay: float = 0.999
     adaptive_d_threshold: float = 1.02
+    reuse_d_fake_forward: Annotated[
+        bool,
+        Meta(
+            description="Whether the discriminator's update reuses the discriminator forward on the generator output from the generator's GAN loss, instead of running it again. Saves one of the three discriminator forwards per iteration. The gradients are the same, except that spectral norm runs one power iteration fewer per iteration, and a discriminator with batch norm or dropout sees one forward fewer."
+        ),
+    ] = False
     optim_g: Annotated[
         dict[str, Any] | None,
         Meta(description="The optimizer to use for the generator model."),
