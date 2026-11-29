@@ -1,5 +1,6 @@
 # https://github.com/Demetter/TSCUNet_Trainer/blob/main/Train_TSCUNet.py
 import os
+import posixpath
 
 import torch
 
@@ -10,7 +11,12 @@ from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
-from traiNNer.utils.zip_util import is_zip_archive, list_zip_members, make_zip_path
+from traiNNer.utils.zip_util import (
+    common_root_prefix,
+    is_zip_archive,
+    list_zip_members,
+    make_zip_path,
+)
 
 _VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg")
 
@@ -23,9 +29,9 @@ class SingleVideoDataset(BaseDataset):
         assert opt.dataroot_lq is not None
         assert opt.clip_size is not None
 
-        assert isinstance(opt.dataroot_lq, list), (
-            f"dataroot_lq must be defined for dataset {opt.name}"
-        )
+        assert isinstance(
+            opt.dataroot_lq, list
+        ), f"dataroot_lq must be defined for dataset {opt.name}"
 
         self.file_client = None
         self.io_backend_opt = opt.io_backend
@@ -38,21 +44,33 @@ class SingleVideoDataset(BaseDataset):
         for _i, lq_path in enumerate(self.dataroot_lq):
             if is_zip_archive(lq_path):
                 files = list_zip_members(lq_path, suffix=_VIDEO_IMAGE_EXTS)
-                join_fn = make_zip_path
+                root_prefix = common_root_prefix(files)
+                plen = len(root_prefix) if root_prefix else 0
+                for f in files:
+                    rel = f[plen:] if plen else f
+                    rel_dir = posixpath.dirname(rel)
+                    prefix = posixpath.basename(rel).split("_")[0]
+                    show_prefix = f"{rel_dir}/{prefix}" if rel_dir else prefix
+                    scene_key = f"{lq_path}_{show_prefix}"
+                    lr_path = make_zip_path(lq_path, f)
+
+                    if scene_key not in self.frames:
+                        self.frames[scene_key] = []
+                    self.frames[scene_key].append(lr_path)
             else:
                 files = sorted(
                     f
                     for f in os.listdir(lq_path)
                     if f.lower().endswith(_VIDEO_IMAGE_EXTS)
                 )
-                join_fn = os.path.join
-            for f in files:
-                show_prefix = os.path.basename(f).split("_")[0]
-                lr_path = join_fn(lq_path, f)
+                for f in files:
+                    show_prefix = os.path.basename(f).split("_")[0]
+                    scene_key = f"{lq_path}_{show_prefix}"
+                    lr_path = os.path.join(lq_path, f)
 
-                if show_prefix not in self.frames:
-                    self.frames[show_prefix] = []
-                self.frames[show_prefix].append(lr_path)
+                    if scene_key not in self.frames:
+                        self.frames[scene_key] = []
+                    self.frames[scene_key].append(lr_path)
 
         logger.info(
             "Found %d valid frames across %d scenes.",

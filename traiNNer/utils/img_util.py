@@ -10,7 +10,11 @@ import torch
 from cv2.typing import MatLike
 from torch import Tensor
 
-from traiNNer.utils.zip_util import read_zip_bytes, split_zip_path
+from traiNNer.utils.zip_util import (
+    has_cached_or_existing_zip,
+    read_zip_bytes,
+    split_zip_path,
+)
 
 
 def img2batchedtensor(
@@ -345,7 +349,8 @@ def vipsimfrombuffer(buf: bytes) -> pyvips.Image:
 
 
 def vipsimfrompath(path: str) -> pyvips.Image:
-    if split_zip_path(path) is not None:
+    split = split_zip_path(path)
+    if split is not None and has_cached_or_existing_zip(split[0]):
         return vipsimfrombuffer(read_zip_bytes(path))
     img = pyvips.Image.new_from_file(path, access="sequential", fail=True)
     return _vips_to_srgb(img)

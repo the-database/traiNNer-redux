@@ -4,8 +4,6 @@ from collections.abc import Sequence
 from types import MappingProxyType
 from typing import Never
 
-from traiNNer.utils.zip_util import read_zip_bytes
-
 
 class BaseStorageBackend(metaclass=ABCMeta):
     """Abstract class of storage backends.
@@ -112,22 +110,6 @@ class LmdbBackend(BaseStorageBackend):
         raise NotImplementedError
 
 
-class ZipStoreBackend(BaseStorageBackend):
-    """Uncompressed (Store / level 0) ZIP archive storage backend.
-
-    Reads entries directly by byte offset without extracting or decompressing.
-    """
-
-    def __init__(self, **kwargs) -> None:
-        pass
-
-    def get(self, filepath: str) -> bytes:
-        return read_zip_bytes(str(filepath))
-
-    def get_text(self, filepath: str) -> str:
-        return read_zip_bytes(str(filepath)).decode("utf-8")
-
-
 class FileClient:
     """A general file client to access files in different backend.
 
@@ -136,7 +118,7 @@ class FileClient:
     accessor with a given name and backend class.
 
     Attributes:
-        backend (str): The storage backend type. Options are "disk", "lmdb", and "zip".
+        backend (str): The storage backend type. Options are "disk", and "lmdb".
         client (:obj:`BaseStorageBackend`): The backend object.
     """
 
@@ -144,7 +126,6 @@ class FileClient:
         {
             "disk": HardDiskBackend,
             "lmdb": LmdbBackend,
-            "zip": ZipStoreBackend,
         }
     )
 

@@ -12,10 +12,15 @@ from traiNNer.data.realesrgan_dataset import RealESRGANDataset
 from traiNNer.data.single_gt_dataset import SingleGtDataset
 from traiNNer.data.single_image_dataset import SingleImageDataset
 from traiNNer.data.single_video_dataset import SingleVideoDataset
-from traiNNer.utils.file_client import FileClient
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.rng import RNG
-from traiNNer.utils.zip_util import make_zip_path, split_zip_path
+from traiNNer.utils.zip_util import (
+    get_zip_handle,
+    list_zip_members,
+    make_zip_path,
+    read_zip_bytes,
+    split_zip_path,
+)
 
 
 def _encode_png(w: int, h: int, seed: int = 0) -> bytes:
@@ -37,7 +42,7 @@ def _write_store_zip(
     return zip_path
 
 
-def test_split_zip_path() -> None:
+def test_split_zip_path(tmp_path: Path) -> None:
     assert split_zip_path("datasets/hr/0001.png") is None
     assert split_zip_path("datasets/hr.zip/0001.png") == (
         "datasets/hr.zip",
@@ -47,13 +52,25 @@ def test_split_zip_path() -> None:
         r"D:\data\hr.zip",
         "sub/0001.png",
     )
+    # Unicode prefix whose .lower() expands string length (Turkish İ -> i\u0307)
+    assert split_zip_path("İ/hr.zip/sub/0001.png") == (
+        "İ/hr.zip",
+        "sub/0001.png",
+    )
+    # Normal directory named foo.zip holding loose images must not be treated as a zip
+    fake_zip_dir = tmp_path / "foo.zip"
+    fake_zip_dir.mkdir()
+    assert split_zip_path(str(fake_zip_dir / "0001.png")) is None
+    assert split_zip_path(str(fake_zip_dir / "real.zip" / "0001.png")) == (
+        str(fake_zip_dir / "real.zip"),
+        "0001.png",
+    )
 
 
-def test_file_client_zip_backend(tmp_path: Path) -> None:
+def test_read_zip_bytes(tmp_path: Path) -> None:
     payload = _encode_png(16, 16, seed=1)
     zp = _write_store_zip(tmp_path / "imgs.zip", {"sub/0001.png": payload})
-    client = FileClient("zip")
-    assert client.get(make_zip_path(str(zp), "sub/0001.png")) == payload
+    assert read_zip_bytes(make_zip_path(str(zp), "sub/0001.png")) == payload
 
 
 def test_compressed_zip_raises_clear_error(tmp_path: Path) -> None:
@@ -66,7 +83,6 @@ def test_compressed_zip_raises_clear_error(tmp_path: Path) -> None:
         name="TestCompressed",
         type="SingleImageDataset",
         dataroot_lq=[str(zp)],
-        io_backend={"type": "zip"},
         scale=2,
         phase="val",
     )
@@ -95,7 +111,6 @@ def test_paired_image_dataset_store_zip(tmp_path: Path) -> None:
         type="PairedImageDataset",
         dataroot_gt=[str(hr_zip)],
         dataroot_lq=[str(lr_zip)],
-        io_backend={"type": "zip"},
         scale=2,
         gt_size=32,
         use_hflip=True,
@@ -212,3 +227,163 @@ def test_video_datasets_store_zip(tmp_path: Path) -> None:
     sv_sample = single_vid[0]
     assert "lq" in sv_sample
     assert sv_sample["lq"].shape == (3, 3, 32, 32)
+
+
+def test_folder_named_zip_reads_as_normal_folder(tmp_path: Path) -> None:
+    folder_zip = tmp_path / "imgs.zip"
+    folder_zip.mkdir()
+    (folder_zip / "0001.png").write_bytes(_encode_png(32, 32, seed=50))
+
+    ds = SingleImageDataset(
+        DatasetOptions(
+            name="DirNamedZip",
+            type="SingleImageDataset",
+            dataroot_lq=[str(folder_zip)],
+            scale=2,
+            phase="val",
+        )
+    )
+    assert len(ds) == 1
+    assert ds[0]["lq"].shape == (3, 32, 32)
+
+
+def test_nested_folders_filename_tmpl_and_mixed_zip(tmp_path: Path) -> None:
+    # Plain folders with nested subfolders and filename_tmpl (Windows regression check)
+    hr_dir = tmp_path / "hr" / "sub"
+    lr_dir = tmp_path / "lr" / "sub"
+    hr_dir.mkdir(parents=True)
+    lr_dir.mkdir(parents=True)
+    for idx in range(3):
+        (hr_dir / f"{idx:04d}.png").write_bytes(_encode_png(64, 64, seed=60 + idx))
+        (lr_dir / f"{idx:04d}x2.png").write_bytes(_encode_png(32, 32, seed=70 + idx))
+
+    ds_folders = PairedImageDataset(
+        DatasetOptions(
+            name="PlainNestedTmpl",
+            type="PairedImageDataset",
+            dataroot_gt=[str(tmp_path / "hr")],
+            dataroot_lq=[str(tmp_path / "lr")],
+            filename_tmpl="{}x2",
+            scale=2,
+            gt_size=32,
+            phase="train",
+        )
+    )
+    assert len(ds_folders) == 3
+    assert ds_folders[0]["gt"].shape == (3, 32, 32)
+
+    # Mix Store ZIP (with wrapper folder) and plain folder with filename_tmpl
+    hr_zip = _write_store_zip(
+        tmp_path / "hr_wrap.zip",
+        {
+            f"hr/sub/{idx:04d}.png": _encode_png(64, 64, seed=80 + idx)
+            for idx in range(3)
+        },
+    )
+    ds_mixed = PairedImageDataset(
+        DatasetOptions(
+            name="MixedZipFolderTmpl",
+            type="PairedImageDataset",
+            dataroot_gt=[str(hr_zip)],
+            dataroot_lq=[str(tmp_path / "lr")],
+            filename_tmpl="{}x2",
+            scale=2,
+            gt_size=32,
+            phase="train",
+        )
+    )
+    assert len(ds_mixed) == 3
+    sample = ds_mixed[1]
+    assert sample["gt"].shape == (3, 32, 32)
+    assert sample["lq"].shape == (3, 16, 16)
+
+
+def test_paired_wrapper_folders_and_compressed_readme(tmp_path: Path) -> None:
+    hr_zip = tmp_path / "hr.zip"
+    with zipfile.ZipFile(hr_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("hr/0001.png", _encode_png(64, 64, seed=90))
+        zf.writestr("hr/0002.png", _encode_png(64, 64, seed=91))
+        # Compressed non-media metadata file should not reject the archive
+        zf.writestr(
+            "hr/readme.txt",
+            b"dataset notes",
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+    lr_zip = _write_store_zip(
+        tmp_path / "lr.zip",
+        {
+            "lr/0001.png": _encode_png(32, 32, seed=92),
+            "lr/0002.png": _encode_png(32, 32, seed=93),
+        },
+    )
+
+    ds = PairedImageDataset(
+        DatasetOptions(
+            name="WrapperZip",
+            type="PairedImageDataset",
+            dataroot_gt=[str(hr_zip)],
+            dataroot_lq=[str(lr_zip)],
+            scale=2,
+            gt_size=32,
+            phase="train",
+        )
+    )
+    assert len(ds) == 2
+    # Main process has only listed members, so payload handle is not kept open yet
+    handle = get_zip_handle(str(hr_zip))
+    assert not handle.is_open
+
+    sample = ds[0]
+    assert handle.is_open
+    assert sample["gt"].shape == (3, 32, 32)
+    assert sample["lq"].shape == (3, 16, 16)
+
+    # Attempting to read compressed readme directly still gives a clear Store error
+    with pytest.raises(ValueError, match="Store / level 0"):
+        handle.read_member("hr/readme.txt")
+
+    members = list_zip_members(str(hr_zip))
+    assert members == ["hr/0001.png", "hr/0002.png"]
+
+
+def test_video_zip_subfolders_and_wrapper_isolation(tmp_path: Path) -> None:
+    hr_files = {}
+    lr_files = {}
+    for ep in ("ep1", "ep2"):
+        for i in range(4):
+            hr_files[f"hr/{ep}/scene1_{i:04d}.png"] = _encode_png(64, 64, seed=100 + i)
+            lr_files[f"lr/{ep}/scene1_{i:04d}.png"] = _encode_png(32, 32, seed=120 + i)
+    hr_zip = _write_store_zip(tmp_path / "vid_hr.zip", hr_files)
+    lr_zip = _write_store_zip(tmp_path / "vid_lr.zip", lr_files)
+
+    paired_vid = PairedVideoDataset(
+        DatasetOptions(
+            name="VidSubfolders",
+            type="PairedVideoDataset",
+            dataroot_gt=[str(hr_zip)],
+            dataroot_lq=[str(lr_zip)],
+            scale=2,
+            clip_size=3,
+            gt_size=32,
+            phase="train",
+        )
+    )
+    # 4 frames per folder with clip_size=3 -> 2 clips per folder = 4 total (never spanning ep1->ep2)
+    assert len(paired_vid) == 4
+    for lr_paths, hr_path in paired_vid.clips:
+        parents = {Path(p).parent.name for p in lr_paths}
+        assert len(parents) == 1
+        assert Path(hr_path).parent.name in parents
+
+    single_vid = SingleVideoDataset(
+        DatasetOptions(
+            name="SingleVidSubfolders",
+            type="SingleVideoDataset",
+            dataroot_lq=[str(lr_zip)],
+            scale=2,
+            clip_size=3,
+            phase="val",
+        )
+    )
+    assert len(single_vid) == 4
+    assert len(single_vid.frames) == 2

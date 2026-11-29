@@ -1,16 +1,31 @@
+import posixpath
 from concurrent.futures import ThreadPoolExecutor
 from os import path as osp
 
 import numpy as np
 
 from traiNNer.utils import get_root_logger, scandir
-from traiNNer.utils.zip_util import is_zip_archive, list_zip_members, make_zip_path
+from traiNNer.utils.zip_util import (
+    common_root_prefix,
+    is_zip_archive,
+    list_zip_members,
+    make_zip_path,
+)
 
 
-def _join_root_and_rel(root: str, rel: str) -> str:
-    if is_zip_archive(root):
+def _join_root_and_rel(root: str, rel: str, is_zip: bool | None = None) -> str:
+    if is_zip is None:
+        is_zip = is_zip_archive(root)
+    if is_zip:
         return make_zip_path(root, rel)
     return osp.join(root, rel)
+
+
+def _strip_prefix(name: str, prefix: str | None) -> str:
+    norm = name.replace("\\", "/")
+    if prefix and norm.startswith(prefix):
+        return norm[len(prefix) :]
+    return norm
 
 
 def check_missing_paths(missing_from_paths: set[str], key: str, folder: str) -> None:
@@ -102,9 +117,9 @@ def paired_paths_from_lmdb(
     input_key, gt_key = keys
     paired_paths = []
 
-    assert len(input_folders) == len(gt_folders), (
-        "The lengths of input_folders and gt_folders must be the same."
-    )
+    assert len(input_folders) == len(
+        gt_folders
+    ), "The lengths of input_folders and gt_folders must be the same."
 
     def process_folder_pair(
         input_folder: str, gt_folder: str, input_key: str, gt_key: str
@@ -181,9 +196,9 @@ def paired_paths_from_meta_info_file(
     input_key, gt_key = keys
     paired_paths = []
 
-    assert len(input_folders) == len(gt_folders), (
-        "The lengths of input_folders and gt_folders must be the same."
-    )
+    assert len(input_folders) == len(
+        gt_folders
+    ), "The lengths of input_folders and gt_folders must be the same."
 
     with open(meta_info_file) as fin:
         gt_names = [line.strip().split(" ")[0] for line in fin]
@@ -234,20 +249,44 @@ def paired_paths_from_folder(
     input_key, gt_key = keys
     paired_paths = []
 
-    def scan_folder(folder: str) -> list[str]:
-        if is_zip_archive(folder):
+    input_is_zip = [is_zip_archive(f) for f in input_folders]
+    gt_is_zip = [is_zip_archive(f) for f in gt_folders]
+
+    def scan_folder(args: tuple[str, bool]) -> list[str]:
+        folder, is_zip = args
+        if is_zip:
             return list_zip_members(folder)
         return list(scandir(folder, recursive=True))
 
     with ThreadPoolExecutor() as executor:
-        folder_scans = list(executor.map(scan_folder, input_folders + gt_folders))
+        folder_scans = list(
+            executor.map(
+                scan_folder,
+                list(
+                    zip(
+                        input_folders + gt_folders,
+                        input_is_zip + gt_is_zip,
+                        strict=True,
+                    )
+                ),
+            )
+        )
 
     input_scans = folder_scans[: len(input_folders)]
     gt_scans = folder_scans[len(input_folders) :]
 
-    for input_folder, gt_folder, input_names, gt_names in zip(
+    for (
+        input_folder,
+        gt_folder,
+        is_in_zip,
+        is_gt_zip,
+        input_names,
+        gt_names,
+    ) in zip(
         input_folders,
         gt_folders,
+        input_is_zip,
+        gt_is_zip,
         input_scans,
         gt_scans,
         strict=False,
@@ -261,11 +300,26 @@ def paired_paths_from_folder(
                 gt_folder,
             )
 
+        input_prefix = common_root_prefix(input_names) if is_in_zip else None
+        gt_prefix = common_root_prefix(gt_names) if is_gt_zip else None
+        if input_prefix and not is_gt_zip:
+            gt_folder_root = common_root_prefix(
+                [name.replace("\\", "/") for name in gt_names]
+            )
+            if gt_folder_root == input_prefix:
+                input_prefix = None
+        if gt_prefix and not is_in_zip:
+            in_folder_root = common_root_prefix(
+                [name.replace("\\", "/") for name in input_names]
+            )
+            if in_folder_root == gt_prefix:
+                gt_prefix = None
+
         gt_stem_to_name: dict[str, str] = {
-            osp.splitext(f)[0].replace("\\", "/"): f for f in gt_names
+            osp.splitext(_strip_prefix(f, gt_prefix))[0]: f for f in gt_names
         }
         input_stem_to_name: dict[str, str] = {
-            osp.splitext(f)[0].replace("\\", "/"): f for f in input_names
+            osp.splitext(_strip_prefix(f, input_prefix))[0]: f for f in input_names
         }
 
         gt_stems = set(gt_stem_to_name.keys())
@@ -287,32 +341,35 @@ def paired_paths_from_folder(
                 paired_paths.append(
                     {
                         f"{input_key}_path": _join_root_and_rel(
-                            input_folder, input_stem_to_name[stem]
+                            input_folder, input_stem_to_name[stem], is_zip=is_in_zip
                         ),
                         f"{gt_key}_path": _join_root_and_rel(
-                            gt_folder, gt_stem_to_name[stem]
+                            gt_folder, gt_stem_to_name[stem], is_zip=is_gt_zip
                         ),
                     }
                 )
         else:
             for gt_name in sorted(gt_names):
-                gt_dir = osp.dirname(gt_name)
-                gt_basename = osp.splitext(osp.basename(gt_name))[0]
+                gt_rel = _strip_prefix(gt_name, gt_prefix)
+                gt_dir = posixpath.dirname(gt_rel)
+                gt_basename = osp.splitext(posixpath.basename(gt_rel))[0]
 
                 templated_basename = filename_tmpl.format(gt_basename)
                 input_stem = (
-                    osp.join(gt_dir, templated_basename)
-                    if gt_dir
-                    else templated_basename
+                    f"{gt_dir}/{templated_basename}" if gt_dir else templated_basename
                 )
 
                 if input_stem in input_stem_to_name:
                     paired_paths.append(
                         {
                             f"{input_key}_path": _join_root_and_rel(
-                                input_folder, input_stem_to_name[input_stem]
+                                input_folder,
+                                input_stem_to_name[input_stem],
+                                is_zip=is_in_zip,
                             ),
-                            f"{gt_key}_path": _join_root_and_rel(gt_folder, gt_name),
+                            f"{gt_key}_path": _join_root_and_rel(
+                                gt_folder, gt_name, is_zip=is_gt_zip
+                            ),
                         }
                     )
 
