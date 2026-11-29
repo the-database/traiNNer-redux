@@ -27,11 +27,16 @@ _arch_modules = [
 
 
 def build_network(opt: dict[str, Any]) -> nn.Module:
+    from traiNNer.archs.arch_info import DEPRECATED_ARCHS
     from traiNNer.utils.logger import get_root_logger
 
     opt = deepcopy(opt)
     network_type = opt.pop("type")
     logger = get_root_logger()
+
+    deprecated = DEPRECATED_ARCHS.get(network_type.lower())
+    if deprecated:
+        logger.warning("Network %s is deprecated: %s", network_type, deprecated)
 
     # try loading from spandrel first
     if network_type in SPANDREL_REGISTRY:

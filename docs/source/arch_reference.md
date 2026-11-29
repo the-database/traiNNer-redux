@@ -2331,19 +2331,6 @@ residual: true
 img_range: 255.0
 use_checkpoint: false
 ```
-### TemporalSPAN
-#### temporalspan
-
-
-```yaml
-type: temporalspan
-num_in_ch: 3
-num_out_ch: 3
-num_frames: 5
-feature_channels: 48
-bias: true
-history_channels: 12
-```
 ### Unet
 #### unetsegmentation
 

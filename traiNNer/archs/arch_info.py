@@ -134,6 +134,16 @@ REQUIRE_64_HW = {
 }
 TEMPORAL_ARCHS = {"tscunet", "temporalspan", "temporalspanv2", "tfdat"}
 
+# Deprecated archs, mapped to the reason shown to users. A deprecated arch stays
+# registered so existing models still train, test and export, but building it
+# logs a warning, and it's left out of the templates, train.py --new and the arch
+# reference docs. Keep its other entries in this file (ALL_ARCHS, capability
+# sets) and its tests, so existing configs keep working.
+DEPRECATED_ARCHS: dict[str, str] = {
+    "temporalspan": "superseded by temporalspanv2. Existing temporalspan models "
+    "still train, test and export; use type: temporalspanv2 for new models.",
+}
+
 # Urban100
 OFFICIAL_METRICS: dict[
     str,
