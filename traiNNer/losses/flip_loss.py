@@ -316,9 +316,7 @@ def spatial_filter(img, s_a, s_rg, s_by, radius):
     :return: input image (with NxCxHxW layout) transformed to linear RGB after filtering with spatial contrast sensitivity functions
     """
     # Prepare image for convolution
-    img_pad = nn.functional.pad(
-        img, (radius, radius, radius, radius), mode="replicate"
-    )
+    img_pad = nn.functional.pad(img, (radius, radius, radius, radius), mode="replicate")
 
     # Apply Gaussian filters in a single grouped conv
     weight = torch.cat((s_a, s_rg, s_by), dim=0)
@@ -417,7 +415,9 @@ def feature_detection(img_y, pixels_per_degree, feature_type):
     )
 
     # Detect features
-    padded = nn.functional.pad(img_y, (radius, radius, radius, radius), mode="replicate")
+    padded = nn.functional.pad(
+        img_y, (radius, radius, radius, radius), mode="replicate"
+    )
     featuresX = nn.functional.conv2d(padded, Gx, padding=0)
     featuresY = nn.functional.conv2d(padded, Gy, padding=0)
     return torch.cat((featuresX, featuresY), dim=1)
