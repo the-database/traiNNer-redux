@@ -244,7 +244,9 @@ def test_folder_named_zip_reads_as_normal_folder(tmp_path: Path) -> None:
         )
     )
     assert len(ds) == 1
-    assert ds[0]["lq"].shape == (3, 32, 32)
+    s_dir = ds[0]
+    assert "lq" in s_dir
+    assert s_dir["lq"].shape == (3, 32, 32)
 
 
 def test_nested_folders_filename_tmpl_and_mixed_zip(tmp_path: Path) -> None:
@@ -270,7 +272,9 @@ def test_nested_folders_filename_tmpl_and_mixed_zip(tmp_path: Path) -> None:
         )
     )
     assert len(ds_folders) == 3
-    assert ds_folders[0]["gt"].shape == (3, 32, 32)
+    s_folders = ds_folders[0]
+    assert "gt" in s_folders
+    assert s_folders["gt"].shape == (3, 32, 32)
 
     # Mix Store ZIP (with wrapper folder) and plain folder with filename_tmpl
     hr_zip = _write_store_zip(
@@ -294,6 +298,7 @@ def test_nested_folders_filename_tmpl_and_mixed_zip(tmp_path: Path) -> None:
     )
     assert len(ds_mixed) == 3
     sample = ds_mixed[1]
+    assert "gt" in sample and "lq" in sample
     assert sample["gt"].shape == (3, 32, 32)
     assert sample["lq"].shape == (3, 16, 16)
 
@@ -335,6 +340,7 @@ def test_paired_wrapper_folders_and_compressed_readme(tmp_path: Path) -> None:
 
     sample = ds[0]
     assert handle.is_open
+    assert "gt" in sample and "lq" in sample
     assert sample["gt"].shape == (3, 32, 32)
     assert sample["lq"].shape == (3, 16, 16)
 

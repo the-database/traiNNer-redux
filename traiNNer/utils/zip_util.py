@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import io
 import mmap
 import os
 import posixpath
@@ -168,7 +169,6 @@ class _ZipArchiveHandle:
         "_count",
         "_fd",
         "_file",
-        "_idx_file",
         "_idx_mmap",
         "_lock",
         "_names_offset",
@@ -180,7 +180,6 @@ class _ZipArchiveHandle:
         self.zip_path = zip_path
         self._fd: int | None = None
         self._file: IO[bytes] | None = None
-        self._idx_file: IO[bytes] | None = None
         self._idx_mmap: mmap.mmap | None = None
         self._buf: mmap.mmap | bytes
         self._offsets: dict[str, int] = {}
@@ -190,7 +189,7 @@ class _ZipArchiveHandle:
         if loaded is None:
             self._buf = _encode_index_bytes(zip_path)
         else:
-            self._idx_file, self._idx_mmap = loaded
+            self._idx_mmap = loaded
             self._buf = self._idx_mmap
 
         magic, count = struct.unpack_from(_INDEX_HEADER_FMT, self._buf, 0)
@@ -199,9 +198,7 @@ class _ZipArchiveHandle:
         self._count: int = count
         self._names_offset = _INDEX_HEADER_SIZE + count * _INDEX_ENTRY_SIZE
 
-    def _open_or_build_mmap_index(
-        self, zip_path: str
-    ) -> tuple[IO[bytes], mmap.mmap] | None:
+    def _open_or_build_mmap_index(self, zip_path: str) -> mmap.mmap | None:
         try:
             idx_path = _index_cache_path(zip_path)
             if not osp.isfile(idx_path):
@@ -213,17 +210,12 @@ class _ZipArchiveHandle:
                 with _CREATED_INDEX_LOCK:
                     _CREATED_INDEX_FILES.add(idx_path)
 
-            f = open(idx_path, "rb")
-            try:
+            with open(idx_path, "rb") as f:
                 mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-            except Exception:
-                f.close()
-                raise
             if len(mm) < _INDEX_HEADER_SIZE or mm[:8] != _INDEX_MAGIC:
                 mm.close()
-                f.close()
                 return None
-            return f, mm
+            return mm
         except OSError:
             return None
 
@@ -287,7 +279,7 @@ class _ZipArchiveHandle:
             if _PREAD is not None:
                 self._fd = os.open(self.zip_path, os.O_RDONLY)
             else:
-                self._file = open(self.zip_path, "rb")
+                self._file = io.FileIO(self.zip_path, "rb")
 
     @property
     def is_open(self) -> bool:
@@ -378,12 +370,6 @@ class _ZipArchiveHandle:
             except OSError:
                 pass
             self._idx_mmap = None
-        if self._idx_file is not None:
-            try:
-                self._idx_file.close()
-            except OSError:
-                pass
-            self._idx_file = None
 
 
 _CACHE_LOCK = threading.Lock()
