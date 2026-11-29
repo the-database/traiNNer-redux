@@ -328,12 +328,13 @@ def find_arch_entry(variant: str) -> Any:
 
 
 def list_train_variants() -> str:
-    from traiNNer.archs.arch_info import ALL_ARCHS, arch_folder_name
+    from traiNNer.archs.arch_info import ALL_ARCHS, DEPRECATED_ARCHS, arch_folder_name
 
-    lines = [
-        f"  {arch_folder_name(arch)}: {', '.join(n.lower() for n in arch['names'])}"
-        for arch in ALL_ARCHS
-    ]
+    lines = []
+    for arch in ALL_ARCHS:
+        names = [n.lower() for n in arch["names"] if n.lower() not in DEPRECATED_ARCHS]
+        if names:
+            lines.append(f"  {arch_folder_name(arch)}: {', '.join(names)}")
     return "\n".join(sorted(lines, key=str.lower))
 
 
@@ -352,11 +353,21 @@ def create_train_config(
     """
     from traiNNer.archs.arch_info import (
         ALL_ARCHS,
+        DEPRECATED_ARCHS,
         arch_folder_name,
         template_filename,
     )
 
-    variants = {n.lower(): n for arch in ALL_ARCHS for n in arch["names"]}
+    deprecated = DEPRECATED_ARCHS.get(variant.lower())
+    if deprecated:
+        raise ValueError(f"{variant} is deprecated: {deprecated}")
+
+    variants = {
+        n.lower(): n
+        for arch in ALL_ARCHS
+        for n in arch["names"]
+        if n.lower() not in DEPRECATED_ARCHS
+    }
     canonical = variants.get(variant.lower())
     if canonical is None:
         close = difflib.get_close_matches(variant.lower(), variants, n=5)

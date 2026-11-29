@@ -7,6 +7,7 @@ from traiNNer.archs.arch_info import (
     ALL_ARCHS,
     ARCHS_WITHOUT_CHANNELS_LAST,
     ARCHS_WITHOUT_FP16,
+    DEPRECATED_ARCHS,
     OFFICIAL_SETTINGS_FINETUNE,
     OFFICIAL_SETTINGS_FROMSCRATCH,
     TEMPORAL_ARCHS,
@@ -219,6 +220,8 @@ with (
 if __name__ == "__main__":
     for arch in ALL_ARCHS:
         for variant in arch["names"]:
+            if variant.lower() in DEPRECATED_ARCHS:
+                continue
             folder_name = arch_folder_name(arch)
 
             train_folder_path = osp.normpath(

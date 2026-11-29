@@ -3,6 +3,7 @@ from collections.abc import Callable
 from inspect import signature
 
 from traiNNer.archs import ARCH_REGISTRY, SPANDREL_REGISTRY
+from traiNNer.archs.arch_info import DEPRECATED_ARCHS
 from traiNNer.utils.misc import is_json_compatible
 
 EXCLUDE_BENCHMARK_ARCHS = {
@@ -18,7 +19,7 @@ EXCLUDE_BENCHMARK_ARCHS = {
 FILTERED_REGISTRY = [
     (name, arch)
     for name, arch in list(SPANDREL_REGISTRY) + list(ARCH_REGISTRY)
-    if name not in EXCLUDE_BENCHMARK_ARCHS
+    if name not in EXCLUDE_BENCHMARK_ARCHS and name not in DEPRECATED_ARCHS
 ]
 
 

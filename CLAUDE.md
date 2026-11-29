@@ -36,6 +36,8 @@ The checked-in sample dataset in `datasets/` lets shipped configs run without an
 
 **`traiNNer/archs/arch_info.py`** catalogs every arch: variants, scales, official training settings, and capability sets (`ARCHS_WITHOUT_FP16`, `ARCHS_WITHOUT_CHANNELS_LAST`, `REQUIRE_32_HW`/`REQUIRE_64_HW`, `TEMPORAL_ARCHS`). The options generator, tests and ONNX export all read it, so add an entry for each new arch. New archs are picked up by `tests/test_archs/test_archs.py` automatically; list exclusions and unsupported scales in that file.
 
+To deprecate an arch, add it to `DEPRECATED_ARCHS` in `arch_info.py` with a reason (usually its replacement), then regenerate the templates and arch docs and delete its template folders. Keep the arch registered and its other `arch_info.py` entries and tests, so existing models still load. Never change a released arch's state dict layout in place: register the changed version under a new name (like `temporalspanv2`) and deprecate the old one.
+
 ## Generated files
 
 Don't hand-edit these. Change the inputs and regenerate:
