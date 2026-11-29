@@ -21,12 +21,12 @@
 
   Input pixel format.
 
-  Options: rgb, y, uv, yuv444, gray
+  Options: rgb, y, uv, yuv444
 ### output_pixel_format
 
   Output pixel format.
 
-  Options: rgb, y, uv, yuv444, gray
+  Options: rgb, y, uv, yuv444
 ### network_g
 
   The options for the generator model.
@@ -331,6 +331,11 @@
   Path to the LR (low res) images in your training dataset. Specify one or multiple folders, separated by commas.
 
   Type: str, list
+### lq_resize_mode
+
+  If set, synthesize LQ from GT on the GPU each batch using this resize mode. Intended for GT-only datasets such as `SingleGtDataset`. Skips all other degradations, so it runs faster and is simpler to configure than the full on-the-fly (`high_order_degradation`) pipeline when you only need a plain downsample.
+
+  Options: bilinear, bicubic, nearest-exact, lanczos, area
 
 ### filename_tmpl
 
@@ -522,6 +527,7 @@
   The max number of iterations to save augmentation images for.
 
   Type: int
+
 ## Validation options (`val`)
 
 ### val_enabled

@@ -1,8 +1,12 @@
 from types import ModuleType
-
-from torch import nn
+from typing import TYPE_CHECKING
 
 from traiNNer.utils.registry import ARCH_REGISTRY
+
+if TYPE_CHECKING:
+    from segmentation_models_pytorch import (  # pyright: ignore[reportMissingImports]
+        Unet,
+    )
 
 
 def _ensure_smp() -> ModuleType:
@@ -25,7 +29,7 @@ def unetsegmentation(
     in_ch: int = 3,
     classes: int = 1,
     activation: str | None = None,
-) -> nn.Module:
+) -> "Unet":
     """
     Generic U-Net for segmentation.
     - encoder_name: any SMP encoder (resnet34, efficientnet-b7, swin_tiny, etc.)
