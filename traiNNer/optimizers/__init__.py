@@ -17,11 +17,13 @@ __all__ = ["build_optimizer"]
 # automatically scan and import arch modules for registry
 # scan all the files under the 'optimizers' folder and collect files ending with '_arch.py'
 arch_folder = osp.dirname(osp.abspath(__file__))
-arch_filenames = [
+# Sorted so the registries are filled in the same order on every platform
+# (os.scandir order differs between filesystems).
+arch_filenames = sorted(
     osp.splitext(osp.basename(v))[0]
     for v in scandir(arch_folder)
     if v.endswith("_optim.py")
-]
+)
 # import all the arch modules
 _arch_modules = [
     import_module(f"traiNNer.optimizers.{file_name}") for file_name in arch_filenames
