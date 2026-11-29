@@ -110,7 +110,7 @@ class PairedImageDataset(BaseDataset):
         if (
             limit
             and self.opt.phase == "train"
-            and self.io_backend_opt["type"] == "disk"
+            and self.io_backend_opt["type"] in ("disk", "zip")
         ):
             size = (
                 int(image.width)

@@ -10,6 +10,8 @@ import torch
 from cv2.typing import MatLike
 from torch import Tensor
 
+from traiNNer.utils.zip_util import read_zip_bytes, split_zip_path
+
 
 def img2batchedtensor(
     img: np.ndarray,
@@ -329,13 +331,24 @@ def imfrombytes(content: bytes, flag: str = "color", float32: bool = False) -> M
     return img
 
 
-def vipsimfrompath(path: str) -> pyvips.Image:
-    img = pyvips.Image.new_from_file(path, access="sequential", fail=True)
+def _vips_to_srgb(img: pyvips.Image) -> pyvips.Image:
     # This might be a bottleneck if training at 32+ bpc is attempted; icc_transform docs only mention 8/16 bit
     depth = 16 if img.format in ["ushort", "short"] else 8
     img = img.icc_transform("srgb", depth=depth)  # pyright: ignore[reportAttributeAccessIssue,reportOptionalMemberAccess]
     assert isinstance(img, pyvips.Image)
     return img
+
+
+def vipsimfrombuffer(buf: bytes) -> pyvips.Image:
+    img = pyvips.Image.new_from_buffer(buf, "", access="sequential", fail=True)
+    return _vips_to_srgb(img)
+
+
+def vipsimfrompath(path: str) -> pyvips.Image:
+    if split_zip_path(path) is not None:
+        return vipsimfrombuffer(read_zip_bytes(path))
+    img = pyvips.Image.new_from_file(path, access="sequential", fail=True)
+    return _vips_to_srgb(img)
 
 
 def imwrite(

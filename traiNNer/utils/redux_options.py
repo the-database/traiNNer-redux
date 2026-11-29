@@ -88,13 +88,13 @@ class DatasetOptions(StrictStruct):
     dataroot_gt: Annotated[
         str | list[str] | None,
         Meta(
-            description="Path to the HR (high res) images in your training dataset. Specify one or multiple folders, separated by commas."
+            description="Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives."
         ),
     ] = None
     dataroot_lq: Annotated[
         str | list[str] | None,
         Meta(
-            description="Path to the LR (low res) images in your training dataset. Specify one or multiple folders, separated by commas."
+            description="Path to the LR (low res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives."
         ),
     ] = None
     lq_resize_mode: Annotated[

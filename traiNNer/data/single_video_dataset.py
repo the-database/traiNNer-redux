@@ -10,6 +10,9 @@ from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
+from traiNNer.utils.zip_util import is_zip_archive, list_zip_members, make_zip_path
+
+_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg")
 
 
 @DATASET_REGISTRY.register()
@@ -33,14 +36,23 @@ class SingleVideoDataset(BaseDataset):
         logger = get_root_logger()
 
         for _i, lq_path in enumerate(self.dataroot_lq):
-            for f in sorted(os.listdir(lq_path)):
-                if f.lower().endswith((".png", ".jpg", ".jpeg")):
-                    show_prefix = f.split("_")[0]
-                    lr_path = os.path.join(lq_path, f)
+            if is_zip_archive(lq_path):
+                files = list_zip_members(lq_path, suffix=_VIDEO_IMAGE_EXTS)
+                join_fn = make_zip_path
+            else:
+                files = sorted(
+                    f
+                    for f in os.listdir(lq_path)
+                    if f.lower().endswith(_VIDEO_IMAGE_EXTS)
+                )
+                join_fn = os.path.join
+            for f in files:
+                show_prefix = os.path.basename(f).split("_")[0]
+                lr_path = join_fn(lq_path, f)
 
-                    if show_prefix not in self.frames:
-                        self.frames[show_prefix] = []
-                    self.frames[show_prefix].append(lr_path)
+                if show_prefix not in self.frames:
+                    self.frames[show_prefix] = []
+                self.frames[show_prefix].append(lr_path)
 
         logger.info(
             "Found %d valid frames across %d scenes.",

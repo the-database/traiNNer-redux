@@ -4,6 +4,13 @@ from os import path as osp
 import numpy as np
 
 from traiNNer.utils import get_root_logger, scandir
+from traiNNer.utils.zip_util import is_zip_archive, list_zip_members, make_zip_path
+
+
+def _join_root_and_rel(root: str, rel: str) -> str:
+    if is_zip_archive(root):
+        return make_zip_path(root, rel)
+    return osp.join(root, rel)
 
 
 def check_missing_paths(missing_from_paths: set[str], key: str, folder: str) -> None:
@@ -228,6 +235,8 @@ def paired_paths_from_folder(
     paired_paths = []
 
     def scan_folder(folder: str) -> list[str]:
+        if is_zip_archive(folder):
+            return list_zip_members(folder)
         return list(scandir(folder, recursive=True))
 
     with ThreadPoolExecutor() as executor:
@@ -252,9 +261,11 @@ def paired_paths_from_folder(
                 gt_folder,
             )
 
-        gt_stem_to_name: dict[str, str] = {osp.splitext(f)[0]: f for f in gt_names}
+        gt_stem_to_name: dict[str, str] = {
+            osp.splitext(f)[0].replace("\\", "/"): f for f in gt_names
+        }
         input_stem_to_name: dict[str, str] = {
-            osp.splitext(f)[0]: f for f in input_names
+            osp.splitext(f)[0].replace("\\", "/"): f for f in input_names
         }
 
         gt_stems = set(gt_stem_to_name.keys())
@@ -275,10 +286,12 @@ def paired_paths_from_folder(
             for stem in sorted(gt_stems):
                 paired_paths.append(
                     {
-                        f"{input_key}_path": osp.join(
+                        f"{input_key}_path": _join_root_and_rel(
                             input_folder, input_stem_to_name[stem]
                         ),
-                        f"{gt_key}_path": osp.join(gt_folder, gt_stem_to_name[stem]),
+                        f"{gt_key}_path": _join_root_and_rel(
+                            gt_folder, gt_stem_to_name[stem]
+                        ),
                     }
                 )
         else:
@@ -296,10 +309,10 @@ def paired_paths_from_folder(
                 if input_stem in input_stem_to_name:
                     paired_paths.append(
                         {
-                            f"{input_key}_path": osp.join(
+                            f"{input_key}_path": _join_root_and_rel(
                                 input_folder, input_stem_to_name[input_stem]
                             ),
-                            f"{gt_key}_path": osp.join(gt_folder, gt_name),
+                            f"{gt_key}_path": _join_root_and_rel(gt_folder, gt_name),
                         }
                     )
 
@@ -307,16 +320,17 @@ def paired_paths_from_folder(
 
 
 def paths_from_folder(folder: str) -> list[str]:
-    """Generate paths from folder.
+    """Generate paths from a folder or uncompressed (Store) ZIP archive.
 
     Args:
-        folder (str): Folder path.
+        folder (str): Folder path or ``.zip`` archive path.
 
     Returns:
-        list[str]: Returned path list.
+        list[str]: Sorted list of file paths (or virtual ZIP paths).
     """
-
-    paths = list(scandir(folder, recursive=True))
+    if is_zip_archive(folder):
+        return [make_zip_path(folder, rel) for rel in list_zip_members(folder)]
+    paths = sorted(scandir(folder, recursive=True))
     paths = [osp.join(folder, path) for path in paths]
     return paths
 

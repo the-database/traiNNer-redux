@@ -8,13 +8,13 @@ import pyvips
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
+from traiNNer.data.data_util import paths_from_folder
 from traiNNer.data.degradations import circular_lowpass_kernel, random_mixed_kernels
 from traiNNer.data.transforms import augment_vips, single_random_crop_vips
 from traiNNer.utils import (
     RNG,
     FileClient,
     img2tensor,
-    scandir,
 )
 from traiNNer.utils.img_util import img2rgb, vipsimfrompath
 from traiNNer.utils.redux_options import DatasetOptions
@@ -75,9 +75,7 @@ class RealESRGANDataset(BaseDataset):
         else:
             self.paths = []
             for folder in self.gt_folders:
-                self.paths.extend(
-                    sorted(scandir(folder, recursive=True, full_path=True))
-                )
+                self.paths.extend(paths_from_folder(folder))
 
         # blur settings for the first degradation
         self.blur_kernel_size = opt.blur_kernel_size

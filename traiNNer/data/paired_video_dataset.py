@@ -18,6 +18,21 @@ from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
+from traiNNer.utils.zip_util import is_zip_archive, list_zip_members, make_zip_path
+
+_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg")
+
+
+def _list_video_files(root: str) -> list[str]:
+    if is_zip_archive(root):
+        return list_zip_members(root, suffix=_VIDEO_IMAGE_EXTS)
+    return sorted(f for f in os.listdir(root) if f.lower().endswith(_VIDEO_IMAGE_EXTS))
+
+
+def _join_video_path(root: str, member: str) -> str:
+    if is_zip_archive(root):
+        return make_zip_path(root, member)
+    return os.path.join(root, member)
 
 
 @DATASET_REGISTRY.register()
@@ -54,24 +69,16 @@ class PairedVideoDataset(BaseDataset):
         for i, lq_path in enumerate(self.dataroot_lq):
             gt_path = self.dataroot_gt[i]
 
-            lr_files = sorted(
-                f
-                for f in os.listdir(lq_path)
-                if f.lower().endswith((".png", ".jpg", ".jpeg"))
-            )
+            lr_files = _list_video_files(lq_path)
 
             if not lr_files:
                 continue
 
-            hr_files = {
-                f
-                for f in os.listdir(gt_path)
-                if f.lower().endswith((".png", ".jpg", ".jpeg"))
-            }
+            hr_files = set(_list_video_files(gt_path))
 
             scenes: dict[str, list[str]] = {}
             for f in lr_files:
-                scene_prefix = f.split("_")[0]
+                scene_prefix = os.path.basename(f).split("_")[0]
                 if scene_prefix not in scenes:
                     scenes[scene_prefix] = []
                 scenes[scene_prefix].append(f)
@@ -82,8 +89,8 @@ class PairedVideoDataset(BaseDataset):
                 if full_scene_key not in self.frames:
                     self.frames[full_scene_key] = [
                         (
-                            os.path.join(lq_path, f),
-                            os.path.join(gt_path, f) if f in hr_files else None,
+                            _join_video_path(lq_path, f),
+                            _join_video_path(gt_path, f) if f in hr_files else None,
                         )
                         for f in scene_files
                     ]
@@ -98,10 +105,10 @@ class PairedVideoDataset(BaseDataset):
 
                     if middle_filename in hr_files:
                         lr_paths = [
-                            os.path.join(lq_path, scene_files[start_idx + j])
+                            _join_video_path(lq_path, scene_files[start_idx + j])
                             for j in range(self.clip_size)
                         ]
-                        hr_path = os.path.join(gt_path, middle_filename)
+                        hr_path = _join_video_path(gt_path, middle_filename)
                         self.clips.append((lr_paths, hr_path))
 
                         self.index_mapping.append((full_scene_key, start_idx))
