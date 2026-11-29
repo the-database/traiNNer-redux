@@ -13,11 +13,15 @@ from traiNNer.utils.registry import LOSS_REGISTRY
 
 
 def alt_layers_names(layers: dict[str, float]) -> dict[str, float]:
+    """Accept both VGG layer spellings, ``conv3_2`` and the older ``conv_3_2``.
+
+    Names already in ``conv3_2`` form used to be dropped, which left the default
+    ``layer_weights`` empty and the loss always 0.
+    """
     new_layers = {}
     for k, v in layers.items():
-        if "_" in k[:5]:
-            new_k = k[:5].replace("_", "") + k[5:]
-            new_layers[new_k] = v
+        new_k = k[:5].replace("_", "") + k[5:] if "_" in k[:5] else k
+        new_layers[new_k] = v
     return new_layers
 
 
@@ -89,6 +93,12 @@ class ContextualLoss(nn.Module):
             self.calculate_loss = self.calculate_cx_loss
 
     def forward(self, images: Tensor, gt: Tensor) -> Tensor:
+        # In fp16 the loss accumulates in half precision and the bmm-based L2
+        # distance (|a|^2 + |b|^2 - 2ab) cancels badly, so keep it all in fp32.
+        with torch.autocast(device_type=images.device.type, enabled=False):
+            return self._forward(images.float(), gt.float())
+
+    def _forward(self, images: Tensor, gt: Tensor) -> Tensor:
         if hasattr(self, "vgg_model"):
             assert images.shape[1] == 3 and gt.shape[1] == 3, (
                 "VGG model takes 3 channel images."
