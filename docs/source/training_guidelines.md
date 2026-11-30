@@ -17,24 +17,27 @@ The performance part of each log line includes `data wait`. This is the share of
 To make loading faster:
 
 - **Pre-tile large images.** Each sample decodes a whole image to take one crop, so a 2040×1400 image costs far more than the 256×256 crop it provides. `scripts/data_preparation/extract_subimages.py` cuts images into tiles once.
-- **Store the training images as libvips `.v` files** (see the next section).
+- **Change the dataset format** (see the next section).
 - **Add loader workers** (`datasets.train.num_worker_per_gpu`) if the CPU has free cores.
 
 ### Choosing a dataset format
 
-| Format | Loader speed | Disk space | Best for |
-|---|---|---|---|
-| **Loose `.v` files** | Fastest. No decoding: 1.5–1.7 ms per paired sample, against 6–18 ms for PNG | Largest: raw pixels. 1.1–2.7× PNG on photos, more on flat art such as anime | Peak throughput when the loader limits training |
-| **Store ZIP of PNGs** | About the same as loose PNG on a local SSD. Faster where opening many small files is slow: network drives, WSL `/mnt/c`, very large folders | About the size of the PNGs, in one file | Long-term storage and sharing, and slow or many-file file systems |
-| **Loose PNG files** | Baseline: each sample decodes a PNG | Smallest of the three | The default; fine when the GPU sets the pace |
+Loose PNG files are the default and are fine when the GPU sets the pace. Two other formats can help, each with a different trade-off. Neither is better overall: pick the one that fits what limits you.
 
-These are single-threaded `PairedImageDataset` timings with a warm page cache, on 512px tiles and on DF2K-size images, with a 256px HR crop.
+| | libvips `.v` files | Store ZIP of PNGs |
+|---|---|---|
+| **What it saves** | Decoding. Each sample reads its crop without decoding the image | File opens. The whole dataset is one file |
+| **Loader speed** | 1.5–1.7 ms per paired sample, against 6–18 ms for PNG | About the same as loose PNG on a local SSD. Faster where opening many small files is slow: network drives, WSL `/mnt/c`, very large folders |
+| **Disk space** | Raw pixels: 1.1–2.7× PNG on photos, more on flat art such as anime | About the size of the PNGs |
+| **Good for** | Training runs where decoding limits the loader, with disk space to spare | Storing and sharing datasets, and slow or many-file file systems |
+
+The timings are single-threaded `PairedImageDataset` calls with a warm page cache, on 512px tiles and on DF2K-size images, with a 256px HR crop. A common setup uses both: keep the dataset as a Store ZIP, and convert a `.v` working copy for a run that is limited by decoding.
 
 **`.v` files.** They hold uncompressed pixels that libvips memory-maps, so reading a crop skips decoding entirely. All loader workers share one copy in the OS page cache instead of keeping a cache each. Convert each folder with `python scripts/data_preparation/convert_to_vips.py <input folder> <output folder>`, then point `dataroot_gt`/`dataroot_lq` at the new folders. The script applies ICC profiles the same way training does, so the loader gets the same pixels. Before converting, consider these trade-offs:
 
 - **Disk space:** a `.v` file is the size of the raw pixels, 3 bytes per pixel for 8-bit RGB and 6 for 16-bit.
 - **Cold disks are unmeasured.** The speed above assumes the files are in the OS page cache or on a fast SSD. On a slow disk with a dataset larger than RAM, reading uncompressed pixels can cost more than decoding a smaller PNG.
-- **Keep the originals.** Common image viewers can't open `.v`, so treat the `.v` folders as a working copy, and convert both HR and LR again when the dataset changes. Keep the originals, or a Store ZIP of them, for storage.
+- **Keep the originals.** Common image viewers can't open `.v`, so treat the `.v` folders as a working copy, and convert both HR and LR again when the dataset changes.
 - **No `.v` inside a ZIP.** `.v` files can't be read from inside a ZIP: the ZIP reader passes image bytes to libvips, which can't load `.v` from memory.
 
 This excerpt shows the settings for the eight-block, 64-feature SPANF3 model in an existing 2x paired-image training config.
