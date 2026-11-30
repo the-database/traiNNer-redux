@@ -28,6 +28,8 @@ class TrainingState(TypedDict):
     scaler_d: NotRequired[StateDict]
     scaler_ae: NotRequired[StateDict]
     ema_step: NotRequired[Tensor]
+    # {dataset: {metric: {"better": "higher" | "lower", "val": float, "iter": int}}}
+    best_metric_results: NotRequired[dict[str, dict[str, dict[str, Any]]]]
 
 
 class DataLoaderArgs(TypedDict):

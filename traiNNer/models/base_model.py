@@ -102,6 +102,9 @@ class BaseModel:
         self.use_pbar = opt.val is not None and opt.val.pbar
         self.metric_results: dict[str, Any] = {}
         self.best_metric_results: dict[str, Any] = {}
+        # best values from a resumed training state, applied per dataset when its
+        # record is first created
+        self._resumed_best_metric_results: dict[str, dict[str, dict[str, Any]]] = {}
         self.first_val_completed = False
         self.model_loader = ModelLoader()
         # set by models that average gradients themselves inside the training step
@@ -182,17 +185,22 @@ class BaseModel:
             tb_logger (tensorboard logger): Tensorboard logger.
             save_img (bool): Whether to save images. Default: False.
         """
-        if self.opt.dist:
-            self.dist_validation(
-                dataloader, current_iter, tb_logger, save_img, multi_val_datasets
-            )
-            # Validation runs on rank 0 only. The other ranks wait here instead of
-            # inside their next NCCL collective, which would time out.
-            cpu_barrier()
-        else:
-            self.nondist_validation(
-                dataloader, current_iter, tb_logger, save_img, multi_val_datasets
-            )
+        # metric networks (TOPIQ, DISTS, LPIPS) are built once per validation pass
+        # instead of once per image, and freed when it ends
+        from traiNNer.metrics.net_cache import metric_net_cache
+
+        with metric_net_cache():
+            if self.opt.dist:
+                self.dist_validation(
+                    dataloader, current_iter, tb_logger, save_img, multi_val_datasets
+                )
+                # Validation runs on rank 0 only. The other ranks wait here instead
+                # of inside their next NCCL collective, which would time out.
+                cpu_barrier()
+            else:
+                self.nondist_validation(
+                    dataloader, current_iter, tb_logger, save_img, multi_val_datasets
+                )
 
     @abstractmethod
     def dist_validation(
@@ -225,14 +233,21 @@ class BaseModel:
         assert self.opt.val is not None
         assert self.opt.val.metrics is not None
         record = {}
+        resumed = self._resumed_best_metric_results.get(dataset_name, {})
         for metric, content in self.opt.val.metrics.items():
             better = content.get("better", "higher")
             init_val = float("-inf") if better == "higher" else float("inf")
             record[metric] = {"better": better, "val": init_val, "iter": -1}
+            # a resumed run keeps its best values, for metrics it still validates
+            # the same way
+            saved = resumed.get(metric)
+            if saved is not None and saved.get("better") == better:
+                record[metric]["val"] = float(saved["val"])
+                record[metric]["iter"] = int(saved["iter"])
         self.best_metric_results[dataset_name] = record
 
     def _update_best_metric_result(
-        self, dataset_name: str, metric: str, val: float, current_iter: int
+        self, dataset_name: str, metric: str, val: float | Tensor, current_iter: int
     ) -> None:
         if self.best_metric_results[dataset_name][metric]["better"] == "higher":
             if val >= self.best_metric_results[dataset_name][metric]["val"]:
@@ -834,6 +849,19 @@ class BaseModel:
                     state["ema_step"] = self.net_g_ema.step
                 elif self.net_ae_ema is not None:
                     state["ema_step"] = self.net_ae_ema.step
+                if self.best_metric_results:
+                    # plain floats: metric values can be GPU tensors
+                    state["best_metric_results"] = {
+                        dataset: {
+                            metric: {
+                                "better": entry["better"],
+                                "val": float(entry["val"]),
+                                "iter": int(entry["iter"]),
+                            }
+                            for metric, entry in record.items()
+                        }
+                        for dataset, record in self.best_metric_results.items()
+                    }
                 path = Path(self.opt.path.training_states) / f"{current_iter}.state"
                 _write_checkpoint(path, lambda tmp: torch.save(state, tmp))
 
@@ -902,6 +930,11 @@ class BaseModel:
             ):
                 if scaler is not None and state:
                     scaler.load_state_dict(state)
+
+        self._resumed_best_metric_results = resume_state.get(
+            "best_metric_results", {}
+        )
+        self.best_metric_results = {}
 
         if "ema_step" in resume_state:
             if self.net_g_ema is not None:
