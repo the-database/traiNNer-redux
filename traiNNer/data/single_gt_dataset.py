@@ -4,7 +4,7 @@ import os.path as osp
 import pyvips
 
 from traiNNer.data.base_dataset import BaseDataset
-from traiNNer.data.transforms import augment_vips, single_random_crop_vips
+from traiNNer.data.transforms import augment_np, single_random_crop_vips
 from traiNNer.utils import FileClient, img2tensor, scandir
 from traiNNer.utils.img_util import img2rgb, vipsimfrompath
 from traiNNer.utils.redux_options import DatasetOptions
@@ -84,7 +84,6 @@ class SingleGtDataset(BaseDataset):
         assert isinstance(self.opt.gt_size, int)
 
         vips_img_gt = vipsimfrompath(gt_path)
-        vips_img_gt = augment_vips(vips_img_gt, self.opt.use_hflip, self.opt.use_rot)
 
         h: int = vips_img_gt.height  # type: ignore
         w: int = vips_img_gt.width  # type: ignore
@@ -100,6 +99,10 @@ class SingleGtDataset(BaseDataset):
             img_gt = single_random_crop_vips(vips_img_gt, gt_size)
         else:
             img_gt = img2rgb(vips_img_gt.numpy())
+
+        img_gt = augment_np(
+            img_gt, self.opt.use_hflip, self.opt.use_rot, self.opt.use_rot
+        )
 
         img_gt_tensor = img2tensor(img_gt, from_bgr=False, float32=True)
 

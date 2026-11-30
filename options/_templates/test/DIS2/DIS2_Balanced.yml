@@ -2,12 +2,12 @@
 ####################
 # General Settings
 ####################
-name: 4x_TFDAT
-scale: 4  # 1, 2, 4
+name: 4x_DIS2_Balanced
+scale: 4  # 1, 2, 3, 4
 use_amp: true  # Speed up training and reduce VRAM usage. NVIDIA only.
 amp_bf16: false  # Use bf16 instead of fp16 for AMP, RTX 3000 series or newer only.
 num_gpu: auto
-use_channels_last: false
+use_channels_last: true
 
 #################################
 # Dataset and Dataloader Settings
@@ -15,13 +15,12 @@ use_channels_last: false
 datasets:
   val:
     name: Val Dataset
-    type: singlevideodataset
+    type: singleimagedataset
     # Path of the LR (low res) images to run the model on.
     dataroot_lq: [
       datasets/val/dataset1/lr,
       datasets/val/dataset1/lr2
     ]
-    clip_size: 5
     io_backend:
       type: disk
 
@@ -30,14 +29,17 @@ datasets:
 #####################
 # Generator model settings
 network_g:
-  type: tfdat
+  type: dis2_balanced
+  num_features: 32  # width c; glsl pass count scales with ceil(c/4) per layer.
+  num_convs: 16  # body depth (rf = 2*(num_convs+2)+1 lr pixels); best quality-per-cost knob.
+  depth_multiplier: 4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.
 
 ############################
 # Pretrain and Resume Paths
 ############################
 path:
   # Path of the model to run on the validation images.
-  pretrain_network_g: experiments/4x_TFDAT/models/net_g_ema_1000.safetensors
+  pretrain_network_g: experiments/4x_DIS2_Balanced/models/net_g_ema_1000.safetensors
 
 #############
 # Validation

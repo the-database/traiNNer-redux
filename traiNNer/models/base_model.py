@@ -8,7 +8,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import torch
@@ -90,6 +90,7 @@ class BaseModel:
         self.log_dict: dict[str, float | Tensor] = {}
         self.l_g_gan_ema = torch.tensor(0.0, device=self.device)
         self.adaptive_d = False
+        self.reuse_d_fake_forward = False
         self.adaptive_d_ema_decay = 0
         self.adaptive_d_threshold = 1
         self.log_counts: dict[tuple[str, ...], int | Tensor] = {}
@@ -582,9 +583,6 @@ class BaseModel:
             strict (bool): Whether strictly loaded. Default: True.
         """
         crt_net = self.get_bare_model(crt_net)
-        map_state_dict = getattr(crt_net, "map_state_dict", None)
-        if map_state_dict is not None:
-            load_net = map_state_dict(load_net)
         crt_net_state_dict = crt_net.state_dict()
         crt_net_keys = set(crt_net_state_dict.keys())
         load_net_keys = set(load_net.keys())
@@ -652,6 +650,15 @@ class BaseModel:
                     valid = False  # even with strict false, reject 0% match as likely user error
         return valid
 
+    def _map_state_dict(self, net: nn.Module, load_net: StateDict) -> StateDict:
+        """Let the arch convert a checkpoint into its own form (``map_state_dict``)
+        before the keys are compared, so the comparison and the load both see the
+        converted keys."""
+        map_state_dict = getattr(self.get_bare_model(net), "map_state_dict", None)
+        if callable(map_state_dict):
+            load_net = cast(StateDict, map_state_dict(load_net))
+        return load_net
+
     def load_network(
         self,
         net: nn.Module,
@@ -674,7 +681,7 @@ class BaseModel:
         # TODO refactor, messy hack to support the different ESRGAN versions
         if isinstance(net, ESRGAN):
             load_net_wrapper = self.model_loader.load_from_file(load_path)
-            load_net = load_net_wrapper.model.state_dict()
+            load_net = self._map_state_dict(net, load_net_wrapper.model.state_dict())
             valid = self._print_different_keys_loading(net, load_net, load_path, strict)
 
             if not valid:
@@ -723,6 +730,7 @@ class BaseModel:
                 extra={"markup": True},
             )
 
+            load_net = self._map_state_dict(net, load_net)
             valid = self._print_different_keys_loading(net, load_net, load_path, strict)
 
             if not valid:
