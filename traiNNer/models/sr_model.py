@@ -30,7 +30,10 @@ from traiNNer.data.degradations import resize_pt
 from traiNNer.losses import build_loss
 from traiNNer.losses.adists_loss import ADISTSLoss
 from traiNNer.losses.basic_loss import HSLuvLoss
+from traiNNer.losses.contextual_loss import ContextualLoss
 from traiNNer.losses.dists_loss import DISTSLoss
+from traiNNer.losses.line_distiller_loss import LineDistillerLoss
+from traiNNer.losses.perceptual_anime_loss import PerceptualAnimeLoss
 from traiNNer.losses.perceptual_loss import PerceptualLoss
 from traiNNer.metrics import calculate_metric
 from traiNNer.models.base_model import BaseModel
@@ -41,7 +44,7 @@ from traiNNer.utils.amp_util import (
     make_grad_scaler,
     update_grad_scaler,
 )
-from traiNNer.utils.aux_crop import apply_window, aux_window, check_aux_crop_size
+from traiNNer.utils.aux_crop import apply_window, aux_window, window_hw
 from traiNNer.utils.color_util import pixelformat2rgb_pt, rgb2pixelformat_pt
 from traiNNer.utils.cuda_graph import CudaGraphStep, supports_cuda_graph
 from traiNNer.utils.eco import compute_alpha, eco_synthesize
@@ -55,8 +58,17 @@ from traiNNer.utils.types import DataFeed
 # elementwise work to matter (perceptual 43 -> 19 ms, HSLuv 11 -> 3 ms on the SPAN
 # GAN template), with gradients as close to float64 as eager.
 COMPILED_BY_DEFAULT = (PerceptualLoss, HSLuvLoss)
-# losses that see the aux_crop_size window (besides the GAN loss)
-AUX_CROP_LOSSES = (PerceptualLoss, DISTSLoss, ADISTSLoss)
+# Losses that see the aux_crop_size window (besides the GAN loss): (output, target)
+# losses through a feature network that accepts any multiple-of-16 size. AESOPLoss
+# isn't one: its autoencoder needs sides divisible by the scale (32 isn't by 3).
+AUX_CROP_LOSSES = (
+    PerceptualLoss,
+    DISTSLoss,
+    ADISTSLoss,
+    ContextualLoss,
+    PerceptualAnimeLoss,
+    LineDistillerLoss,
+)
 
 # Logged once per update, on the microbatch that applies the gradients
 UPDATE_LOG_KEYS = frozenset({"grad_norm_g", "scale_g", "grad_norm_d", "scale_d"})
@@ -318,7 +330,6 @@ class SRModel(BaseModel):
         self.accum_iters = self.opt.datasets["train"].accum_iter
 
         self.adaptive_d = train_opt.adaptive_d
-        check_aux_crop_size(train_opt.aux_crop_size)
         self.aux_crop_size = train_opt.aux_crop_size
         self.reuse_d_fake_forward = train_opt.reuse_d_fake_forward
         self.adaptive_d_ema_decay = train_opt.adaptive_d_ema_decay
@@ -460,6 +471,8 @@ class SRModel(BaseModel):
                     "Discriminator optimizer (optim_d) is defined but GAN loss is disabled. Discriminator optimizer will have no effect."
                 )
 
+        self.setup_aux_crop()
+
         # setup batch augmentations
         self.setup_batchaug()
 
@@ -515,6 +528,86 @@ class SRModel(BaseModel):
 
         # logging features
         # self._setup_feature_hooks()
+
+    def setup_aux_crop(self) -> None:
+        """Log what aux_crop_size crops, turn it off where it would do nothing, and
+        check that the discriminator accepts the window."""
+        size = self.aux_crop_size
+        if size <= 0:
+            return
+        logger = get_root_logger()
+        crops_gan = self.net_d is not None and "l_g_gan" in self.losses
+        cropped = sorted(self._aux_crop_labels)
+        if crops_gan:
+            cropped.append("l_g_gan and the discriminator")
+        if not cropped:
+            logger.warning(
+                "aux_crop_size is %d but has no effect: there's no GAN loss and none "
+                "of the losses it crops (%s).",
+                size,
+                ", ".join(cls.__name__ for cls in AUX_CROP_LOSSES),
+            )
+            # no window, so no random draws per step
+            self.aux_crop_size = 0
+            return
+
+        gt_size = self.opt.datasets["train"].gt_size
+        if isinstance(gt_size, int):
+            h = w = gt_size
+        elif gt_size is not None:
+            w, h = gt_size  # [width, height]
+        else:
+            h = w = None
+        if h is not None and w is not None and size >= h and size >= w:
+            logger.warning(
+                "aux_crop_size %d has no effect: it isn't smaller than the %dx%d HR "
+                "patch, so every loss sees the whole patch.",
+                size,
+                w,
+                h,
+            )
+            self.aux_crop_size = 0
+            return
+
+        win_h, win_w = (
+            window_hw(size, h, w) if h is not None and w is not None else (size, size)
+        )
+        logger.info(
+            "aux_crop_size %d: %s see one random %dx%d (width x height) window of the "
+            "HR patch per iteration, the same for every sample in the batch. The other "
+            "losses see the whole patch.",
+            size,
+            ", ".join(cropped),
+            win_w,
+            win_h,
+        )
+        if crops_gan:
+            self._check_d_accepts(win_h, win_w)
+
+    def _check_d_accepts(self, h: int, w: int) -> None:
+        """Run the discriminator once on an h x w input, so a window size it
+        doesn't accept fails at startup, not at the first iteration."""
+        assert self.net_d is not None and self.opt.network_d is not None
+        net_d = self.get_bare_model(self.net_d)
+        was_training = net_d.training
+        x = torch.zeros(1, 3, h, w, device=self.device).contiguous(
+            memory_format=self.memory_format
+        )
+        # eval: spectral norm skips its power iteration and batch norm keeps its
+        # running stats, so the check leaves D's state as it was
+        net_d.eval()
+        try:
+            with torch.no_grad():
+                net_d(x)
+        except Exception as e:
+            raise ValueError(
+                f"aux_crop_size {self.aux_crop_size}: the discriminator "
+                f"({self.opt.network_d['type']}) fails on the {w}x{h} (width x "
+                f"height) window: {e}. Choose an aux_crop_size it accepts, or set it "
+                "to 0."
+            ) from e
+        finally:
+            net_d.train(was_training)
 
     def release_cuda_graphs(self) -> None:
         if self.cuda_graph_step is not None:
