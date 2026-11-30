@@ -117,21 +117,6 @@ class SRModel(BaseModel):
 
         self.net_g = self.model_to_device(self.net_g, compile=self.opt.use_compile)
         if (
-            self.is_train
-            and isinstance(self.net_g, DataParallel)
-            and getattr(self.get_bare_model(self.net_g), "has_aux_losses", False)
-        ):
-            # DataParallel runs the forward on per-step replicas, so a loss the
-            # arch stores on itself during the forward never reaches the module
-            # that get_aux_losses() reads, and would be dropped silently.
-            raise ValueError(
-                f"network_g {opt.network_g['type']} computes an auxiliary training "
-                "loss inside its forward, which is lost with several GPUs under "
-                "DataParallel (num_gpu > 1 without torchrun). Train with torchrun "
-                "(distributed training), on one GPU, or turn the auxiliary loss "
-                "off (flow_aux_weight: 0 for tfdatv2)."
-            )
-        if (
             self.opt.use_compile
             and opt.network_g["type"].lower() in ARCHS_UNSTABLE_WITH_COMPILE_AND_CHK
             and opt.network_g.get("use_chk")
@@ -729,9 +714,27 @@ class SRModel(BaseModel):
 
     def set_current_iter(self, iter_: int) -> None:
         super().set_current_iter(iter_)
-        fn = getattr(self.get_bare_model(self.net_g), "set_current_iter", None)
+        bare = self.get_bare_model(self.net_g)
+        fn = getattr(bare, "set_current_iter", None)
         if callable(fn):
             fn(iter_)
+        if (
+            self.is_train
+            and isinstance(self.net_g, DataParallel)
+            and getattr(bare, "aux_loss_state", False)
+        ):
+            # DataParallel runs the forward on per-step replicas, so a loss the
+            # arch stores on itself during the forward never reaches the module
+            # that get_aux_losses() reads, and would be dropped silently. Checked
+            # per iteration rather than at setup, so a run resumed after the
+            # loss has annealed away is allowed.
+            raise ValueError(
+                f"network_g {type(bare).__name__} computes an auxiliary "
+                "training loss inside its forward, which is lost with several GPUs "
+                "under DataParallel (num_gpu > 1 without torchrun). Train with "
+                "torchrun (distributed training), on one GPU, or turn the auxiliary "
+                "loss off (flow_aux_weight: 0 for tfdatv2)."
+            )
 
     def optimize_parameters(
         self, current_iter: int, current_accum_iter: int, apply_gradient: bool
@@ -1110,9 +1113,19 @@ class SRModel(BaseModel):
         out_final = output / weight_map.clamp(min=1e-6)
         return out_final[:, :, : h * scale, : w * scale]
 
+    def _inference_net(self) -> nn.Module:
+        """The network test() runs: the EMA model if there is one, without DDP."""
+        net = self.net_g_ema if self.net_g_ema is not None else self.net_g
+        # Validation runs on rank 0 only, so it must not go through the DDP
+        # wrapper, whose forward syncs buffers with the other ranks.
+        if isinstance(net, DistributedDataParallel):
+            net = net.module
+        return net
+
     def _inference_cache(self, net: nn.Module) -> AbstractContextManager[Any]:
-        """The arch's ``cache_rep_params`` context (DIS2) for one test() call, during
-        which the weights don't change: every tile then reuses the fused kernels.
+        """The arch's ``cache_rep_params`` context (DIS2) for a stretch in which the
+        weights don't change: one test() call (every tile reuses the fused kernels)
+        or a whole validation pass (every image does).
         Compiled models are left alone, since the cache is Python-side state."""
         inner: object = net.ema_model if isinstance(net, EMA) else net
         if isinstance(inner, DataParallel | DistributedDataParallel):
@@ -1138,11 +1151,7 @@ class SRModel(BaseModel):
                 self.lq, self.opt.input_pixel_format
             )  # lq: input_pixel_format
 
-            net = self.net_g_ema if self.net_g_ema is not None else self.net_g
-            # Validation runs on rank 0 only, so it must not go through the DDP
-            # wrapper, whose forward syncs buffers with the other ranks.
-            if isinstance(net, DistributedDataParallel):
-                net = net.module
+            net = self._inference_net()
             net.eval()
 
             assert self.opt.val is not None
@@ -1179,6 +1188,21 @@ class SRModel(BaseModel):
             )
 
     def nondist_validation(
+        self,
+        dataloader: DataLoader,
+        current_iter: int,
+        tb_logger: SummaryWriter | None,
+        save_img: bool,
+        multi_val_datasets: bool,
+    ) -> None:
+        # The weights don't change during a validation pass, so DIS2 fuses its
+        # blocks once for every image instead of once per test() call.
+        with self._inference_cache(self._inference_net()):
+            self._nondist_validation(
+                dataloader, current_iter, tb_logger, save_img, multi_val_datasets
+            )
+
+    def _nondist_validation(
         self,
         dataloader: DataLoader,
         current_iter: int,

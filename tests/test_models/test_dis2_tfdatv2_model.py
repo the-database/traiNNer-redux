@@ -16,12 +16,12 @@ from pytest import MonkeyPatch
 from torch import nn
 from torch.nn.parallel import DataParallel
 from traiNNer.archs.conv3xc import Conv3XC
-from traiNNer.archs.dis2_arch import DIS2, dis2_fast
+from traiNNer.archs.dis2_arch import DIS2, ECB, dis2_fast
 from traiNNer.archs.tfdatv2_arch import tfdatv2
 from traiNNer.models.sr_model import SRModel
 from traiNNer.utils.config import Config
 from traiNNer.utils.cuda_graph import CudaGraphStep
-from traiNNer.utils.redux_options import PathOptions, ReduxOptions
+from traiNNer.utils.redux_options import PathOptions, ReduxOptions, ValOptions
 
 ROOT = osp.abspath(osp.join(__file__, osp.pardir, osp.pardir, osp.pardir))
 
@@ -144,7 +144,13 @@ def test_validation_cache_reaches_dis2_through_wrappers() -> None:
     )
     net = dis2_fast(scale=2, num_features=16, num_convs=2)
     ema = EMA(net, beta=0.9)
-    for wrapped, inner in ((net, net), (DataParallel(net), net), (ema, ema.ema_model)):
+    wrappers: list[tuple[nn.Module, nn.Module]] = [
+        (net, net),
+        (ema, cast(nn.Module, ema.ema_model)),
+    ]
+    if _can_wrap_dataparallel():
+        wrappers.append((DataParallel(net), net))
+    for wrapped, inner in wrappers:
         assert isinstance(inner, DIS2)
         with model._inference_cache(wrapped):  # noqa: SLF001
             assert inner.head._cache_rep  # noqa: SLF001
@@ -155,22 +161,77 @@ def test_validation_cache_reaches_dis2_through_wrappers() -> None:
         assert not net.head._cache_rep  # noqa: SLF001
 
 
-def test_dataparallel_with_flow_aux_loss_raises(monkeypatch: MonkeyPatch) -> None:
+def test_validation_pass_fuses_dis2_once_for_every_image(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # nondist_validation holds the cache around its loop, through the
+    # eval()/train() toggles test() makes around each image when there's no EMA
+    model = SRModel(
+        ReduxOptions(
+            name="cache",
+            scale=2,
+            num_gpu=0,
+            path=PathOptions(),
+            network_g={"type": "compact", "num_feat": 8, "num_conv": 1},
+            val=ValOptions(val_enabled=True, save_img=False),
+        )
+    )
+    net = dis2_fast(scale=2, num_features=16, num_convs=2)
+    model.net_g = net
+    model.net_g_ema = None
+    monkeypatch.setattr(model.opt, "is_train", True)
+    fusions = 0
+    original = ECB.rep_params
+
+    def counting(self: ECB) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal fusions
+        fusions += 1
+        return original(self)
+
+    monkeypatch.setattr(ECB, "rep_params", counting)
+    n_ecbs = sum(isinstance(m, ECB) for m in net.modules())
+    lq = torch.rand(1, 3, 8, 8)
+    with model._inference_cache(model._inference_net()):  # noqa: SLF001
+        for _ in range(3):
+            model.feed_data({"lq": lq})  # pyright: ignore[reportArgumentType]
+            model.test()
+            assert net.training  # restored after each image
+    assert fusions == n_ecbs
+    with torch.no_grad():
+        torch.testing.assert_close(model.output, net.eval()(lq), rtol=0, atol=0)
+
+    # and nondist_validation really holds it around the loop
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        model,
+        "_nondist_validation",
+        lambda *_: seen.append(net.head._cache_rep),  # noqa: SLF001
+    )
+    model.nondist_validation(cast(Any, None), 0, None, False, False)
+    assert seen == [True]
+    assert not net.head._cache_rep  # noqa: SLF001
+
+
+def _can_wrap_dataparallel() -> bool:
+    # DataParallel raises IndexError when CUDA is available but reports no
+    # devices (CUDA_VISIBLE_DEVICES set to empty)
+    return not torch.cuda.is_available() or torch.cuda.device_count() > 0
+
+
+@pytest.mark.skipif(not _can_wrap_dataparallel(), reason="CUDA has no devices")
+def test_dataparallel_with_flow_aux_loss_raises_until_annealed(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
     # num_gpu > 1 without torchrun wraps net_g in DataParallel; on a CPU-only
     # machine DataParallel just holds the module, which is enough for the check
     monkeypatch.setattr(
         SRModel, "model_to_device", lambda self, net, compile=False: DataParallel(net)
     )
-    opt = ReduxOptions(
-        name="dp",
-        scale=2,
-        num_gpu=0,
-        is_train=True,
-        path=PathOptions(),
-        network_g={"type": "tfdatv2", **SMALL_TFDATV2},
-    )
+    model, _ = _train_model(tmp_path, monkeypatch)  # anneals over 3 iterations
     with pytest.raises(ValueError, match="DataParallel"):
-        SRModel(opt)
+        model.set_current_iter(1)
+    # a run resumed after the anneal no longer computes the loss
+    model.set_current_iter(3)
 
 
 class _FakeGraphStep:
