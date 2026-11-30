@@ -931,9 +931,7 @@ class BaseModel:
                 if scaler is not None and state:
                     scaler.load_state_dict(state)
 
-        self._resumed_best_metric_results = resume_state.get(
-            "best_metric_results", {}
-        )
+        self._resumed_best_metric_results = resume_state.get("best_metric_results", {})
         self.best_metric_results = {}
 
         if "ema_step" in resume_state:
