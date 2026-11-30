@@ -123,12 +123,29 @@ def test_dis2_cache_rep_params_is_exact_and_scoped() -> None:
         assert all(e._rep_cache is not None for e in ecbs)  # noqa: SLF001
     assert all(e._rep_cache is None and not e._cache_rep for e in ecbs)  # noqa: SLF001
 
-    # train() inside the block drops the cache
+    # train()/eval() inside the block keep the cache (a validation pass toggles
+    # the mode around each image); outside a block they drop it
     with torch.no_grad(), model.cache_rep_params():
         model(x)
         model.train()
-        assert all(e._rep_cache is None for e in ecbs)  # noqa: SLF001
         model.eval()
+        assert all(e._rep_cache is not None for e in ecbs)  # noqa: SLF001
+        torch.testing.assert_close(model(x), ref, rtol=0, atol=0)
+    with torch.no_grad():
+        model(x)
+        model.train().eval()
+        assert all(e._rep_cache is None for e in ecbs)  # noqa: SLF001
+
+
+def test_dis2_load_state_dict_drops_cache_inside_block() -> None:
+    model, x, _ = _dis2_eval_inputs()
+    other = dis2_fast(scale=2, num_features=16, num_convs=3).eval()
+    with torch.no_grad():
+        expected = other(x)
+    with torch.inference_mode(), model.cache_rep_params():
+        model(x)
+        model.load_state_dict(other.state_dict())
+        torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
 
 
 def test_dis2_cache_rep_params_follows_weight_changes_outside_block() -> None:
