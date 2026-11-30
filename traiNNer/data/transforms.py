@@ -368,85 +368,46 @@ def augment(
     return imgs
 
 
-def augment_vips(
-    img: pyvips.Image,
+def augment_np(
+    img: np.ndarray,
     hflip: bool = True,
     vflip: bool = True,
     rot90: bool = True,
     randomize: bool = True,
-) -> pyvips.Image:
-    """Augment: horizontal flips OR rotate (0, 90, 180, 270 degrees).
-
-    We use vertical flip and transpose for rotation implementation.
-    All the images in the list use the same augmentation.
-
-    Args:
-        imgs (list[pyvips.Image] | pyvips.Image): Images to be augmented. If the input
-            is a single pyvips.Image, it will be transformed to a list.
-        hflip (bool): Horizontal flip. Default: True.
-        rotation (bool): Rotation. Default: True.
-
-    Returns:
-        list[pyvips.Image] | pyvips.Image: Augmented images. If returned
-            results only have one element, just return pyvips.Image.
-    """
+) -> np.ndarray:
+    """Apply horizontal/vertical flip and 90-degree clockwise rotation to a HWC NumPy array."""
     if randomize:
         hflip = hflip and random.random() < 0.5
         vflip = vflip and random.random() < 0.5
         rot90 = rot90 and random.random() < 0.5
 
-    def _augment_vips(img: pyvips.Image) -> pyvips.Image:
-        if hflip:  # horizontal flip
-            img = img.fliphor()  # pyright: ignore[reportAssignmentType]
-        if vflip:  # vertical flip
-            img = img.flipver()  # pyright: ignore[reportAssignmentType]
-        if rot90:  # rotate 90 degrees clockwise
-            img = img.rot90()  # pyright: ignore[reportAssignmentType]
-        return img
+    if hflip:
+        img = img[:, ::-1]
+    if vflip:
+        img = img[::-1, :]
+    if rot90:
+        img = np.rot90(img, k=-1)
+    if hflip or vflip or rot90:
+        img = np.ascontiguousarray(img)
+    return img
 
-    return _augment_vips(img)
 
-
-def augment_vips_pair(
-    imgs: tuple[pyvips.Image, pyvips.Image],
+def augment_np_pair(
+    imgs: tuple[np.ndarray, np.ndarray],
     hflip: bool = True,
     vflip: bool = True,
     rot90: bool = True,
     force_hflip: bool | None = None,
     force_vflip: bool | None = None,
     force_rot90: bool | None = None,
-) -> tuple[pyvips.Image, pyvips.Image]:
-    """Augment: horizontal flips OR rotate (0, 90, 180, 270 degrees).
-
-    We use vertical flip and transpose for rotation implementation.
-    All the images in the list use the same augmentation.
-
-    Args:
-        imgs (list[pyvips.Image] | pyvips.Image): Images to be augmented. If the input
-            is a single pyvips.Image, it will be transformed to a list.
-        hflip (bool): Horizontal flip. Default: True.
-        rotation (bool): Rotation. Default: True.
-
-    Returns:
-        list[pyvips.Image] | pyvips.Image: Augmented images. If returned
-            results only have one element, just return pyvips.Image.
-    """
-
-    if force_hflip is None:
-        hflip = hflip and random.random() < 0.5
-    else:
-        hflip = force_hflip
-    if force_vflip is None:
-        vflip = vflip and random.random() < 0.5
-    else:
-        vflip = force_vflip
-    if force_rot90 is None:
-        rot90 = rot90 and random.random() < 0.5
-    else:
-        rot90 = force_rot90
-
-    return augment_vips(imgs[0], hflip, vflip, rot90, randomize=False), augment_vips(
-        imgs[1], hflip, vflip, rot90, randomize=False
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply identical flip/rotation augmentation to a pair of HWC NumPy arrays."""
+    do_hflip = hflip and random.random() < 0.5 if force_hflip is None else force_hflip
+    do_vflip = vflip and random.random() < 0.5 if force_vflip is None else force_vflip
+    do_rot90 = rot90 and random.random() < 0.5 if force_rot90 is None else force_rot90
+    return (
+        augment_np(imgs[0], do_hflip, do_vflip, do_rot90, randomize=False),
+        augment_np(imgs[1], do_hflip, do_vflip, do_rot90, randomize=False),
     )
 
 
