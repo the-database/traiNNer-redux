@@ -20,15 +20,14 @@ def get_local_weights(residual: Tensor, ksize: int) -> Tensor:
     """
 
     pad = (ksize - 1) // 2
-    residual_pad = F.pad(residual, pad=[pad, pad, pad, pad], mode="reflect")
-
-    unfolded_residual = residual_pad.unfold(2, ksize, 1).unfold(3, ksize, 1)
-    pixel_level_weight = (
-        torch.var(unfolded_residual, dim=(-1, -2), unbiased=True, keepdim=True)
-        .squeeze(-1)
-        .squeeze(-1)
-    )
-
+    # Shift by the per-image mean before squaring to prevent catastrophic
+    # cancellation in flat regions with a large residual.
+    shifted = residual - residual.mean(dim=(-2, -1), keepdim=True)
+    residual_pad = F.pad(shifted, pad=[pad, pad, pad, pad], mode="reflect")
+    mean = F.avg_pool2d(residual_pad, kernel_size=ksize, stride=1)
+    mean_sq = F.avg_pool2d(residual_pad * residual_pad, kernel_size=ksize, stride=1)
+    n = ksize * ksize
+    pixel_level_weight = (mean_sq - mean * mean).clamp_min(0.0) * (n / (n - 1))
     return pixel_level_weight
 
 
@@ -51,10 +50,10 @@ def get_refined_artifact_map(
     residual_ema = torch.sum(torch.abs(img_gt - img_ema), 1, keepdim=True)
     residual_sr = torch.sum(torch.abs(img_gt - img_output), 1, keepdim=True)
 
-    patch_level_weight = torch.var(
-        residual_sr.clone(), dim=(-1, -2, -3), keepdim=True
-    ) ** (1 / 5)
-    pixel_level_weight = get_local_weights(residual_sr.clone(), ksize)
+    patch_level_weight = torch.var(residual_sr, dim=(-1, -2, -3), keepdim=True) ** (
+        1 / 5
+    )
+    pixel_level_weight = get_local_weights(residual_sr, ksize)
     overall_weight = patch_level_weight * pixel_level_weight
 
     overall_weight[residual_sr < residual_ema] = 0

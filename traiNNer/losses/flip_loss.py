@@ -51,6 +51,7 @@
 
 # Code by Pontus Ebelin (formerly Andersson), Jim Nilsson, and Tomas Akenine-Moller.
 
+from functools import lru_cache
 import sys
 
 import numpy as np
@@ -58,6 +59,64 @@ import torch
 from torch import nn
 
 from traiNNer.utils.registry import LOSS_REGISTRY
+
+
+@lru_cache(maxsize=8)
+def _cached_illuminants(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    with torch.inference_mode(False):
+        ref = torch.tensor(
+            [[[0.950428545]], [[1.000000000]], [[1.088900371]]], device=device
+        )
+        inv = torch.tensor(
+            [[[1.052156925]], [[1.000000000]], [[0.918357670]]], device=device
+        )
+        return ref, inv
+
+
+@lru_cache(maxsize=16)
+def _cached_xyz_matrix(to_xyz: bool, device: torch.device) -> torch.Tensor:
+    if to_xyz:
+        a11 = 10135552 / 24577794
+        a12 = 8788810 / 24577794
+        a13 = 4435075 / 24577794
+        a21 = 2613072 / 12288897
+        a22 = 8788810 / 12288897
+        a23 = 887015 / 12288897
+        a31 = 1425312 / 73733382
+        a32 = 8788810 / 73733382
+        a33 = 70074185 / 73733382
+    else:
+        a11 = 3.241003275
+        a12 = -1.537398934
+        a13 = -0.498615861
+        a21 = -0.969224334
+        a22 = 1.875930071
+        a23 = 0.041554224
+        a31 = 0.055639423
+        a32 = -0.204011202
+        a33 = 1.057148933
+    with torch.inference_mode(False):
+        return torch.tensor(
+            [[a11, a12, a13], [a21, a22, a23], [a31, a32, a33]],
+            dtype=torch.float32,
+            device=device,
+        )
+
+
+@lru_cache(maxsize=16)
+def _cached_cmax(qc: float, eps: float) -> float:
+    with torch.inference_mode(False), torch.no_grad():
+        green = hunt_adjustment(
+            color_space_transform(
+                torch.tensor([[[0.0]], [[1.0]], [[0.0]]]).unsqueeze(0), "linrgb2lab"
+            )
+        )
+        blue = hunt_adjustment(
+            color_space_transform(
+                torch.tensor([[[0.0]], [[0.0]], [[1.0]]]).unsqueeze(0), "linrgb2lab"
+            )
+        )
+        return float(torch.pow(hyab(green, blue, eps), qc).item())
 
 
 @LOSS_REGISTRY.register()
@@ -98,10 +157,8 @@ class FLIPLoss(nn.Module):
         """
         # LDR-FLIP expects non-NaN values in [0,1] as input
         reference = torch.clamp(reference, 0, 1)
-        test = torch.clamp(test, 0, 1)
-
-        # Transform reference and test to opponent color space
         reference_opponent = color_space_transform(reference, "srgb2ycxcz")
+        test = torch.clamp(test, 0, 1)
         test_opponent = color_space_transform(test, "srgb2ycxcz")
 
         deltaE = compute_ldrflip(
@@ -137,17 +194,18 @@ def compute_ldrflip(test, reference, pixels_per_degree, qc, qf, pc, pt, eps):
     """
     # --- Color pipeline ---
     # Spatial filtering
-    s_a, radius_a = generate_spatial_filter(pixels_per_degree, "A")
-    s_rg, radius_rg = generate_spatial_filter(pixels_per_degree, "RG")
-    s_by, radius_by = generate_spatial_filter(pixels_per_degree, "BY")
+    device = test.device
+    s_a, radius_a = generate_spatial_filter(pixels_per_degree, "A", device)
+    s_rg, radius_rg = generate_spatial_filter(pixels_per_degree, "RG", device)
+    s_by, radius_by = generate_spatial_filter(pixels_per_degree, "BY", device)
     radius = max(radius_a, radius_rg, radius_by)
     filtered_reference = spatial_filter(reference, s_a, s_rg, s_by, radius)
-    filtered_test = spatial_filter(test, s_a, s_rg, s_by, radius)
-
-    # Perceptually Uniform Color Space
     preprocessed_reference = hunt_adjustment(
         color_space_transform(filtered_reference, "linrgb2lab")
     )
+    filtered_test = spatial_filter(test, s_a, s_rg, s_by, radius)
+
+    # Perceptually Uniform Color Space
     preprocessed_test = hunt_adjustment(
         color_space_transform(filtered_test, "linrgb2lab")
     )
@@ -155,27 +213,17 @@ def compute_ldrflip(test, reference, pixels_per_degree, qc, qf, pc, pt, eps):
     # Color metric
     deltaE_hyab = hyab(preprocessed_reference, preprocessed_test, eps)
     power_deltaE_hyab = torch.pow(deltaE_hyab, qc)
-    hunt_adjusted_green = hunt_adjustment(
-        color_space_transform(
-            torch.tensor([[[0.0]], [[1.0]], [[0.0]]]).unsqueeze(0), "linrgb2lab"
-        )
-    )
-    hunt_adjusted_blue = hunt_adjustment(
-        color_space_transform(
-            torch.tensor([[[0.0]], [[0.0]], [[1.0]]]).unsqueeze(0), "linrgb2lab"
-        )
-    )
-    cmax = torch.pow(hyab(hunt_adjusted_green, hunt_adjusted_blue, eps), qc).item()
+    cmax = _cached_cmax(qc, eps)
     deltaE_c = redistribute_errors(power_deltaE_hyab, cmax, pc, pt)
 
     # --- Feature pipeline ---
     # Extract and normalize Yy component
     ref_y = (reference[:, 0:1, :, :] + 16) / 116
+    edges_reference = feature_detection(ref_y, pixels_per_degree, "edge")
+    points_reference = feature_detection(ref_y, pixels_per_degree, "point")
     test_y = (test[:, 0:1, :, :] + 16) / 116
 
     # Edge and point detection
-    edges_reference = feature_detection(ref_y, pixels_per_degree, "edge")
-    points_reference = feature_detection(ref_y, pixels_per_degree, "point")
     edges_test = feature_detection(test_y, pixels_per_degree, "edge")
     points_test = feature_detection(test_y, pixels_per_degree, "point")
 
@@ -197,7 +245,8 @@ def compute_ldrflip(test, reference, pixels_per_degree, qc, qf, pc, pt, eps):
     return torch.pow(deltaE_c, 1 - deltaE_f)
 
 
-def generate_spatial_filter(pixels_per_degree, channel):
+@lru_cache(maxsize=32)
+def generate_spatial_filter(pixels_per_degree, channel, device=None):
     """
     Generates spatial contrast sensitivity filters with width depending on
     the number of pixels per degree of visual angle of the observer
@@ -206,6 +255,8 @@ def generate_spatial_filter(pixels_per_degree, channel):
     :param channel: string describing what filter should be generated
     :yield: Filter kernel corresponding to the spatial contrast sensitivity function of the given channel and kernel's radius
     """
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     a1_A = 1
     b1_A = 0.0047
     a2_A = 0
@@ -247,7 +298,12 @@ def generate_spatial_filter(pixels_per_degree, channel):
         np.pi / b2
     ) * np.exp(-(np.pi**2) * z / b2)
     g = g / np.sum(g)
-    g = torch.Tensor(g).unsqueeze(0).unsqueeze(0).cuda()
+    with torch.inference_mode(False):
+        g = (
+            torch.tensor(g, dtype=torch.float32, device=device)
+            .unsqueeze(0)
+            .unsqueeze(0)
+        )
 
     return g, r
 
@@ -263,32 +319,14 @@ def spatial_filter(img, s_a, s_rg, s_by, radius):
     :param s_by: spatial filter matrix for the blue-yellow channel
     :return: input image (with NxCxHxW layout) transformed to linear RGB after filtering with spatial contrast sensitivity functions
     """
-    dim = img.size()
     # Prepare image for convolution
-    img_pad = torch.zeros(
-        (dim[0], dim[1], dim[2] + 2 * radius, dim[3] + 2 * radius), device="cuda"
-    )
-    img_pad[:, 0:1, :, :] = nn.functional.pad(
-        img[:, 0:1, :, :], (radius, radius, radius, radius), mode="replicate"
-    )
-    img_pad[:, 1:2, :, :] = nn.functional.pad(
-        img[:, 1:2, :, :], (radius, radius, radius, radius), mode="replicate"
-    )
-    img_pad[:, 2:3, :, :] = nn.functional.pad(
-        img[:, 2:3, :, :], (radius, radius, radius, radius), mode="replicate"
-    )
+    img_pad = nn.functional.pad(img, (radius, radius, radius, radius), mode="replicate")
 
-    # Apply Gaussian filters
-    img_tilde_opponent = torch.zeros((dim[0], dim[1], dim[2], dim[3]), device="cuda")
-    img_tilde_opponent[:, 0:1, :, :] = nn.functional.conv2d(
-        img_pad[:, 0:1, :, :], s_a.cuda(), padding=0
-    )
-    img_tilde_opponent[:, 1:2, :, :] = nn.functional.conv2d(
-        img_pad[:, 1:2, :, :], s_rg.cuda(), padding=0
-    )
-    img_tilde_opponent[:, 2:3, :, :] = nn.functional.conv2d(
-        img_pad[:, 2:3, :, :], s_by.cuda(), padding=0
-    )
+    # Apply Gaussian filters in a single grouped conv
+    weight = torch.cat((s_a, s_rg, s_by), dim=0)
+    if weight.device != img.device:
+        weight = weight.to(img.device)
+    img_tilde_opponent = nn.functional.conv2d(img_pad, weight, padding=0, groups=3)
 
     # Transform to linear RGB for clamp
     img_tilde_linear_rgb = color_space_transform(img_tilde_opponent, "ycxcz2linrgb")
@@ -308,12 +346,7 @@ def hunt_adjustment(img):
     L = img[:, 0:1, :, :]
 
     # Apply Hunt adjustment
-    img_h = torch.zeros(img.size(), device="cuda")
-    img_h[:, 0:1, :, :] = L
-    img_h[:, 1:2, :, :] = torch.mul((0.01 * L), img[:, 1:2, :, :])
-    img_h[:, 2:3, :, :] = torch.mul((0.01 * L), img[:, 2:3, :, :])
-
-    return img_h
+    return torch.cat((L, (0.01 * L) * img[:, 1:3, :, :]), dim=1)
 
 
 def hyab(reference, test, eps):
@@ -340,7 +373,6 @@ def redistribute_errors(power_deltaE_hyab, cmax, pc, pt):
     # Re-map error to 0-1 range. Values between 0 and
     # pccmax are mapped to the range [0, pt],
     # while the rest are mapped to the range (pt, 1]
-    deltaE_c = torch.zeros(power_deltaE_hyab.size(), device="cuda")
     pccmax = pc * cmax
     deltaE_c = torch.where(
         power_deltaE_hyab < pccmax,
@@ -349,6 +381,29 @@ def redistribute_errors(power_deltaE_hyab, cmax, pc, pt):
     )
 
     return deltaE_c
+
+
+@lru_cache(maxsize=32)
+def _cached_feature_kernel(pixels_per_degree, feature_type, device):
+    w = 0.082
+    sd = 0.5 * w * pixels_per_degree
+    radius = int(np.ceil(3 * sd))
+    [x, y] = np.meshgrid(range(-radius, radius + 1), range(-radius, radius + 1))
+    g = np.exp(-(x**2 + y**2) / (2 * sd * sd))
+    if feature_type == "edge":
+        Gx = np.multiply(-x, g)
+    else:
+        Gx = np.multiply(x**2 / (sd * sd) - 1, g)
+    negative_weights_sum = -np.sum(Gx[Gx < 0])
+    positive_weights_sum = np.sum(Gx[Gx > 0])
+    with torch.inference_mode(False):
+        Gx_t = torch.tensor(Gx, dtype=torch.float32, device=device)
+        Gx_t = torch.where(
+            Gx_t < 0, Gx_t / negative_weights_sum, Gx_t / positive_weights_sum
+        )
+        Gx_t = Gx_t.unsqueeze(0).unsqueeze(0)
+        Gy_t = torch.transpose(Gx_t, 2, 3).contiguous()
+    return Gx_t, Gy_t, radius
 
 
 def feature_detection(img_y, pixels_per_degree, feature_type):
@@ -360,43 +415,16 @@ def feature_detection(img_y, pixels_per_degree, feature_type):
     :param feature_type: string indicating the type of feature to detect
     :return: image tensor (with Nx2xHxW layout, with values in range [0,1]) containing large values where features were detected
     """
-    # Set peak to trough value (2x standard deviations) of human edge
-    # detection filter
-    w = 0.082
-
-    # Compute filter radius
-    sd = 0.5 * w * pixels_per_degree
-    radius = int(np.ceil(3 * sd))
-
-    # Compute 2D Gaussian
-    [x, y] = np.meshgrid(range(-radius, radius + 1), range(-radius, radius + 1))
-    g = np.exp(-(x**2 + y**2) / (2 * sd * sd))
-
-    if feature_type == "edge":  # Edge detector
-        # Compute partial derivative in x-direction
-        Gx = np.multiply(-x, g)
-    else:  # Point detector
-        # Compute second partial derivative in x-direction
-        Gx = np.multiply(x**2 / (sd * sd) - 1, g)
-
-    # Normalize positive weights to sum to 1 and negative weights to sum to -1
-    negative_weights_sum = -np.sum(Gx[Gx < 0])
-    positive_weights_sum = np.sum(Gx[Gx > 0])
-    Gx = torch.Tensor(Gx)
-    Gx = torch.where(Gx < 0, Gx / negative_weights_sum, Gx / positive_weights_sum)
-    Gx = Gx.unsqueeze(0).unsqueeze(0).cuda()
+    Gx, Gy, radius = _cached_feature_kernel(
+        pixels_per_degree, feature_type, img_y.device
+    )
 
     # Detect features
-    featuresX = nn.functional.conv2d(
-        nn.functional.pad(img_y, (radius, radius, radius, radius), mode="replicate"),
-        Gx,
-        padding=0,
+    padded = nn.functional.pad(
+        img_y, (radius, radius, radius, radius), mode="replicate"
     )
-    featuresY = nn.functional.conv2d(
-        nn.functional.pad(img_y, (radius, radius, radius, radius), mode="replicate"),
-        torch.transpose(Gx, 2, 3),
-        padding=0,
-    )
+    featuresX = nn.functional.conv2d(padded, Gx, padding=0)
+    featuresY = nn.functional.conv2d(padded, Gy, padding=0)
     return torch.cat((featuresX, featuresY), dim=1)
 
 
@@ -409,14 +437,10 @@ def color_space_transform(input_color, fromSpace2toSpace):
     :return: transformed tensor (with NxCxHxW layout)
     """
     dim = input_color.size()
+    device = input_color.device
 
     # Assume D65 standard illuminant
-    reference_illuminant = torch.tensor(
-        [[[0.950428545]], [[1.000000000]], [[1.088900371]]]
-    ).cuda()
-    inv_reference_illuminant = torch.tensor(
-        [[[1.052156925]], [[1.000000000]], [[0.918357670]]]
-    ).cuda()
+    reference_illuminant, inv_reference_illuminant = _cached_illuminants(device)
 
     if fromSpace2toSpace == "srgb2linrgb":
         limit = 0.04045
@@ -435,35 +459,9 @@ def color_space_transform(input_color, fromSpace2toSpace):
         )
 
     elif fromSpace2toSpace in ["linrgb2xyz", "xyz2linrgb"]:
-        # Source: https://www.image-engineering.de/library/technotes/958-how-to-convert-between-srgb-and-ciexyz
-        # Assumes D65 standard illuminant
-        if fromSpace2toSpace == "linrgb2xyz":
-            a11 = 10135552 / 24577794
-            a12 = 8788810 / 24577794
-            a13 = 4435075 / 24577794
-            a21 = 2613072 / 12288897
-            a22 = 8788810 / 12288897
-            a23 = 887015 / 12288897
-            a31 = 1425312 / 73733382
-            a32 = 8788810 / 73733382
-            a33 = 70074185 / 73733382
-        else:
-            # Constants found by taking the inverse of the matrix
-            # defined by the constants for linrgb2xyz
-            a11 = 3.241003275
-            a12 = -1.537398934
-            a13 = -0.498615861
-            a21 = -0.969224334
-            a22 = 1.875930071
-            a23 = 0.041554224
-            a31 = 0.055639423
-            a32 = -0.204011202
-            a33 = 1.057148933
-        A = torch.Tensor([[a11, a12, a13], [a21, a22, a23], [a31, a32, a33]])
-
-        input_color = input_color.view(dim[0], dim[1], dim[2] * dim[3]).cuda()  # NC(HW)
-
-        transformed_color = torch.matmul(A.cuda(), input_color)
+        A = _cached_xyz_matrix(fromSpace2toSpace == "linrgb2xyz", device)
+        input_color = input_color.view(dim[0], dim[1], dim[2] * dim[3])  # NC(HW)
+        transformed_color = torch.matmul(A, input_color)
         transformed_color = transformed_color.view(dim[0], dim[1], dim[2], dim[3])
 
     elif fromSpace2toSpace == "xyz2ycxcz":
