@@ -712,11 +712,6 @@ class TFDATv2(nn.Module):
         self._flow_aux_weight_buf.fill_(weight)
 
     @property
-    def has_aux_losses(self) -> bool:
-        """Whether training uses the flow aux loss at all (read by SRModel)."""
-        return self.flow_aux_weight > 0
-
-    @property
     def aux_loss_state(self) -> bool:
         """Whether the next training forward computes the flow aux loss.
 
