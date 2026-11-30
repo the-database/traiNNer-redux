@@ -2,6 +2,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from traiNNer.utils.tensor_cache import cached_constant
 from traiNNer.utils.types import PixelFormat
 
 
@@ -290,6 +291,32 @@ def pixelformat2rgb_pt(
     return out
 
 
+@cached_constant
+def _ycbcr_y_weight() -> Tensor:
+    return torch.tensor([[65.481], [128.553], [24.966]])
+
+
+@cached_constant
+def _ycbcr_weight() -> Tensor:
+    return torch.tensor(
+        [
+            [65.481, -37.797, 112.0],
+            [128.553, -74.203, -93.786],
+            [24.966, 112.0, -18.214],
+        ]
+    )
+
+
+@cached_constant
+def _ycbcr_bias() -> Tensor:
+    return torch.tensor([16, 128, 128]).view(1, 3, 1, 1)
+
+
+@cached_constant
+def _luma_weight() -> Tensor:
+    return torch.tensor([0.2126, 0.7152, 0.0722])
+
+
 def rgb2ycbcr_pt(img: Tensor, y_only: bool = False) -> Tensor:
     """Convert RGB images to YCbCr images (PyTorch version).
 
@@ -304,19 +331,13 @@ def rgb2ycbcr_pt(img: Tensor, y_only: bool = False) -> Tensor:
         (Tensor): converted images with the shape (n, 3/1, h, w), the range [0, 1], float.
     """
     if y_only:
-        weight = torch.tensor([[65.481], [128.553], [24.966]]).to(img)
+        weight = _ycbcr_y_weight(like=img)
         out_img = (
             torch.matmul(img.permute(0, 2, 3, 1), weight).permute(0, 3, 1, 2) + 16.0
         )
     else:
-        weight = torch.tensor(
-            [
-                [65.481, -37.797, 112.0],
-                [128.553, -74.203, -93.786],
-                [24.966, 112.0, -18.214],
-            ]
-        ).to(img)
-        bias = torch.tensor([16, 128, 128]).view(1, 3, 1, 1).to(img)
+        weight = _ycbcr_weight(like=img)
+        bias = _ycbcr_bias(like=img)
         out_img = (
             torch.matmul(img.permute(0, 2, 3, 1), weight).permute(0, 3, 1, 2) + bias
         )
@@ -355,7 +376,7 @@ def rgb_to_luma(img: Tensor) -> Tensor:
         out_img <= 0.04045, out_img / 12.92, torch.pow((out_img + 0.055) / 1.055, 2.4)
     )
     if img.shape[-3] == 3:
-        out_img = out_img @ torch.tensor([0.2126, 0.7152, 0.0722]).to(img)
+        out_img = out_img @ _luma_weight(like=img)
 
     out_img = torch.where(
         out_img <= (216 / 24389),

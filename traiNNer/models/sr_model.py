@@ -326,6 +326,7 @@ class SRModel(BaseModel):
         self.accum_iters = self.opt.datasets["train"].accum_iter
 
         self.adaptive_d = train_opt.adaptive_d
+        self.reuse_d_fake_forward = train_opt.reuse_d_fake_forward
         self.adaptive_d_ema_decay = train_opt.adaptive_d_ema_decay
         self.adaptive_d_threshold = train_opt.adaptive_d_threshold
         self.ema_decay = train_opt.ema_decay
@@ -468,6 +469,17 @@ class SRModel(BaseModel):
         # set up optimizers and schedulers
         self.setup_optimizers()
         self.setup_schedulers()
+
+        if self.reuse_d_fake_forward and (
+            self.net_d is None
+            or self.optimizer_d is None
+            or self.optimizer_g is None
+            or "l_g_gan" not in self.losses
+        ):
+            logger.warning(
+                "reuse_d_fake_forward is on but has no effect: it needs a "
+                "discriminator, optim_g, optim_d and a GAN loss."
+            )
 
         if self.opt.use_cuda_graph:
             reason = self._cuda_graph_unsupported_reason()
@@ -770,12 +782,13 @@ class SRModel(BaseModel):
         if hasattr(self, "_feature_entropy") and self._feature_entropy is not None:
             loss_dict = {
                 **loss_dict,
-                "entropy": torch.tensor(self._feature_entropy, device=self.device),
+                "entropy": torch.full((), self._feature_entropy, device=self.device),
             }
         if self._eco_enabled:
             loss_dict = {
                 **loss_dict,
-                "eco_alpha": torch.tensor(self._eco_alpha, device=self.device),
+                # torch.full fills on the device; torch.tensor would be a blocking copy.
+                "eco_alpha": torch.full((), self._eco_alpha, device=self.device),
             }
 
         # Leave skipped values out of the logged averages: a microbatch's losses
@@ -820,10 +833,25 @@ class SRModel(BaseModel):
 
         skip_d_update = False
 
+        # With reuse_d_fake_forward, the generator's GAN loss runs D on a detached copy
+        # of the output with D's parameters trainable, and D's update reuses that
+        # forward for its fake term. The generator then gets its GAN gradient through
+        # the copy (see the backward below).
+        reuse_fake = (
+            self.reuse_d_fake_forward
+            and self.net_d is not None
+            and self.optimizer_d is not None
+            and self.optimizer_g is not None
+            and "l_g_gan" in self.losses
+        )
+        d_fake_in: Tensor | None = None
+        d_fake_pred: Tensor | None = None
+        l_g_gan_term: Tensor | None = None
+
         # optimize net_d
         if self.net_d is not None:
             for p in self.net_d.parameters():
-                p.requires_grad = False
+                p.requires_grad = reuse_fake
 
         loss_dict: dict[str, Tensor | float] = OrderedDict()
         l_g_finite: Tensor | None = None
@@ -843,6 +871,8 @@ class SRModel(BaseModel):
 
                 assert isinstance(output, Tensor)
                 l_g_total = torch.zeros((), device=output.device)
+                # the losses other than the reused GAN term, for the backward below
+                l_g_rest = torch.zeros((), device=output.device) if reuse_fake else None
 
                 lq_target = None
 
@@ -866,7 +896,12 @@ class SRModel(BaseModel):
 
                     if label == "l_g_gan":
                         assert self.net_d is not None
-                        fake_g_pred = self.net_d(output)
+                        if reuse_fake:
+                            d_fake_in = output.detach().requires_grad_(True)
+                            d_fake_pred = self.net_d(d_fake_in)
+                            fake_g_pred = d_fake_pred
+                        else:
+                            fake_g_pred = self.net_d(output)
                         l_g_loss = loss(fake_g_pred, True, is_disc=False)
 
                         if self.adaptive_d:
@@ -905,10 +940,17 @@ class SRModel(BaseModel):
                             if isinstance(loss_val, Tensor) or loss_val > 0:
                                 weighted_loss_val = loss_val * abs(loss.loss_weight)
                                 l_g_total += weighted_loss_val
+                                if l_g_rest is not None:
+                                    l_g_rest += weighted_loss_val
                                 loss_dict[f"{label}_{sublabel}"] = weighted_loss_val
                     else:
                         weighted_l_g_loss = l_g_loss * abs(loss.loss_weight)
                         l_g_total += weighted_l_g_loss
+                        if l_g_rest is not None:
+                            if label == "l_g_gan":
+                                l_g_gan_term = weighted_l_g_loss
+                            else:
+                                l_g_rest += weighted_l_g_loss
                         loss_dict[label] = weighted_l_g_loss
 
                 # Auxiliary losses exposed by the generator itself (e.g. TFDAT
@@ -942,7 +984,40 @@ class SRModel(BaseModel):
                 # add total generator loss for tensorboard tracking
                 loss_dict["l_g_total"] = l_g_total
 
-                self.scaler_g.scale(l_g_backward).backward()
+                # D's parameters are trainable here, so the plain backward would
+                # give them gradients from the generator's loss
+                assert not reuse_fake or l_g_gan_term is not None, (
+                    "reuse_d_fake_forward needs l_g_gan to return a tensor"
+                )
+                if l_g_gan_term is not None:
+                    assert d_fake_in is not None and l_g_rest is not None
+                    # The same gradients as backward() of the guarded total, in two
+                    # parts. autograd.grad takes the GAN term only down to the
+                    # detached copy, so D's parameters get no gradient from it, and
+                    # keeps the D graph for D's fake term. The backward below then
+                    # feeds that gradient into output, together with the other
+                    # losses, and frees the generator's graph as usual.
+                    guard = (
+                        torch.where(l_g_finite, 1.0, float("nan")) / self.accum_iters
+                    )
+                    (grad_fake,) = torch.autograd.grad(
+                        self.scaler_g.scale(l_g_gan_term * guard),
+                        d_fake_in,
+                        retain_graph=True,
+                    )
+                    # D's fake-term backward would otherwise store an output-sized
+                    # gradient on the copy that nothing reads
+                    d_fake_in.requires_grad_(False)
+                    # hand grad_fake to output directly, with the other losses
+                    roots: list[Tensor] = [output]
+                    root_grads: list[Tensor | None] = [grad_fake]
+                    scaled_rest = self.scaler_g.scale(l_g_rest * guard)
+                    if scaled_rest.requires_grad:
+                        roots.append(scaled_rest)
+                        root_grads.append(None)
+                    torch.autograd.backward(roots, root_grads)
+                else:
+                    self.scaler_g.scale(l_g_backward).backward()
 
                 if apply_gradient:
                     if self.grad_sync is not None:
@@ -999,8 +1074,13 @@ class SRModel(BaseModel):
                 l_d_real = cri_gan(real_d_pred, True, is_disc=True)
                 loss_dict["l_d_real"] = l_d_real
                 loss_dict["out_d_real"] = torch.mean(real_d_pred.detach())
-                # fake
-                fake_d_pred = self.net_d(output.detach())
+                # fake: the same values and D weights as the generator's GAN loss saw,
+                # since optimizer_d hasn't stepped since then
+                fake_d_pred = (
+                    d_fake_pred
+                    if d_fake_pred is not None
+                    else self.net_d(output.detach())
+                )
                 l_d_fake = cri_gan(fake_d_pred, False, is_disc=True)
                 loss_dict["l_d_fake"] = l_d_fake
                 loss_dict["out_d_fake"] = torch.mean(fake_d_pred.detach())
