@@ -7,6 +7,7 @@ from abc import abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -25,6 +26,7 @@ from torch.optim.optimizer import Optimizer, ParamsT
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard.writer import SummaryWriter
 
+from traiNNer.metrics.net_cache import metric_net_cache
 from traiNNer.ops.batchaug import MOA_DEBUG_PATH, BatchAugment
 from traiNNer.optimizers import build_optimizer
 from traiNNer.schedulers.cosineannealingrestartlr_scheduler import (
@@ -73,6 +75,14 @@ def _write_checkpoint(
                 raise
             get_root_logger().warning("Retrying checkpoint %s after %s", path, exc)
             time.sleep(1)
+
+
+def _metric_options(content: dict[str, Any]) -> dict[str, Any]:
+    """A metric's config without ``better``, which is stored and compared on its own.
+
+    A copy, so the saved table never aliases the live config.
+    """
+    return deepcopy({k: v for k, v in content.items() if k != "better"})
 
 
 class BaseModel:
@@ -187,9 +197,8 @@ class BaseModel:
             save_img (bool): Whether to save images. Default: False.
         """
         # metric networks (TOPIQ, DISTS, LPIPS) are built once per validation pass
-        # instead of once per image, and freed when it ends
-        from traiNNer.metrics.net_cache import metric_net_cache
-
+        # instead of once per image, and freed when it ends. training.py also enters
+        # the cache around all val datasets, so they share one build.
         with metric_net_cache():
             if self.opt.dist:
                 self.dist_validation(
@@ -237,12 +246,23 @@ class BaseModel:
         resumed = self._resumed_best_metric_results.get(dataset_name, {})
         for metric, content in self.opt.val.metrics.items():
             better = content.get("better", "higher")
+            options = _metric_options(content)
             init_val = float("-inf") if better == "higher" else float("inf")
-            record[metric] = {"better": better, "val": init_val, "iter": -1}
-            # a resumed run keeps its best values, for metrics it still validates
-            # the same way
+            record[metric] = {
+                "better": better,
+                "options": options,
+                "val": init_val,
+                "iter": -1,
+            }
+            # A resumed run keeps its best values only for metrics it still computes
+            # the same way: same direction and same options (type, net, crop_border,
+            # ...). Otherwise the old best may be unreachable.
             saved = resumed.get(metric)
-            if saved is not None and saved.get("better") == better:
+            if (
+                saved is not None
+                and saved.get("better") == better
+                and saved.get("options") == options
+            ):
                 record[metric]["val"] = float(saved["val"])
                 record[metric]["iter"] = int(saved["iter"])
         self.best_metric_results[dataset_name] = record
@@ -250,13 +270,16 @@ class BaseModel:
     def _update_best_metric_result(
         self, dataset_name: str, metric: str, val: float | Tensor, current_iter: int
     ) -> None:
-        if self.best_metric_results[dataset_name][metric]["better"] == "higher":
-            if val >= self.best_metric_results[dataset_name][metric]["val"]:
-                self.best_metric_results[dataset_name][metric]["val"] = val
-                self.best_metric_results[dataset_name][metric]["iter"] = current_iter
-        elif val <= self.best_metric_results[dataset_name][metric]["val"]:
-            self.best_metric_results[dataset_name][metric]["val"] = val
-            self.best_metric_results[dataset_name][metric]["iter"] = current_iter
+        # a plain float, so the table never holds a GPU tensor
+        val = float(val)
+        entry = self.best_metric_results[dataset_name][metric]
+        if entry["better"] == "higher":
+            if val >= entry["val"]:
+                entry["val"] = val
+                entry["iter"] = current_iter
+        elif val <= entry["val"]:
+            entry["val"] = val
+            entry["iter"] = current_iter
 
     def check_nonfinite_losses(self) -> None:
         """Called at each log interval; models that skip non-finite steps on the GPU
@@ -857,21 +880,35 @@ class BaseModel:
                     state["ema_step"] = self.net_g_ema.step
                 elif self.net_ae_ema is not None:
                     state["ema_step"] = self.net_ae_ema.step
-                if self.best_metric_results:
-                    # plain floats: metric values can be GPU tensors
-                    state["best_metric_results"] = {
-                        dataset: {
-                            metric: {
-                                "better": entry["better"],
-                                "val": float(entry["val"]),
-                                "iter": int(entry["iter"]),
-                            }
-                            for metric, entry in record.items()
-                        }
-                        for dataset, record in self.best_metric_results.items()
-                    }
+                best_metric_results = self._best_metric_results_state()
+                if best_metric_results:
+                    state["best_metric_results"] = best_metric_results
                 path = Path(self.opt.path.training_states) / f"{current_iter}.state"
                 _write_checkpoint(path, lambda tmp: torch.save(state, tmp))
+
+    def _best_metric_results_state(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """The best metric table to save, as plain Python values.
+
+        Datasets not validated since a resume still have their entries only in
+        ``_resumed_best_metric_results``; those are carried over unchanged, so a
+        save before the next validation (or a Ctrl+C) doesn't lose them.
+        """
+        state = {
+            dataset: dict(record)
+            for dataset, record in self._resumed_best_metric_results.items()
+            if dataset not in self.best_metric_results
+        }
+        for dataset, record in self.best_metric_results.items():
+            state[dataset] = {
+                metric: {
+                    "better": entry["better"],
+                    "options": entry["options"],
+                    "val": float(entry["val"]),
+                    "iter": int(entry["iter"]),
+                }
+                for metric, entry in record.items()
+            }
+        return state
 
     def resume_training(self, resume_state: TrainingState) -> None:
         """Reload the optimizers and schedulers for resumed training.

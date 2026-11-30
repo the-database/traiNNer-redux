@@ -24,6 +24,7 @@ from traiNNer.data.data_sampler import EnlargedSampler
 from traiNNer.data.paired_image_dataset import PairedImageDataset
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
 from traiNNer.data.prefetch_dataloader import CPUPrefetcher, CUDAPrefetcher
+from traiNNer.metrics.net_cache import metric_net_cache
 from traiNNer.models import build_model
 from traiNNer.utils import (
     MessageLogger,
@@ -435,10 +436,16 @@ def train_pipeline(root_path: str) -> None:
 
     def validate(step: int) -> None:
         if opt.val is not None:
-            for val_loader in val_loaders:
-                model.validation(
-                    val_loader, step, tb_logger, opt.val.save_img, len(val_loaders) > 1
-                )
+            # one metric network build per validation pass, shared by all val datasets
+            with metric_net_cache():
+                for val_loader in val_loaders:
+                    model.validation(
+                        val_loader,
+                        step,
+                        tb_logger,
+                        opt.val.save_img,
+                        len(val_loaders) > 1,
+                    )
 
     previous_handler = signal.signal(signal.SIGINT, request_stop)
     logger.info("Start training from epoch: %d, iter: %d.", epoch, current_iter)
