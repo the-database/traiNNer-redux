@@ -10,7 +10,7 @@ import os
 import statistics
 import time
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Self
 
 # A window counts as starved at or above this share of its time spent waiting.
 STARVED_SHARE = 0.2
@@ -25,7 +25,7 @@ class DataWaitMeter:
         self.waited = 0.0
         self._start = 0.0
 
-    def __enter__(self) -> "DataWaitMeter":
+    def __enter__(self) -> Self:
         self._start = time.perf_counter()
         return self
 
@@ -81,7 +81,7 @@ def hr_size_hint(
         for path in _image_paths(dataset, limit):
             img: Any = pyvips.Image.new_from_file(path)  # header only, lazy
             sizes.append((img.width, img.height))
-    except Exception:  # a hint must never stop training
+    except Exception:  # noqa: BLE001 - a hint must never stop training
         return None
     if not sizes:
         return None
@@ -102,8 +102,10 @@ def hr_size_hint(
 
 def starvation_message(share: float, workers: int | None, hint: str | None) -> str:
     lines = [
-        f"Training spends {share:.0%} of its time waiting for the data loader, so "
-        "the GPU is idle for that share. Options:",
+        (
+            f"Training spends {share:.0%} of its time waiting for the data loader, "
+            "so the GPU is idle for that share. Options:"
+        ),
     ]
     if hint:
         lines.append(f"  - {hint}")
