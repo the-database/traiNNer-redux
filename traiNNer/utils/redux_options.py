@@ -88,13 +88,13 @@ class DatasetOptions(StrictStruct):
     dataroot_gt: Annotated[
         str | list[str] | None,
         Meta(
-            description="Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; wrapper folders in zips named like the archive or an HR/LR role, such as hr/ or lr/, are stripped when needed to pair files)."
+            description="Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; wrapper folders in zips that differ only in an HR/LR role folder, such as hr/ vs lr/ or ds/hr/ vs ds/lr/, are stripped when needed to pair files)."
         ),
     ] = None
     dataroot_lq: Annotated[
         str | list[str] | None,
         Meta(
-            description="Path to the LR (low res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; wrapper folders in zips named like the archive or an HR/LR role, such as hr/ or lr/, are stripped when needed to pair files)."
+            description="Path to the LR (low res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; wrapper folders in zips that differ only in an HR/LR role folder, such as hr/ vs lr/ or ds/hr/ vs ds/lr/, are stripped when needed to pair files)."
         ),
     ] = None
     lq_resize_mode: Annotated[

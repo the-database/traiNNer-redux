@@ -56,9 +56,15 @@ _TMP_MAX_AGE_S = 3600
 # Opening an index refreshes its mtime at most this often, so that the cleanup
 # pass only removes indexes that nobody has used recently.
 _INDEX_TOUCH_INTERVAL_S = 24 * 3600
-# The tail of a zip holds the end of its central directory, so hashing it into
-# the cache key catches most archives rebuilt with the same size and mtime.
-_KEY_TAIL_BYTES = 64 * 1024
+# The whole central directory is hashed into the cache key in chunks this big.
+_KEY_CHUNK_BYTES = 1024 * 1024
+_EOCD_SIGNATURE = b"PK\x05\x06"
+_EOCD_SIZE = 22
+_EOCD_MAX_COMMENT = 0xFFFF
+_ZIP64_EOCD_SIGNATURE = b"PK\x06\x06"
+_ZIP64_EOCD_SIZE = 56
+_ZIP64_LOCATOR_SIGNATURE = b"PK\x06\x07"
+_ZIP64_LOCATOR_SIZE = 20
 
 # Image formats that may appear in dataset zips. Compressed entries with these
 # extensions raise an error; other compressed entries are skipped with a warning.
@@ -91,8 +97,9 @@ _MEDIA_EXTS = (
     ".svg",
 )
 
-# Wrapper folder names (or name tokens) that mark a folder as naming the HR/LR
-# role of an archive rather than its content, e.g. ``hr/`` or ``DIV2K_train_HR/``.
+# Wrapper folder names that mark a folder as naming the HR/LR role of an
+# archive rather than its content, e.g. ``hr/`` or ``low_res/``. Only whole
+# folder names match.
 _ROLE_TOKENS = frozenset(
     {
         "hr",
@@ -110,7 +117,8 @@ _ROLE_TOKENS = frozenset(
     }
 )
 _SCALE_TOKEN_RE = re.compile(r"x\d+|\d+x")
-_TOKEN_SPLIT_RE = re.compile(r"[^0-9a-z]+")
+# separators ignored when matching a folder name against the role tokens
+_ROLE_SEP_RE = re.compile(r"[-_. ]+")
 
 
 def _strip_trailing_sep(path: str) -> str:
@@ -177,20 +185,37 @@ def wrapper_prefixes(names: Iterable[str]) -> list[str]:
     return ["/".join(common[: i + 1]) + "/" for i in range(len(common))]
 
 
-def is_role_wrapper(prefix: str, root: str) -> bool:
-    """Return True if wrapper folder ``prefix`` names the archive or its HR/LR role.
+def is_role_folder(name: str) -> bool:
+    """Return True if folder ``name`` as a whole names an HR/LR role.
 
-    Such folders (``hr.zip`` holding ``hr/``, or ``lr/``, ``gt/``, ``X4/``,
-    ``DIV2K_train_HR/``) can be stripped safely. Other names, like ``scene1/``,
-    may identify the content and must match on both sides.
+    ``hr``, ``LR``, ``gt``, ``x4``, ``4x`` and ``low_res`` qualify; names that
+    merely contain a role, such as ``DIV2K_train_HR`` or ``movie_x264``, do not.
     """
-    last = prefix.rstrip("/").rsplit("/", 1)[-1].lower()
-    stem = osp.splitext(osp.basename(_strip_trailing_sep(root)))[0].lower()
-    if last == stem:
-        return True
+    folded = _ROLE_SEP_RE.sub("", name.lower())
+    return folded in _ROLE_TOKENS or _SCALE_TOKEN_RE.fullmatch(folded) is not None
+
+
+def role_wrappers_match(prefix_a: str, prefix_b: str) -> bool:
+    """Return True if wrapper folders ``prefix_a`` and ``prefix_b`` may be stripped.
+
+    The two wrapper paths must be identical folder by folder except for a
+    single role folder: either both have a role folder at the same depth
+    (``hr/`` vs ``lr/``, ``ds/hr/`` vs ``ds/lr/``), or one side has one extra
+    role folder (``hr/`` vs no wrapper, ``ds/hr/`` vs ``ds/``). Anything else,
+    such as ``scene1/lr/`` vs ``scene2/hr/`` or ``movieA_x264/`` vs
+    ``movieB_x264/``, may name different content and is never stripped.
+    """
+    a = [p for p in prefix_a.split("/") if p]
+    b = [p for p in prefix_b.split("/") if p]
+    if len(a) == len(b):
+        diffs = [(x, y) for x, y in zip(a, b, strict=True) if x != y]
+        return len(diffs) == 1 and all(is_role_folder(p) for p in diffs[0])
+    if abs(len(a) - len(b)) != 1:
+        return False
+    longer, shorter = (a, b) if len(a) > len(b) else (b, a)
     return any(
-        token in _ROLE_TOKENS or _SCALE_TOKEN_RE.fullmatch(token)
-        for token in _TOKEN_SPLIT_RE.split(last)
+        is_role_folder(longer[i]) and longer[:i] + longer[i + 1 :] == shorter
+        for i in range(len(longer))
     )
 
 
@@ -472,21 +497,60 @@ def _prepare_cache_dir() -> str | None:
     return cache_dir
 
 
+def _central_directory_start(zf: IO[bytes], file_size: int) -> int | None:
+    """Return the file offset where the central directory starts, or None.
+
+    The offset is found from the end of central directory record (and its
+    ZIP64 counterpart) the same way ``zipfile`` locates it, so data prepended
+    to the archive does not matter.
+    """
+    tail_len = min(file_size, _EOCD_SIZE + _EOCD_MAX_COMMENT)
+    zf.seek(file_size - tail_len)
+    tail = zf.read(tail_len)
+    pos = tail.rfind(_EOCD_SIGNATURE)
+    if pos < 0 or pos + _EOCD_SIZE > len(tail):
+        return None
+    eocd_pos = file_size - tail_len + pos
+    cd_size = struct.unpack_from("<I", tail, pos + 12)[0]
+    record_pos = eocd_pos
+    locator_pos = eocd_pos - _ZIP64_LOCATOR_SIZE
+    zip64_pos = locator_pos - _ZIP64_EOCD_SIZE
+    if zip64_pos >= 0:
+        zf.seek(zip64_pos)
+        head = zf.read(_ZIP64_EOCD_SIZE + _ZIP64_LOCATOR_SIZE)
+        if (
+            len(head) == _ZIP64_EOCD_SIZE + _ZIP64_LOCATOR_SIZE
+            and head[:4] == _ZIP64_EOCD_SIGNATURE
+            and head[_ZIP64_EOCD_SIZE : _ZIP64_EOCD_SIZE + 4]
+            == _ZIP64_LOCATOR_SIGNATURE
+        ):
+            cd_size = struct.unpack_from("<Q", head, 40)[0]
+            record_pos = zip64_pos
+    start = record_pos - cd_size
+    return start if start >= 0 else None
+
+
 def _index_file_names(zip_path: str, zf: IO[bytes]) -> tuple[str, str]:
     """Return ``(file_name, per_archive_prefix)`` for the index of ``zip_path``.
 
-    The key covers the archive's real path, size, mtime and the hash of its
-    tail (end of central directory). The prefix depends on the path only, so
-    older indexes of the same archive can be found and removed.
+    The key covers the archive's real path, size, mtime and a hash of its whole
+    central directory (through the end of the file), so any rename, resize or
+    move of a member yields a new key, even when the archive was rewritten in
+    place with the same size and timestamp. Hashing takes about 10 ms for a
+    200k-member archive. The prefix depends on the path only, so older indexes
+    of the same archive can be found and removed.
     """
     real_path = osp.realpath(zip_path)
     st = os.fstat(zf.fileno())
-    tail_len = min(st.st_size, _KEY_TAIL_BYTES)
-    zf.seek(st.st_size - tail_len)
-    tail = zf.read(tail_len)
-    path_digest = hashlib.sha256(os.fsencode(real_path)).hexdigest()[:16]
     key = hashlib.sha256(f"{st.st_size}|{st.st_mtime_ns}|".encode())
-    key.update(tail)
+    cd_start = _central_directory_start(zf, st.st_size)
+    if cd_start is None:
+        # not a readable zip; building the index will report the error
+        cd_start = max(0, st.st_size - _EOCD_SIZE - _EOCD_MAX_COMMENT)
+    zf.seek(cd_start)
+    while chunk := zf.read(_KEY_CHUNK_BYTES):
+        key.update(chunk)
+    path_digest = hashlib.sha256(os.fsencode(real_path)).hexdigest()[:16]
     prefix = f"{_INDEX_FILE_PREFIX}{path_digest}_"
     return f"{prefix}{key.hexdigest()[:24]}.bin", prefix
 
@@ -673,21 +737,43 @@ class _ZipArchiveHandle:
                 "rebuilt in place with the same size and timestamp); rebuilding it.",
                 self.zip_path,
             )
-            index, _ = _load_index(self.zip_path, force_rebuild=True)
             if stale.mm is not None:
-                # other threads may still be reading it; closed in close()
-                self._retired.append(stale.mm)
+                # Release our mapping first: Windows cannot replace a file that
+                # this process still has mapped, and the stale file would stay
+                # on disk. Threads still reading the stale index get ValueError
+                # and retry once this rebuild is done (see _is_retired).
+                try:
+                    stale.mm.close()
+                except BufferError:
+                    self._retired.append(stale.mm)
+            index, _ = _load_index(self.zip_path, force_rebuild=True)
             self._offsets = {}
             self._index = index
             self._trusted = True
             return True
 
+    def _is_retired(self, index: _ZipIndex) -> bool:
+        """Return True if ``index`` was replaced, waiting for a rebuild in progress."""
+        with self._index_lock:
+            return self._index is not index
+
     def list_members(self, suffix: str | tuple[str, ...] | None = None) -> list[str]:
+        while True:
+            index = self._index
+            try:
+                return self._list_members(index, suffix)
+            except ValueError:
+                # the index was closed by a concurrent rebuild
+                if index.mm is None or not self._is_retired(index):
+                    raise
+
+    def _list_members(
+        self, index: _ZipIndex, suffix: str | tuple[str, ...] | None
+    ) -> list[str]:
         if isinstance(suffix, str):
             suffix = (suffix,)
         lower_suffix = tuple(s.lower() for s in suffix) if suffix is not None else None
 
-        index = self._index
         members: list[str] = []
         skipped: list[str] = []
         stored_count = 0
@@ -712,7 +798,9 @@ class _ZipArchiveHandle:
                 stored_count += 1
                 members.append(name)
 
-        if index.count > 0 and stored_count == 0:
+        # With a suffix, a compressed match has already raised, so no matches
+        # just means an empty listing. Without one, every entry was compressed.
+        if lower_suffix is None and index.count > 0 and stored_count == 0:
             first_bytes, _, _, first_ctype = index.entry_at(0)
             raise _compressed_error(
                 self.zip_path, first_bytes.decode("utf-8"), first_ctype
@@ -800,10 +888,16 @@ class _ZipArchiveHandle:
         while True:
             index = self._index
             trusted = self._trusted
-            entry = index.find(target)
-            if entry is None:
-                if not trusted and self._rebuild_index(index):
+            try:
+                entry = index.find(target)
+            except ValueError:
+                # the index was closed by a concurrent rebuild
+                if index.mm is not None and self._is_retired(index):
                     continue
+                raise
+            if entry is None:
+                # The cache key covers the whole central directory, so the index
+                # lists exactly the archive's members; no rebuild is needed.
                 raise KeyError(f"Member '{member}' not found in '{self.zip_path}'.")
             header_offset, file_size, compress_type = entry
             if compress_type != zipfile.ZIP_STORED:

@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import pickle
@@ -569,8 +570,8 @@ def test_stale_index_with_same_size_and_mtime(tmp_path: Path) -> None:
     assert zp.stat().st_size == old_stat.st_size
     os.utime(zp, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
 
-    # The archive tail is part of the cache key, so the rebuilt zip gets a new
-    # index on its own.
+    # The central directory is part of the cache key, so the rebuilt zip gets a
+    # new index on its own.
     assert zip_index_path(str(zp)) != old_idx
     assert get_zip_handle(str(zp)).read_member("m1.png") == new["m1.png"]
     close_zip_handles()
@@ -586,6 +587,14 @@ def test_stale_index_with_same_size_and_mtime(tmp_path: Path) -> None:
     for n in names:
         assert handle.read_member(n) == new[n]
     assert handle.built_from_archive
+    # the stale mapping was released first, so the file on disk was repaired
+    # (on Windows too) and the handle maps the shared index again
+    assert handle.uses_shared_index
+    assert Path(zip_index_path(str(zp))).read_bytes() != old_index
+    close_zip_handles()
+    handle = get_zip_handle(str(zp))
+    assert not handle.built_from_archive
+    assert handle.read_member("m1.png") == new["m1.png"]
     close_zip_handles()
 
     # A stale index whose spot-checked entries disagree is rebuilt on open.
@@ -599,6 +608,155 @@ def test_stale_index_with_same_size_and_mtime(tmp_path: Path) -> None:
     assert handle.uses_shared_index
     for n in names:
         assert handle.read_member(n) == new[n]
+
+
+class _Unseekable(io.RawIOBase):
+    """Write-only stream, so zipfile streams members with data descriptors."""
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, b: bytes) -> int:  # pyright: ignore[reportIncompatibleMethodOverride]
+        self.data += b
+        return len(b)
+
+
+def _write_fixed_zip(
+    zip_path: Path, files: list[tuple[str, bytes]], streamed: bool = False
+) -> None:
+    """Write a Store zip whose bytes depend only on ``files``."""
+    out: _Unseekable | Path = _Unseekable() if streamed else zip_path
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED) as zf:
+        for name, data in files:
+            zf.writestr(zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0)), data)
+    if isinstance(out, _Unseekable):
+        zip_path.write_bytes(bytes(out.data))
+
+
+def _count_index_builds(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    builds: list[str] = []
+    real_encode = zip_util._encode_index_bytes  # noqa: SLF001
+
+    def counting_encode(path: str) -> bytes:
+        builds.append(path)
+        return real_encode(path)
+
+    monkeypatch.setattr(zip_util, "_encode_index_bytes", counting_encode)
+    return builds
+
+
+def test_renamed_member_same_size_and_mtime_gets_new_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_index_cache: Path
+) -> None:
+    builds = _count_index_builds(monkeypatch)
+    files = [(f"f/{i:05d}.png", b"x" * 16) for i in range(20000)]
+    zp = tmp_path / "big.zip"
+    _write_fixed_zip(zp, files)
+    assert get_zip_handle(str(zp)).read_member("f/00001.png") == b"x" * 16
+    close_zip_handles()
+    old_idx = zip_index_path(str(zp))
+    old_stat = zp.stat()
+    old_bytes = zp.read_bytes()
+
+    # rename one early member to a name of the same length; the last 64 KiB
+    # of the archive (end of the central directory) stay identical
+    files[1] = ("f/zzzzz.png", files[1][1])
+    _write_fixed_zip(zp, files)
+    new_bytes = zp.read_bytes()
+    assert len(new_bytes) == len(old_bytes)
+    assert new_bytes[-64 * 1024 :] == old_bytes[-64 * 1024 :]
+    os.utime(zp, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    assert zp.stat().st_mtime_ns == old_stat.st_mtime_ns
+
+    assert zip_index_path(str(zp)) != old_idx
+    builds.clear()
+    handle = get_zip_handle(str(zp))
+    assert handle.built_from_archive
+    assert handle.uses_shared_index
+    members = handle.list_members()
+    assert "f/zzzzz.png" in members
+    assert "f/00001.png" not in members
+    assert handle.read_member("f/zzzzz.png") == b"x" * 16
+    with pytest.raises(KeyError):
+        handle.read_member("f/00001.png")
+    close_zip_handles()
+    assert len(builds) == 1
+    assert os.listdir(isolated_index_cache) == [
+        os.path.basename(zip_index_path(str(zp)))
+    ]
+
+    # a second open uses the published index without re-encoding
+    builds.clear()
+    handle = get_zip_handle(str(zp))
+    assert not handle.built_from_archive
+    assert "f/zzzzz.png" in handle.list_members()
+    assert builds == []
+
+
+def test_streamed_member_resize_gets_new_index(tmp_path: Path) -> None:
+    # Data-descriptor entries have no size in the local header, so a stale
+    # index would silently return a truncated payload. Two early members trade
+    # 4 bytes, keeping the archive size and its tail identical.
+    filler = [(f"f/{i:05d}.png", b"y" * 8) for i in range(20000)]
+    old = [("a.png", b"a" * 96), ("b.png", b"b" * 100), *filler]
+    new = [("a.png", b"a" * 100), ("b.png", b"b" * 96), *filler]
+    zp = tmp_path / "streamed.zip"
+    _write_fixed_zip(zp, old, streamed=True)
+    with zipfile.ZipFile(zp) as zf:
+        assert zf.getinfo("a.png").flag_bits & 0x08
+    assert get_zip_handle(str(zp)).read_member("a.png") == b"a" * 96
+    close_zip_handles()
+    old_idx = zip_index_path(str(zp))
+    old_stat = zp.stat()
+    old_bytes = zp.read_bytes()
+
+    _write_fixed_zip(zp, new, streamed=True)
+    new_bytes = zp.read_bytes()
+    assert len(new_bytes) == len(old_bytes)
+    assert new_bytes[-64 * 1024 :] == old_bytes[-64 * 1024 :]
+    os.utime(zp, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+
+    assert zip_index_path(str(zp)) != old_idx
+    handle = get_zip_handle(str(zp))
+    assert handle.read_member("a.png") == b"a" * 100
+    assert handle.read_member("b.png") == b"b" * 96
+
+
+def test_cache_key_covers_zip64_central_directory(tmp_path: Path) -> None:
+    zp = tmp_path / "z64.zip"
+    with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("0001.png", b"p" * 10)
+        with zf.open("0002.png", "w", force_zip64=True) as dest:
+            dest.write(b"q" * 10)
+    with open(zp, "rb") as f:
+        start = zip_util._central_directory_start(f, zp.stat().st_size)  # noqa: SLF001
+    with zipfile.ZipFile(zp) as zf:
+        assert start == zf.start_dir
+    assert read_zip_bytes(make_zip_path(str(zp), "0002.png")) == b"q" * 10
+
+
+def test_missing_member_raises_without_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = _payloads(10)
+    zp = _write_store_zip(tmp_path / "k.zip", files)
+    get_zip_handle(str(zp))
+    close_zip_handles()
+    builds = _count_index_builds(monkeypatch)
+    handle = get_zip_handle(str(zp))
+    assert not handle.built_from_archive
+    with pytest.raises(KeyError, match=r"missing\.png"):
+        handle.read_member("missing.png")
+    assert builds == []
+
+
+def test_suffix_without_matches_lists_nothing(tmp_path: Path) -> None:
+    zp = _write_store_zip(tmp_path / "jpg.zip", {"a.jpg": b"jpeg"})
+    assert list_zip_members(str(zp), suffix=(".png",)) == []
+    assert list_zip_members(str(zp)) == ["a.jpg"]
 
 
 @pytest.mark.parametrize(
@@ -784,15 +942,75 @@ def test_mismatched_content_wrappers_do_not_pair(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="were not stripped"):
         _paired_ds(s1, s2)
 
-    # Folders named like their archive are stripped, like pointing the
-    # dataroot at the folder that was zipped.
-    a = _write_store_zip(
-        tmp_path / "scene_a.zip", {"scene_a/0001.png": _encode_png(32, 32, seed=1)}
+
+@pytest.mark.parametrize(
+    ("gt_zip", "gt_dir", "lq_zip", "lq_dir"),
+    [
+        # only the last folder is a role, the content folders differ
+        ("a", "scene1/hr", "b", "scene2/lr"),
+        ("hr", "DIV2K/HR", "lr", "Flickr2K/LR"),
+        # role tokens inside a longer name are not roles
+        ("a", "movieA_x264", "b", "movieB_x264"),
+        ("a", "take-3x", "b", "take-2x"),
+        ("a", "dog_target", "b", "cat_input"),
+        # folders named like their archive may still hold different content
+        ("scene1", "scene1", "scene2", "scene2"),
+        # more than one folder differs
+        ("a", "x/hr", "b", "y/lr"),
+        # the extra folder on one side is not a role
+        ("a", "scene1/hr", "b", ""),
+    ],
+)
+def test_content_wrappers_are_never_stripped(
+    tmp_path: Path, gt_zip: str, gt_dir: str, lq_zip: str, lq_dir: str
+) -> None:
+    def prefix(folder: str) -> str:
+        return f"{folder}/" if folder else ""
+
+    gt = _write_store_zip(
+        tmp_path / f"{gt_zip}.zip",
+        {f"{prefix(gt_dir)}0001.png": _encode_png(32, 32, seed=1)},
     )
-    b = _write_store_zip(
-        tmp_path / "scene_b.zip", {"scene_b/0001.png": _encode_png(16, 16, seed=2)}
+    (tmp_path / "lq").mkdir()
+    lq = _write_store_zip(
+        tmp_path / "lq" / f"{lq_zip}.zip",
+        {f"{prefix(lq_dir)}0001.png": _encode_png(16, 16, seed=2)},
     )
-    assert len(_paired_ds(a, b)) == 1
+    with pytest.raises(ValueError, match="were not stripped"):
+        _paired_ds(gt, lq)
+
+
+@pytest.mark.parametrize(
+    ("gt_dir", "lq_dir"),
+    [
+        ("hr", "lr"),
+        ("ds/hr", "ds/lr"),
+        ("GT", "LQ"),
+        ("hr", "x4"),
+        ("high_res", "low_res"),
+        ("ds/hr", "ds"),
+        ("hr", ""),
+    ],
+)
+def test_role_wrappers_are_stripped(tmp_path: Path, gt_dir: str, lq_dir: str) -> None:
+    def prefix(folder: str) -> str:
+        return f"{folder}/" if folder else ""
+
+    gt = _write_store_zip(
+        tmp_path / "gt.zip",
+        {f"{prefix(gt_dir)}{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(2)},
+    )
+    lq = _write_store_zip(
+        tmp_path / "lq.zip",
+        {
+            f"{prefix(lq_dir)}{i:04d}.png": _encode_png(16, 16, seed=5 + i)
+            for i in range(2)
+        },
+    )
+    assert _pair_names(_paired_ds(gt, lq)) == [
+        ("0000.png", "0000.png"),
+        ("0001.png", "0001.png"),
+    ]
 
 
 def test_unstripped_names_win_when_they_pair(tmp_path: Path) -> None:

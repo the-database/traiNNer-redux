@@ -7,10 +7,10 @@ import numpy as np
 
 from traiNNer.utils import get_root_logger, scandir
 from traiNNer.utils.zip_util import (
-    is_role_wrapper,
     is_zip_archive,
     list_zip_members,
     make_zip_path,
+    role_wrappers_match,
     wrapper_prefixes,
 )
 
@@ -45,11 +45,12 @@ def select_wrapper_prefixes(
 
     ``score(prefix_a, prefix_b)`` returns ``(all_paired, pair_count)`` for names
     with those prefixes stripped. Unstripped names are kept whenever they pair
-    completely. Otherwise only wrapper folders of zip archives that name the
-    archive or its HR/LR role (``hr.zip`` holding ``hr/``, ``lr/``, ``gt/``,
-    ...) are candidates, and stripping is used only if it pairs more files.
-    Folders such as ``scene1/`` vs ``scene2/`` are never stripped, so archives
-    holding different folders still fail to pair.
+    completely. Otherwise wrapper folders of zip archives are stripped only
+    when the two wrapper paths differ in a single whole HR/LR role folder
+    (``hr/`` vs ``lr/``, ``ds/hr/`` vs ``ds/lr/``; see
+    :func:`role_wrappers_match`), and only if that pairs more files. Folders
+    such as ``scene1/`` vs ``scene2/`` are never stripped, so archives holding
+    different content still fail to pair.
 
     Returns the chosen ``(prefix_a, prefix_b)`` and a hint for error messages.
     """
@@ -59,19 +60,16 @@ def select_wrapper_prefixes(
         return best, ""
 
     options: list[list[str]] = []
-    blocked: list[str] = []
-    for side_names, root, side_is_zip in zip(names, roots, is_zip, strict=True):
-        side_options = [""]
-        if side_is_zip:
-            for prefix in wrapper_prefixes(side_names):
-                if is_role_wrapper(prefix, root):
-                    side_options.append(prefix)
-                else:
-                    blocked.append(f"'{prefix}' in {root}")
-        options.append(side_options)
+    for side_names, side_is_zip in zip(names, is_zip, strict=True):
+        options.append([""] + (wrapper_prefixes(side_names) if side_is_zip else []))
 
     candidates = sorted(
-        ((a, b) for a in options[0] for b in options[1] if a or b),
+        (
+            (a, b)
+            for a in options[0]
+            for b in options[1]
+            if (a or b) and role_wrappers_match(a, b)
+        ),
         key=lambda c: c[0].count("/") + c[1].count("/"),
     )
     for candidate in candidates:
@@ -80,7 +78,7 @@ def select_wrapper_prefixes(
             best, best_score = candidate, candidate_score
 
     if best != ("", ""):
-        get_root_logger().info(
+        get_root_logger().warning(
             "Stripped wrapper folder(s) to pair %s with %s: %r from %s, %r from %s.",
             roots[0],
             roots[1],
@@ -90,12 +88,20 @@ def select_wrapper_prefixes(
             roots[1],
         )
         return best, ""
+    blocked = [
+        f"'{side_options[-1]}' in {root}"
+        for side_options, root in zip(options, roots, strict=True)
+        if len(side_options) > 1
+    ]
     if blocked:
         return best, (
             "\nWrapper folder(s) "
             + ", ".join(blocked)
-            + " were not stripped, because only folders named like the archive or "
-            "an HR/LR role (hr, lr, gt, lq, x4, ...) are stripped automatically."
+            + " were not stripped, because wrapper folders are only stripped "
+            "automatically when the two sides differ in a single folder named "
+            "after an HR/LR role (hr/ vs lr/, ds/hr/ vs ds/lr/; role names are "
+            "hr, lr, gt, lq, x4, ...). Point both dataroots at matching folders "
+            "or rename the wrapper folders."
         )
     return best, ""
 
