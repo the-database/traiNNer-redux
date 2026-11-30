@@ -148,7 +148,9 @@ class MultiScaleGANLoss(GANLoss):
         """
         if isinstance(input, list):
             assert len(input) > 0
-            loss = torch.tensor(0, device=input[0].device)
+            # A float zero made on the device. torch.tensor(0) was int64, so the
+            # first += of a float loss raised, and it was a blocking host-to-device copy.
+            loss = torch.zeros((), device=input[0].device)
             for pred_i_wrapper in input:
                 pred_i = pred_i_wrapper
                 if isinstance(pred_i, list):

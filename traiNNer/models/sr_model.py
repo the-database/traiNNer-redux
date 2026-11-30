@@ -2,15 +2,16 @@ import os
 import shutil
 import warnings
 from collections import OrderedDict
+from contextlib import AbstractContextManager, nullcontext
 from os import path as osp
-from typing import Any
+from typing import Any, cast
 
 import cv2
 import torch
 from ema_pytorch import EMA
 from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
-from torch.nn.parallel import DistributedDataParallel
+from torch.nn.parallel import DataParallel, DistributedDataParallel
 from torch.nn.utils import clip_grads_with_norm_, get_total_norm
 from torch.optim.optimizer import Optimizer
 from torch.utils.data import DataLoader
@@ -23,6 +24,7 @@ from traiNNer.archs.arch_info import (
     ARCHS_UNSTABLE_WITH_COMPILE_AND_CHK,
     ARCHS_WITHOUT_FP16,
 )
+from traiNNer.archs.dis2_arch import DIS2
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.degradations import resize_pt
 from traiNNer.losses import build_loss
@@ -77,6 +79,8 @@ class SRModel(BaseModel):
         self.amp_dtype = torch.bfloat16 if self.opt.amp_bf16 else torch.float16
         self.use_compile = self.opt.use_compile
         self.cuda_graph_step: CudaGraphStep | None = None
+        # net_g's aux_loss_state that the current CUDA graph recordings were made with
+        self._graph_aux_state: Any = None
         # with use_cuda_graph on several GPUs, the step averages the gradients itself
         # (GradSync) so the collectives can be recorded with it; see grad_sync.py
         self.sync_grads_in_step = self.opt.dist and self.opt.use_cuda_graph
@@ -104,6 +108,12 @@ class SRModel(BaseModel):
                 self.opt.path.strict_load_g,
                 self.opt.path.param_key_g,
             )
+
+        # DIS2's eval forward re-fuses every block on each call, so fuse once for
+        # inference. Other reparameterized archs (SPANF3) already run fused
+        # convs in eval and are left as they were.
+        if not self.is_train and isinstance(self.net_g, DIS2):
+            self.net_g.switch_to_deploy()
 
         self.net_g = self.model_to_device(self.net_g, compile=self.opt.use_compile)
         if (
@@ -301,6 +311,7 @@ class SRModel(BaseModel):
         self.accum_iters = self.opt.datasets["train"].accum_iter
 
         self.adaptive_d = train_opt.adaptive_d
+        self.reuse_d_fake_forward = train_opt.reuse_d_fake_forward
         self.adaptive_d_ema_decay = train_opt.adaptive_d_ema_decay
         self.adaptive_d_threshold = train_opt.adaptive_d_threshold
         self.ema_decay = train_opt.ema_decay
@@ -443,6 +454,17 @@ class SRModel(BaseModel):
         # set up optimizers and schedulers
         self.setup_optimizers()
         self.setup_schedulers()
+
+        if self.reuse_d_fake_forward and (
+            self.net_d is None
+            or self.optimizer_d is None
+            or self.optimizer_g is None
+            or "l_g_gan" not in self.losses
+        ):
+            logger.warning(
+                "reuse_d_fake_forward is on but has no effect: it needs a "
+                "discriminator, optim_g, optim_d and a GAN loss."
+            )
 
         if self.opt.use_cuda_graph:
             reason = self._cuda_graph_unsupported_reason()
@@ -702,11 +724,40 @@ class SRModel(BaseModel):
             skipped,
         )
 
+    def set_current_iter(self, iter_: int) -> None:
+        super().set_current_iter(iter_)
+        bare = self.get_bare_model(self.net_g)
+        fn = getattr(bare, "set_current_iter", None)
+        if callable(fn):
+            fn(iter_)
+        # opt.is_train, not self.is_train, which a validation pass that raised
+        # can leave False
+        if (
+            self.opt.is_train
+            and isinstance(self.net_g, DataParallel)
+            and getattr(bare, "aux_loss_state", False)
+        ):
+            # DataParallel runs the forward on per-step replicas, so a loss the
+            # arch stores on itself during the forward never reaches the module
+            # that get_aux_losses() reads, and would be dropped silently. Checked
+            # per iteration rather than at setup, so a run resumed after the
+            # loss has annealed away is allowed.
+            raise ValueError(
+                f"network_g {type(bare).__name__} computes an auxiliary "
+                "training loss inside its forward, which is lost with several GPUs "
+                "under DataParallel (num_gpu > 1 without torchrun). Train with "
+                "torchrun (distributed training), on one GPU, or turn the auxiliary "
+                "loss off (flow_aux_weight: 0 for tfdatv2). A run resumed after the "
+                "loss has annealed away (flow_aux_anneal_iters) is allowed."
+            )
+
     def optimize_parameters(
         self, current_iter: int, current_accum_iter: int, apply_gradient: bool
     ) -> None:
         assert self.lq is not None
         assert self.gt is not None
+        if self.current_iter != current_iter:
+            self.set_current_iter(current_iter)
 
         n_samples = self.gt.shape[0]
 
@@ -718,8 +769,17 @@ class SRModel(BaseModel):
             return self._train_step(inp, apply_gradient)
 
         if self.cuda_graph_step is not None:
+            # The arch's own Python-side branches (whether its forward computes
+            # an auxiliary loss) are baked into a recording, so they're part of
+            # the key. Once they change, the old recordings are never replayed
+            # again; drop them so they don't hold their memory.
+            aux_state = getattr(self.get_bare_model(self.net_g), "aux_loss_state", None)
+            if aux_state != self._graph_aux_state:
+                if self._graph_aux_state is not None:
+                    self.cuda_graph_step.reset()
+                self._graph_aux_state = aux_state
             loss_dict, l_g_finite, self.output = self.cuda_graph_step(
-                apply_gradient, inputs, step
+                (apply_gradient, aux_state), inputs, step
             )
         else:
             loss_dict, l_g_finite, self.output = step(inputs)
@@ -728,12 +788,13 @@ class SRModel(BaseModel):
         if hasattr(self, "_feature_entropy") and self._feature_entropy is not None:
             loss_dict = {
                 **loss_dict,
-                "entropy": torch.tensor(self._feature_entropy, device=self.device),
+                "entropy": torch.full((), self._feature_entropy, device=self.device),
             }
         if self._eco_enabled:
             loss_dict = {
                 **loss_dict,
-                "eco_alpha": torch.tensor(self._eco_alpha, device=self.device),
+                # torch.full fills on the device; torch.tensor would be a blocking copy.
+                "eco_alpha": torch.full((), self._eco_alpha, device=self.device),
             }
 
         # Leave skipped values out of the logged averages: a microbatch's losses
@@ -778,10 +839,25 @@ class SRModel(BaseModel):
 
         skip_d_update = False
 
+        # With reuse_d_fake_forward, the generator's GAN loss runs D on a detached copy
+        # of the output with D's parameters trainable, and D's update reuses that
+        # forward for its fake term. The generator then gets its GAN gradient through
+        # the copy (see the backward below).
+        reuse_fake = (
+            self.reuse_d_fake_forward
+            and self.net_d is not None
+            and self.optimizer_d is not None
+            and self.optimizer_g is not None
+            and "l_g_gan" in self.losses
+        )
+        d_fake_in: Tensor | None = None
+        d_fake_pred: Tensor | None = None
+        l_g_gan_term: Tensor | None = None
+
         # optimize net_d
         if self.net_d is not None:
             for p in self.net_d.parameters():
-                p.requires_grad = False
+                p.requires_grad = reuse_fake
 
         loss_dict: dict[str, Tensor | float] = OrderedDict()
         l_g_finite: Tensor | None = None
@@ -801,6 +877,8 @@ class SRModel(BaseModel):
 
                 assert isinstance(output, Tensor)
                 l_g_total = torch.zeros((), device=output.device)
+                # the losses other than the reused GAN term, for the backward below
+                l_g_rest = torch.zeros((), device=output.device) if reuse_fake else None
 
                 lq_target = None
 
@@ -824,7 +902,12 @@ class SRModel(BaseModel):
 
                     if label == "l_g_gan":
                         assert self.net_d is not None
-                        fake_g_pred = self.net_d(output)
+                        if reuse_fake:
+                            d_fake_in = output.detach().requires_grad_(True)
+                            d_fake_pred = self.net_d(d_fake_in)
+                            fake_g_pred = d_fake_pred
+                        else:
+                            fake_g_pred = self.net_d(output)
                         l_g_loss = loss(fake_g_pred, True, is_disc=False)
 
                         if self.adaptive_d:
@@ -863,11 +946,35 @@ class SRModel(BaseModel):
                             if isinstance(loss_val, Tensor) or loss_val > 0:
                                 weighted_loss_val = loss_val * abs(loss.loss_weight)
                                 l_g_total += weighted_loss_val
+                                if l_g_rest is not None:
+                                    l_g_rest += weighted_loss_val
                                 loss_dict[f"{label}_{sublabel}"] = weighted_loss_val
                     else:
                         weighted_l_g_loss = l_g_loss * abs(loss.loss_weight)
                         l_g_total += weighted_l_g_loss
+                        if l_g_rest is not None:
+                            if label == "l_g_gan":
+                                l_g_gan_term = weighted_l_g_loss
+                            else:
+                                l_g_rest += weighted_l_g_loss
                         loss_dict[label] = weighted_l_g_loss
+
+                # Auxiliary losses exposed by the generator itself (e.g. TFDAT
+                # optical flow supervision). The arch computes and weights them
+                # during its forward pass; anything it returns here is already
+                # weighted and annealed.
+                get_aux_losses = getattr(
+                    self.get_bare_model(self.net_g), "get_aux_losses", None
+                )
+                if callable(get_aux_losses):
+                    aux_arg = (
+                        None if self.cuda_graph_step is not None else self.current_iter
+                    )
+                    aux_losses = get_aux_losses(aux_arg)
+                    if isinstance(aux_losses, dict):
+                        for aux_label, aux_loss in aux_losses.items():
+                            l_g_total += aux_loss
+                            loss_dict[aux_label] = aux_loss
 
                 # A non-finite loss makes the grads non-finite, and the GradScaler then
                 # skips the optimizer step on the GPU. check_nonfinite_losses()
@@ -883,7 +990,40 @@ class SRModel(BaseModel):
                 # add total generator loss for tensorboard tracking
                 loss_dict["l_g_total"] = l_g_total
 
-                self.scaler_g.scale(l_g_backward).backward()
+                # D's parameters are trainable here, so the plain backward would
+                # give them gradients from the generator's loss
+                assert not reuse_fake or l_g_gan_term is not None, (
+                    "reuse_d_fake_forward needs l_g_gan to return a tensor"
+                )
+                if l_g_gan_term is not None:
+                    assert d_fake_in is not None and l_g_rest is not None
+                    # The same gradients as backward() of the guarded total, in two
+                    # parts. autograd.grad takes the GAN term only down to the
+                    # detached copy, so D's parameters get no gradient from it, and
+                    # keeps the D graph for D's fake term. The backward below then
+                    # feeds that gradient into output, together with the other
+                    # losses, and frees the generator's graph as usual.
+                    guard = (
+                        torch.where(l_g_finite, 1.0, float("nan")) / self.accum_iters
+                    )
+                    (grad_fake,) = torch.autograd.grad(
+                        self.scaler_g.scale(l_g_gan_term * guard),
+                        d_fake_in,
+                        retain_graph=True,
+                    )
+                    # D's fake-term backward would otherwise store an output-sized
+                    # gradient on the copy that nothing reads
+                    d_fake_in.requires_grad_(False)
+                    # hand grad_fake to output directly, with the other losses
+                    roots: list[Tensor] = [output]
+                    root_grads: list[Tensor | None] = [grad_fake]
+                    scaled_rest = self.scaler_g.scale(l_g_rest * guard)
+                    if scaled_rest.requires_grad:
+                        roots.append(scaled_rest)
+                        root_grads.append(None)
+                    torch.autograd.backward(roots, root_grads)
+                else:
+                    self.scaler_g.scale(l_g_backward).backward()
 
                 if apply_gradient:
                     if self.grad_sync is not None:
@@ -940,8 +1080,13 @@ class SRModel(BaseModel):
                 l_d_real = cri_gan(real_d_pred, True, is_disc=True)
                 loss_dict["l_d_real"] = l_d_real
                 loss_dict["out_d_real"] = torch.mean(real_d_pred.detach())
-                # fake
-                fake_d_pred = self.net_d(output.detach())
+                # fake: the same values and D weights as the generator's GAN loss saw,
+                # since optimizer_d hasn't stepped since then
+                fake_d_pred = (
+                    d_fake_pred
+                    if d_fake_pred is not None
+                    else self.net_d(output.detach())
+                )
                 l_d_fake = cri_gan(fake_d_pred, False, is_disc=True)
                 loss_dict["l_d_fake"] = l_d_fake
                 loss_dict["out_d_fake"] = torch.mean(fake_d_pred.detach())
@@ -1051,6 +1196,34 @@ class SRModel(BaseModel):
         out_final = output / weight_map.clamp(min=1e-6)
         return out_final[:, :, : h * scale, : w * scale]
 
+    def _inference_net(self) -> nn.Module:
+        """The network test() runs: the EMA model if there is one, without a
+        DDP or DataParallel wrapper."""
+        net = self.net_g_ema if self.net_g_ema is not None else self.net_g
+        # Validation runs on rank 0 only, so it must not go through the DDP
+        # wrapper, whose forward syncs buffers with the other ranks.
+        # DataParallel would build new replicas on every forward, so DIS2 would
+        # fuse on each replica and never reuse the cache of the bare module;
+        # validation images are batch 1 and only reach one GPU anyway.
+        if isinstance(net, DataParallel | DistributedDataParallel):
+            net = net.module
+        return net
+
+    def _inference_cache(self, net: nn.Module) -> AbstractContextManager[Any]:
+        """The arch's ``cache_rep_params`` context (DIS2) for a stretch in which the
+        weights don't change: one test() call (every tile reuses the fused kernels)
+        or a whole validation pass (every image does).
+        Compiled models are left alone, since the cache is Python-side state."""
+        inner: object = net.ema_model if isinstance(net, EMA) else net
+        if isinstance(inner, DataParallel | DistributedDataParallel):
+            inner = inner.module
+        if isinstance(inner, torch._dynamo.OptimizedModule):  # noqa: SLF001
+            return nullcontext()
+        cache = getattr(inner, "cache_rep_params", None)
+        if callable(cache):
+            return cast(AbstractContextManager[Any], cache())
+        return nullcontext()
+
     def test(self) -> None:
         with torch.autocast(
             device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp
@@ -1065,15 +1238,11 @@ class SRModel(BaseModel):
                 self.lq, self.opt.input_pixel_format
             )  # lq: input_pixel_format
 
-            net = self.net_g_ema if self.net_g_ema is not None else self.net_g
-            # Validation runs on rank 0 only, so it must not go through the DDP
-            # wrapper, whose forward syncs buffers with the other ranks.
-            if isinstance(net, DistributedDataParallel):
-                net = net.module
+            net = self._inference_net()
             net.eval()
 
             assert self.opt.val is not None
-            with torch.inference_mode():
+            with torch.inference_mode(), self._inference_cache(net):
                 if self.opt.val.tile_size > 0:
                     tmp_out = self.infer_tiled(net, lq)
                 else:
@@ -1106,6 +1275,21 @@ class SRModel(BaseModel):
             )
 
     def nondist_validation(
+        self,
+        dataloader: DataLoader,
+        current_iter: int,
+        tb_logger: SummaryWriter | None,
+        save_img: bool,
+        multi_val_datasets: bool,
+    ) -> None:
+        # The weights don't change during a validation pass, so DIS2 fuses its
+        # blocks once for every image instead of once per test() call.
+        with self._inference_cache(self._inference_net()):
+            self._nondist_validation(
+                dataloader, current_iter, tb_logger, save_img, multi_val_datasets
+            )
+
+    def _nondist_validation(
         self,
         dataloader: DataLoader,
         current_iter: int,

@@ -13,11 +13,15 @@ from traiNNer.utils.registry import LOSS_REGISTRY
 
 
 def alt_layers_names(layers: dict[str, float]) -> dict[str, float]:
+    """Accept both VGG layer spellings, ``conv3_2`` and the older ``conv_3_2``.
+
+    Names already in ``conv3_2`` form used to be dropped, which left the default
+    ``layer_weights`` empty and the loss always 0.
+    """
     new_layers = {}
     for k, v in layers.items():
-        if "_" in k[:5]:
-            new_k = k[:5].replace("_", "") + k[5:]
-            new_layers[new_k] = v
+        new_k = k[:5].replace("_", "") + k[5:] if "_" in k[:5] else k
+        new_layers[new_k] = v
     return new_layers
 
 
@@ -89,18 +93,20 @@ class ContextualLoss(nn.Module):
             self.calculate_loss = self.calculate_cx_loss
 
     def forward(self, images: Tensor, gt: Tensor) -> Tensor:
-        device = images.device
+        # In fp16 the loss accumulates in half precision and the bmm-based L2
+        # distance (|a|^2 + |b|^2 - 2ab) cancels badly, so keep it all in fp32.
+        with torch.autocast(device_type=images.device.type, enabled=False):
+            return self._forward(images.float(), gt.float())
 
+    def _forward(self, images: Tensor, gt: Tensor) -> Tensor:
         if hasattr(self, "vgg_model"):
             assert images.shape[1] == 3 and gt.shape[1] == 3, (
                 "VGG model takes 3 channel images."
             )
 
-            loss = torch.tensor(0, device=images.device)
+            loss = images.new_zeros(())
             vgg_images = self.vgg_model(images)
-            vgg_images = {k: v.clone().to(device) for k, v in vgg_images.items()}
             vgg_gt = self.vgg_model(gt)
-            vgg_gt = {k: v.to(device) for k, v in vgg_gt.items()}
 
             for key in self.layer_weights:
                 if self.crop_quarter:
@@ -142,15 +148,10 @@ class ContextualLoss(nn.Module):
         tensor = tensor.view(n, c, s)
         device = tensor.device
         if indices is None:
-            indices = torch.randperm(s)[:num].contiguous().type_as(tensor).long()
-
-            indices = indices.clamp(
-                indices.min(),
-                tensor.shape[-1] - 1,  # type: ignore
-            )
-            assert indices is not None
+            indices = torch.randperm(s, device=device)[:num]
             indices = indices.view(1, 1, -1).expand(n, c, -1)
-        indices = indices.to(device)
+        elif indices.device != device:
+            indices = indices.to(device)
 
         res = torch.gather(tensor, index=indices, dim=-1)
         return res, indices
@@ -221,21 +222,9 @@ class ContextualLoss(nn.Module):
 
         square_i = torch.sum(ivecs * ivecs, dim=1, keepdim=False)
         square_t = torch.sum(tvecs * tvecs, dim=1, keepdim=False)
-        # raw_distance
-        raw_distance = []
-        for i in range(n):
-            ivec, tvec, s_i, s_t = (
-                ivecs[i, ...],
-                tvecs[i, ...],
-                square_i[i, ...],
-                square_t[i, ...],
-            )
-            # matrix multiplication
-            ab = ivec.permute(1, 0) @ tvec
-            dist = s_i.view(-1, 1) + s_t.view(1, -1) - 2 * ab
-            raw_distance.append(dist.view(1, h, w, h * w))
-        raw_distance = torch.cat(raw_distance, dim=0)
-        raw_distance = torch.clamp(raw_distance, 0.0)
+        ab = torch.bmm(ivecs.transpose(1, 2), tvecs)
+        dist = square_i.unsqueeze(2) + square_t.unsqueeze(1) - 2 * ab
+        raw_distance = dist.view(n, h, w, h * w).clamp(min=0.0)
         return raw_distance
 
     @staticmethod
