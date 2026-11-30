@@ -314,6 +314,19 @@ class CudaGraphStep:
         graph.replay()
         return outputs
 
+    def reset(self) -> None:
+        """Drop the recorded graphs, for when the step changed for good and they
+        won't be replayed again. Later calls warm up and record anew."""
+        if not self._graphs and not self._inputs:
+            return
+        torch.cuda.synchronize()
+        self._graphs.clear()
+        self._inputs.clear()
+        self._calls.clear()
+        self._pool = None
+        gc.collect()
+        torch.cuda.empty_cache()
+
     def close(self) -> None:
         """Release the recorded graphs. NCCL can't shut down while a graph holds
         collectives recorded from it: destroy_process_group() waits forever."""

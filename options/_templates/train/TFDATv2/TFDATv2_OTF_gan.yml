@@ -3,7 +3,7 @@
 # General Settings
 # https://trainner-redux.readthedocs.io/en/latest/config_reference.html#top-level-options
 #########################################################################################
-name: 4x_TFDAT_OTF_finetune
+name: 4x_TFDATv2_OTF_finetune
 scale: 4  # 1, 2, 4
 use_amp: true  # Speed up training and reduce VRAM usage. NVIDIA only.
 amp_bf16: false  # Use bf16 instead of fp16 for AMP, RTX 3000 series or newer only. Only recommended if fp16 doesn't work.
@@ -122,7 +122,10 @@ datasets:
 #####################################################################
 # Generator model settings
 network_g:
-  type: tfdat
+  type: tfdatv2
+  flow_aux_weight: 0.1  # auxiliary optical-flow supervision weight (annealed to 0 over flow_aux_anneal_iters); set 0 to disable.
+  flow_aux_smooth_weight: 0.1
+  flow_aux_anneal_iters: 100000
 
 # Discriminator model settings
 network_d:

@@ -57,6 +57,16 @@ class RealESRGANModel(SRModel):
         if self.opt.thicklines_prob > 0:
             self.thicklines = ThickLines().cuda()
 
+        self._usm_sharpeners: dict[int, USMSharp] = {}
+        if self.opt.lq_usm:
+            r_lo, r_hi = self.opt.lq_usm_radius_range
+            for r in range(int(r_lo), int(r_hi) + 1):
+                self._usm_sharpeners[r] = USMSharp(r).to(
+                    self.device,
+                    memory_format=self.memory_format,
+                    non_blocking=True,
+                )  # pyright: ignore[reportCallIssue] # https://github.com/pytorch/pytorch/issues/131765
+
         self.otf_debug = opt.high_order_degradations_debug
         self.otf_debug_limit = opt.high_order_degradations_debug_limit
 
@@ -89,19 +99,14 @@ class RealESRGANModel(SRModel):
             self.queue_gt = torch.zeros(self.queue_size, c, h, w).cuda()
             self.queue_ptr = 0
         if self.queue_ptr == self.queue_size:  # the pool is full
-            # do dequeue and enqueue
-            # shuffle
+            # Sample b random slots in place without copying the entire pool.
             assert self.queue_lr is not None
             assert self.queue_gt is not None
-            idx = torch.randperm(self.queue_size, device=self.queue_lr.device)
-            self.queue_lr = self.queue_lr[idx]
-            self.queue_gt = self.queue_gt[idx]
-            # get first b samples
-            lq_dequeue = self.queue_lr[0:b, :, :, :].clone()
-            gt_dequeue = self.queue_gt[0:b, :, :, :].clone()
-            # update the queue
-            self.queue_lr[0:b, :, :, :] = self.lq.clone()
-            self.queue_gt[0:b, :, :, :] = self.gt.clone()
+            idx = torch.randperm(self.queue_size, device=self.queue_lr.device)[:b]
+            lq_dequeue = self.queue_lr[idx]
+            gt_dequeue = self.queue_gt[idx]
+            self.queue_lr[idx] = self.lq
+            self.queue_gt[idx] = self.gt
 
             self.lq = lq_dequeue
             self.gt = gt_dequeue
@@ -110,12 +115,8 @@ class RealESRGANModel(SRModel):
             assert self.queue_gt is not None
 
             # only do enqueue
-            self.queue_lr[self.queue_ptr : self.queue_ptr + b, :, :, :] = (
-                self.lq.clone()
-            )
-            self.queue_gt[self.queue_ptr : self.queue_ptr + b, :, :, :] = (
-                self.gt.clone()
-            )
+            self.queue_lr[self.queue_ptr : self.queue_ptr + b, :, :, :] = self.lq
+            self.queue_gt[self.queue_ptr : self.queue_ptr + b, :, :, :] = self.gt
             self.queue_ptr = self.queue_ptr + b
 
     @torch.no_grad()
@@ -154,16 +155,12 @@ class RealESRGANModel(SRModel):
 
                 # ----------------------- The first degradation process ----------------------- #
                 if self.opt.lq_usm:
-                    usm_sharpener = USMSharp(
+                    radius = int(
                         RNG.get_rng().integers(
                             *self.opt.lq_usm_radius_range, dtype=int, endpoint=True
                         )
-                    ).to(
-                        self.device,
-                        memory_format=self.memory_format,
-                        non_blocking=True,
-                    )  # pyright: ignore[reportCallIssue] # https://github.com/pytorch/pytorch/issues/131765
-                    out = usm_sharpener(self.gt)
+                    )
+                    out = self._usm_sharpeners[radius](self.gt)
                 else:
                     out = self.gt
 
