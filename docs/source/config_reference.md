@@ -427,6 +427,11 @@
   Type: bool
 
 
+### reuse_d_fake_forward
+
+  Whether the discriminator's update reuses the discriminator forward on the generator output from the generator's GAN loss, instead of running it again. Saves one of the three discriminator forwards per iteration: about 6-8% faster on light generators, but peak VRAM rises by about 3-10%, because the discriminator's graph on the generator output is kept through the generator's backward and step. The generator's gradients are the same. The discriminator's differ only because its spectral norm runs one power iteration fewer per iteration (and a discriminator with batch norm or dropout sees one forward fewer). That difference is small for dunet, but for discriminators using the older spectral norm (patchgandiscriminatorsn, multiscalepatchgandiscriminatorsn, metagan2, metagan3) the first iterations of a run from scratch differ noticeably until the power iteration warms up. Has no effect without a GAN loss and both optimizers.
+
+  Type: bool
 ### optim_g
 
   The optimizer to use for the generator model.

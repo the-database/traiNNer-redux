@@ -11,31 +11,20 @@ class SobelEdgeLoss(nn.Module):
         super().__init__()
         self.loss_weight = loss_weight
 
-        self.sobel_x = nn.Buffer(
-            torch.tensor(
-                [[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32
-            ).view(1, 1, 3, 3)
-            / 4.0
-        )
-        self.sobel_y = nn.Buffer(
-            torch.tensor(
-                [[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32
-            ).view(1, 1, 3, 3)
-            / 4.0
-        )
+        sobel_x = torch.tensor(
+            [[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32
+        ).view(1, 1, 3, 3)
+        sobel_y = torch.tensor(
+            [[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32
+        ).view(1, 1, 3, 3)
+        # Both kernels in one (2, 1, 3, 3) weight: one conv yields [gx, gy].
+        self.sobel_xy = nn.Buffer(torch.cat([sobel_x, sobel_y]) / 4.0)
 
     def forward(self, pred: Tensor, gt: Tensor) -> Tensor:
-        pred_luma = 0.299 * pred[:, 0:1] + 0.587 * pred[:, 1:2] + 0.114 * pred[:, 2:3]
-        gt_luma = 0.299 * gt[:, 0:1] + 0.587 * gt[:, 1:2] + 0.114 * gt[:, 2:3]
-
-        pred_gx = F.conv2d(pred_luma, self.sobel_x, padding=1)
-        pred_gy = F.conv2d(pred_luma, self.sobel_y, padding=1)
-        gt_gx = F.conv2d(gt_luma, self.sobel_x, padding=1)
-        gt_gy = F.conv2d(gt_luma, self.sobel_y, padding=1)
-
-        pred_grad = torch.cat([pred_gx, pred_gy], dim=1)
-        gt_grad = torch.cat([gt_gx, gt_gy], dim=1)
-
-        loss = F.mse_loss(pred_grad, gt_grad)
-
-        return loss
+        # Luma, the zero-padded conv and the subtraction are all linear, so the
+        # gradient of the residual equals the difference of the gradients.
+        d = pred - gt
+        d_luma = 0.299 * d[:, 0:1] + 0.587 * d[:, 1:2] + 0.114 * d[:, 2:3]
+        grad = F.conv2d(d_luma, self.sobel_xy, padding=1)
+        # reduce in fp32, as F.mse_loss does under autocast
+        return grad.float().square().mean()
