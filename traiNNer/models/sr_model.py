@@ -2,15 +2,16 @@ import os
 import shutil
 import warnings
 from collections import OrderedDict
+from contextlib import AbstractContextManager, nullcontext
 from os import path as osp
-from typing import Any
+from typing import Any, cast
 
 import cv2
 import torch
 from ema_pytorch import EMA
 from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
-from torch.nn.parallel import DistributedDataParallel
+from torch.nn.parallel import DataParallel, DistributedDataParallel
 from torch.nn.utils import clip_grads_with_norm_, get_total_norm
 from torch.optim.optimizer import Optimizer
 from torch.utils.data import DataLoader
@@ -23,6 +24,7 @@ from traiNNer.archs.arch_info import (
     ARCHS_UNSTABLE_WITH_COMPILE_AND_CHK,
     ARCHS_WITHOUT_FP16,
 )
+from traiNNer.archs.dis2_arch import DIS2
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.degradations import resize_pt
 from traiNNer.losses import build_loss
@@ -77,6 +79,8 @@ class SRModel(BaseModel):
         self.amp_dtype = torch.bfloat16 if self.opt.amp_bf16 else torch.float16
         self.use_compile = self.opt.use_compile
         self.cuda_graph_step: CudaGraphStep | None = None
+        # net_g's aux_loss_state that the current CUDA graph recordings were made with
+        self._graph_aux_state: Any = None
         # with use_cuda_graph on several GPUs, the step averages the gradients itself
         # (GradSync) so the collectives can be recorded with it; see grad_sync.py
         self.sync_grads_in_step = self.opt.dist and self.opt.use_cuda_graph
@@ -105,7 +109,28 @@ class SRModel(BaseModel):
                 self.opt.path.param_key_g,
             )
 
+        # DIS2's eval forward re-fuses every block on each call, so fuse once for
+        # inference. Other reparameterized archs (SPANF3) already run fused
+        # convs in eval and are left as they were.
+        if not self.is_train and isinstance(self.net_g, DIS2):
+            self.net_g.switch_to_deploy()
+
         self.net_g = self.model_to_device(self.net_g, compile=self.opt.use_compile)
+        if (
+            self.is_train
+            and isinstance(self.net_g, DataParallel)
+            and getattr(self.get_bare_model(self.net_g), "has_aux_losses", False)
+        ):
+            # DataParallel runs the forward on per-step replicas, so a loss the
+            # arch stores on itself during the forward never reaches the module
+            # that get_aux_losses() reads, and would be dropped silently.
+            raise ValueError(
+                f"network_g {opt.network_g['type']} computes an auxiliary training "
+                "loss inside its forward, which is lost with several GPUs under "
+                "DataParallel (num_gpu > 1 without torchrun). Train with torchrun "
+                "(distributed training), on one GPU, or turn the auxiliary loss "
+                "off (flow_aux_weight: 0 for tfdatv2)."
+            )
         if (
             self.opt.use_compile
             and opt.network_g["type"].lower() in ARCHS_UNSTABLE_WITH_COMPILE_AND_CHK
@@ -703,11 +728,19 @@ class SRModel(BaseModel):
             skipped,
         )
 
+    def set_current_iter(self, iter_: int) -> None:
+        super().set_current_iter(iter_)
+        fn = getattr(self.get_bare_model(self.net_g), "set_current_iter", None)
+        if callable(fn):
+            fn(iter_)
+
     def optimize_parameters(
         self, current_iter: int, current_accum_iter: int, apply_gradient: bool
     ) -> None:
         assert self.lq is not None
         assert self.gt is not None
+        if self.current_iter != current_iter:
+            self.set_current_iter(current_iter)
 
         n_samples = self.gt.shape[0]
 
@@ -719,8 +752,17 @@ class SRModel(BaseModel):
             return self._train_step(inp, apply_gradient)
 
         if self.cuda_graph_step is not None:
+            # The arch's own Python-side branches (whether its forward computes
+            # an auxiliary loss) are baked into a recording, so they're part of
+            # the key. Once they change, the old recordings are never replayed
+            # again; drop them so they don't hold their memory.
+            aux_state = getattr(self.get_bare_model(self.net_g), "aux_loss_state", None)
+            if aux_state != self._graph_aux_state:
+                if self._graph_aux_state is not None:
+                    self.cuda_graph_step.reset()
+                self._graph_aux_state = aux_state
             loss_dict, l_g_finite, self.output = self.cuda_graph_step(
-                apply_gradient, inputs, step
+                (apply_gradient, aux_state), inputs, step
             )
         else:
             loss_dict, l_g_finite, self.output = step(inputs)
@@ -899,6 +941,23 @@ class SRModel(BaseModel):
                             else:
                                 l_g_rest += weighted_l_g_loss
                         loss_dict[label] = weighted_l_g_loss
+
+                # Auxiliary losses exposed by the generator itself (e.g. TFDAT
+                # optical flow supervision). The arch computes and weights them
+                # during its forward pass; anything it returns here is already
+                # weighted and annealed.
+                get_aux_losses = getattr(
+                    self.get_bare_model(self.net_g), "get_aux_losses", None
+                )
+                if callable(get_aux_losses):
+                    aux_arg = (
+                        None if self.cuda_graph_step is not None else self.current_iter
+                    )
+                    aux_losses = get_aux_losses(aux_arg)
+                    if isinstance(aux_losses, dict):
+                        for aux_label, aux_loss in aux_losses.items():
+                            l_g_total += aux_loss
+                            loss_dict[aux_label] = aux_loss
 
                 # A non-finite loss makes the grads non-finite, and the GradScaler then
                 # skips the optimizer step on the GPU. check_nonfinite_losses()
@@ -1111,6 +1170,20 @@ class SRModel(BaseModel):
         out_final = output / weight_map.clamp(min=1e-6)
         return out_final[:, :, : h * scale, : w * scale]
 
+    def _inference_cache(self, net: nn.Module) -> AbstractContextManager[Any]:
+        """The arch's ``cache_rep_params`` context (DIS2) for one test() call, during
+        which the weights don't change: every tile then reuses the fused kernels.
+        Compiled models are left alone, since the cache is Python-side state."""
+        inner: object = net.ema_model if isinstance(net, EMA) else net
+        if isinstance(inner, DataParallel | DistributedDataParallel):
+            inner = inner.module
+        if isinstance(inner, torch._dynamo.OptimizedModule):  # noqa: SLF001
+            return nullcontext()
+        cache = getattr(inner, "cache_rep_params", None)
+        if callable(cache):
+            return cast(AbstractContextManager[Any], cache())
+        return nullcontext()
+
     def test(self) -> None:
         with torch.autocast(
             device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp
@@ -1133,7 +1206,7 @@ class SRModel(BaseModel):
             net.eval()
 
             assert self.opt.val is not None
-            with torch.inference_mode():
+            with torch.inference_mode(), self._inference_cache(net):
                 if self.opt.val.tile_size > 0:
                     tmp_out = self.infer_tiled(net, lq)
                 else:

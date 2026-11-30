@@ -3,11 +3,11 @@
 # General Settings
 # https://trainner-redux.readthedocs.io/en/latest/config_reference.html#top-level-options
 #########################################################################################
-name: 4x_TFDAT
-scale: 4  # 1, 2, 4
+name: 4x_DIS2_Fast
+scale: 4  # 1, 2, 3, 4
 use_amp: true  # Speed up training and reduce VRAM usage. NVIDIA only.
 amp_bf16: false  # Use bf16 instead of fp16 for AMP, RTX 3000 series or newer only. Only recommended if fp16 doesn't work.
-use_channels_last: false  # Enable channels last memory format while using AMP. Reduces VRAM and speeds up training for most architectures, but some architectures are slower with channels last.
+use_channels_last: true  # Enable channels last memory format while using AMP. Reduces VRAM and speeds up training for most architectures, but some architectures are slower with channels last.
 fast_matmul: false  # Trade precision for performance.
 use_cuda_graph: false  # Record the training step as a CUDA graph and replay it. Often much faster for small archs or batches, with only seconds of startup, but uses somewhat more VRAM. Needs Adam or AdamW and a fixed lq_size; several GPUs need torchrun.
 use_compile: false  # Enable torch.compile for generator. Takes time on startup to compile the model, but can speed up training after the model is compiled.
@@ -24,7 +24,7 @@ datasets:
   # Settings for the training dataset.
   train:
     name: Train Dataset
-    type: pairedvideodataset
+    type: pairedimagedataset
     # Path to the HR (high res) images in your training dataset. Specify one or multiple folders, separated by commas.
     dataroot_gt: [
       datasets/train/dataset1/hr,
@@ -35,7 +35,6 @@ datasets:
       datasets/train/dataset1/lr,
       datasets/train/dataset1/lr2
     ]
-    clip_size: 5
     # meta_info: data/meta_info/dataset1.txt
 
 
@@ -50,7 +49,7 @@ datasets:
   # be ignored if val_enabled is false in the Validation section below.
   val:
     name: Val Dataset
-    type: pairedvideodataset
+    type: pairedimagedataset
     dataroot_gt: [
       datasets/val/dataset1/hr,
       datasets/val/dataset1/hr2,
@@ -59,7 +58,6 @@ datasets:
       datasets/val/dataset1/lr,
       datasets/val/dataset1/lr2
     ]
-    clip_size: 5
 
 #####################################################################
 # Network Settings
@@ -67,7 +65,10 @@ datasets:
 #####################################################################
 # Generator model settings
 network_g:
-  type: tfdat
+  type: dis2_fast
+  num_features: 32  # width c; glsl pass count scales with ceil(c/4) per layer.
+  num_convs: 10  # body depth (rf = 2*(num_convs+2)+1 lr pixels); best quality-per-cost knob.
+  depth_multiplier: 4.0  # training-only 1x1->3x3 rep branch expansion; free at inference.
 
 # Discriminator model settings
 network_d:
@@ -196,5 +197,5 @@ val:
 logger:
   print_freq: 100
   save_checkpoint_freq: 1000
-  save_checkpoint_format: pth
+  save_checkpoint_format: safetensors
   use_tb_logger: true
