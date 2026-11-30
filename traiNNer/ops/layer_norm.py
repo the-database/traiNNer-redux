@@ -259,7 +259,8 @@ def use_torch_layer_norm(net: nn.Module) -> int:
     training that continues without a CUDA graph. Returns how many were switched."""
     n = 0
     for m in net.modules():
+        module: nn.Module = m  # not narrowed to TritonLayerNorm by the check below
         if type(m) is TritonLayerNorm:
-            m.__class__ = nn.LayerNorm
+            module.__class__ = nn.LayerNorm
             n += 1
     return n
