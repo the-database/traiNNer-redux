@@ -473,7 +473,8 @@ class SRModel(BaseModel):
                 self.cuda_graph_step = CudaGraphStep(
                     self.optimizers,
                     [self.scaler_g, self.scaler_d],
-                    auto_trial=AutoTrial() if auto else None,
+                    auto_trial=AutoTrial(period=self.accum_iters) if auto else None,
+                    on_graph=self._apply_graph_only_setup,
                     on_eager=self._undo_graph_only_setup,
                 )
                 logger.info(
@@ -483,26 +484,18 @@ class SRModel(BaseModel):
                 if auto:
                     assert self.cuda_graph_step.auto_trial is not None
                     logger.info(
-                        "CUDA graph (auto): the next %d steps run eagerly and are "
-                        "timed against as many replays.",
+                        "CUDA graph (auto): after warmup, %d eager steps are timed "
+                        "against as many replays, and the faster one is kept.",
                         self.cuda_graph_step.auto_trial.steps,
                     )
+                else:
+                    # with auto, once the eager steps are timed
+                    self._apply_graph_only_setup()
                 if self.grad_sync is not None:
                     logger.info(
                         "CUDA graph: gradients are averaged across %d GPUs inside the recorded step.",
                         self.grad_sync.world_size,
                     )
-                # With the launches recorded once, LayerNorm's Triton kernels pay off;
-                # torch.compile fuses LayerNorm itself.
-                if not self.use_compile:
-                    from traiNNer.ops.layer_norm import use_triton_layer_norm
-
-                    n_ln = use_triton_layer_norm(self.get_bare_model(self.net_g))
-                    if n_ln:
-                        logger.info(
-                            "CUDA graph: %d LayerNorm layers run on Triton kernels.",
-                            n_ln,
-                        )
             else:
                 logger.warning("use_cuda_graph is ignored: %s.", reason)
                 if self.grad_sync is not None:
@@ -519,17 +512,37 @@ class SRModel(BaseModel):
         if self.cuda_graph_step is not None:
             self.cuda_graph_step.close()
 
+    def _apply_graph_only_setup(self) -> bool:
+        """With the launches recorded once, LayerNorm's Triton kernels pay off;
+        torch.compile fuses LayerNorm itself. Returns whether anything changed."""
+        if self.use_compile:
+            return False
+        from traiNNer.ops.layer_norm import use_triton_layer_norm
+
+        n_ln = use_triton_layer_norm(self.get_bare_model(self.net_g))
+        if n_ln:
+            get_root_logger().info(
+                "CUDA graph: %d LayerNorm layers run on Triton kernels.", n_ln
+            )
+        return n_ln > 0
+
     def _undo_graph_only_setup(self) -> None:
-        """use_cuda_graph: auto kept eager. Triton LayerNorm only pays off in a
-        graph (its launches are slower), so switch it back."""
+        """Training continues without the graph (auto kept eager, or recording
+        failed). Triton LayerNorm is slower to launch eagerly, so switch it back."""
         from traiNNer.ops.layer_norm import use_torch_layer_norm
 
         n_ln = use_torch_layer_norm(self.get_bare_model(self.net_g))
         if n_ln:
             get_root_logger().info(
-                "CUDA graph (auto): %d LayerNorm layers are back on PyTorch's kernels.",
+                "CUDA graph: %d LayerNorm layers are back on PyTorch's kernels.",
                 n_ln,
             )
+
+    @property
+    def _graph_step_active(self) -> bool:
+        """The step may be recorded. False once training continues without the
+        graph, which then runs as with use_cuda_graph: false."""
+        return self.cuda_graph_step is not None and self.cuda_graph_step.enabled
 
     def _cuda_graph_unsupported_reason(self) -> str | None:
         if self.device.type != "cuda":
@@ -854,7 +867,7 @@ class SRModel(BaseModel):
         real_hr = inputs.get("real_hr")
         # replaying a CUDA graph needs the gradient tensors to stay allocated, and
         # GradSync keeps them as views into its flat buffers
-        set_to_none = self.cuda_graph_step is None and self.grad_sync is None
+        set_to_none = not self._graph_step_active and self.grad_sync is None
         if self.grad_sync is not None:
             self.grad_sync.sync_buffers(self.get_bare_model(self.net_g))
             if self.net_d is not None:
@@ -990,9 +1003,7 @@ class SRModel(BaseModel):
                     self.get_bare_model(self.net_g), "get_aux_losses", None
                 )
                 if callable(get_aux_losses):
-                    aux_arg = (
-                        None if self.cuda_graph_step is not None else self.current_iter
-                    )
+                    aux_arg = None if self._graph_step_active else self.current_iter
                     aux_losses = get_aux_losses(aux_arg)
                     if isinstance(aux_losses, dict):
                         for aux_label, aux_loss in aux_losses.items():

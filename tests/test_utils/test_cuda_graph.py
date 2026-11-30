@@ -1,5 +1,6 @@
 """Training through CudaGraphStep must match eager training step for step."""
 
+import gc
 import threading
 from functools import partial
 
@@ -34,6 +35,7 @@ def train(
     amp: torch.dtype | None,
     fail: bool = False,
     auto: AutoTrial | None = None,
+    hooks: list[str] | None = None,
 ) -> tuple[Tensor, list[float], CudaGraphStep | None]:
     torch.manual_seed(0)
     net = nn.Sequential(
@@ -46,7 +48,21 @@ def train(
     sched = StepLR(opt, step_size=5, gamma=0.5)
     loss_scaling = amp == torch.float16
     scaler = make_grad_scaler(loss_scaling)
-    runner = CudaGraphStep([opt], [scaler], auto_trial=auto) if use_graph else None
+    runner = None
+    if use_graph:
+        # records the graph-only setup hooks; changes nothing in the step
+        def on_graph() -> bool:
+            if hooks is not None:
+                hooks.append("graph")
+            return True  # warm up again before recording
+
+        def on_eager() -> None:
+            if hooks is not None:
+                hooks.append("eager")
+
+        runner = CudaGraphStep(
+            [opt], [scaler], auto_trial=auto, on_graph=on_graph, on_eager=on_eager
+        )
 
     gen = torch.Generator().manual_seed(1)
     batches = [
@@ -113,21 +129,56 @@ def test_failed_recording_falls_back_to_eager() -> None:
     torch.testing.assert_close(graph_params, eager_params, rtol=0, atol=0)
 
 
+def _graph_pool_bytes() -> int:
+    """Memory reserved for CUDA graph pools (any pool but the default one)."""
+    return sum(
+        seg["total_size"]
+        for seg in torch.cuda.memory_snapshot()
+        if tuple(seg.get("segment_pool_id", (0, 0))) != (0, 0)
+    )
+
+
 @pytest.mark.parametrize("keep_graph", [True, False])
-def test_auto_matches_eager_whichever_it_keeps(keep_graph: bool) -> None:
+@pytest.mark.parametrize("amp", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("accum", [1, 3])
+def test_auto_matches_eager_whichever_it_keeps(
+    keep_graph: bool, amp: torch.dtype, accum: int
+) -> None:
     """use_cuda_graph: auto switches modes mid-run. Training must match eager
-    training step for step either way (3 warmup + 3 eager + record + 3 replays, then
-    the decision, all within STEPS, across NAN_STEP and lr changes)."""
-    eager_params, eager_losses, _ = train(False, 1, torch.bfloat16)
+    training step for step either way, across NAN_STEP, lr changes, fp16 loss
+    scaling and gradient accumulation (warmup, timed eager steps, warmup again after
+    the graph-only setup, recording and timed replays, then the decision, all
+    within STEPS)."""
+    eager_params, eager_losses, _ = train(False, accum, amp)
     # min_speedup 0 always keeps the graph; a huge one always keeps eager
-    trial = AutoTrial(steps=3, min_speedup=0.0 if keep_graph else 1e9)
-    params, losses, runner = train(True, 1, torch.bfloat16, auto=trial)
+    trial = AutoTrial(steps=2, min_speedup=0.0 if keep_graph else 1e9, period=accum)
+    hooks: list[str] = []
+    params, losses, runner = train(True, accum, amp, auto=trial, hooks=hooks)
     assert runner is not None
     assert runner.auto_trial is None  # decided
     assert runner.enabled is keep_graph
     assert trial.eager_s is not None and trial.replay_s is not None
+    # the setup is applied after the eager timing, and undone if eager is kept
+    assert hooks == (["graph"] if keep_graph else ["graph", "eager"])
+    assert len(trial.calls) == (1 if accum == 1 else 2)  # every key was timed
     torch.testing.assert_close(params, eager_params, rtol=0, atol=1e-6)
     torch.testing.assert_close(losses, eager_losses, rtol=0, atol=1e-6, equal_nan=True)
+    if keep_graph:
+        assert _graph_pool_bytes() > 0
+    else:
+        # the graphs' memory went back to the device after the decision
+        assert _graph_pool_bytes() == 0
+    del runner
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def test_failed_recording_undoes_graph_only_setup() -> None:
+    hooks: list[str] = []
+    _, _, runner = train(True, 1, torch.bfloat16, fail=True, hooks=hooks)
+    assert runner is not None
+    assert not runner.enabled
+    assert hooks == ["eager"]
 
 
 def test_close_releases_the_graphs() -> None:
