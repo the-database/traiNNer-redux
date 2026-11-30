@@ -335,7 +335,7 @@ def imfrombytes(content: bytes, flag: str = "color", float32: bool = False) -> M
     return img
 
 
-def _vips_to_srgb(img: pyvips.Image) -> pyvips.Image:
+def _vips_to_srgb(img: object) -> pyvips.Image:
     assert isinstance(img, pyvips.Image)
     # Only invoke LittleCMS when an ICC profile is embedded or the image is not
     # already 8/16-bit sRGB/grayscale; avoids per-pixel lcms2 work on plain sRGB
