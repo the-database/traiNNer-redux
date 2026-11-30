@@ -97,9 +97,9 @@ _MEDIA_EXTS = (
     ".svg",
 )
 
-# Wrapper folder names that mark a folder as naming the HR/LR role of an
-# archive rather than its content, e.g. ``hr/`` or ``low_res/``. Only whole
-# folder names match.
+# Tokens that name the HR/LR role of a wrapper folder rather than its content,
+# e.g. ``hr/`` or ``train_LR/``. Folder names are split into tokens on ``-``,
+# ``_``, ``.`` and spaces; ``high_res`` and ``ground truth`` are joined back.
 _ROLE_TOKENS = frozenset(
     {
         "hr",
@@ -116,8 +116,13 @@ _ROLE_TOKENS = frozenset(
         "groundtruth",
     }
 )
-_SCALE_TOKEN_RE = re.compile(r"x\d+|\d+x")
-# separators ignored when matching a folder name against the role tokens
+# Resampling filters that may follow an LR role, as in ``LR_bicubic/``. They
+# never mark a role on their own.
+_ROLE_QUALIFIER_TOKENS = frozenset(
+    {"bicubic", "bilinear", "lanczos", "nearest", "downsampled", "downscaled"}
+)
+# x1 to x16 or 1x to 16x, so codec names like x264 are content
+_SCALE_TOKEN_RE = re.compile(r"x(?:[1-9]|1[0-6])|(?:[1-9]|1[0-6])x")
 _ROLE_SEP_RE = re.compile(r"[-_. ]+")
 
 
@@ -185,36 +190,108 @@ def wrapper_prefixes(names: Iterable[str]) -> list[str]:
     return ["/".join(common[: i + 1]) + "/" for i in range(len(common))]
 
 
-def is_role_folder(name: str) -> bool:
-    """Return True if folder ``name`` as a whole names an HR/LR role.
+def _folder_tokens(name: str) -> list[str]:
+    """Split a folder name into lowercase tokens, joining split role names."""
+    tokens = [t for t in _ROLE_SEP_RE.split(name.lower()) if t]
+    joined: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if i + 1 < len(tokens) and tokens[i] + tokens[i + 1] in _ROLE_TOKENS:
+            joined.append(tokens[i] + tokens[i + 1])
+            i += 2
+        else:
+            joined.append(tokens[i])
+            i += 1
+    return joined
 
-    ``hr``, ``LR``, ``gt``, ``x4``, ``4x`` and ``low_res`` qualify; names that
-    merely contain a role, such as ``DIV2K_train_HR`` or ``movie_x264``, do not.
+
+def _is_scale_token(token: str) -> bool:
+    return _SCALE_TOKEN_RE.fullmatch(token) is not None
+
+
+def _is_role_or_scale_token(token: str) -> bool:
+    return token in _ROLE_TOKENS or _is_scale_token(token)
+
+
+def _content_tokens(tokens: list[str]) -> list[str]:
+    return [
+        t
+        for t in tokens
+        if not _is_role_or_scale_token(t) and t not in _ROLE_QUALIFIER_TOKENS
+    ]
+
+
+def is_role_folder(name: str) -> bool:
+    """Return True if folder ``name`` contains an HR/LR role or scale token.
+
+    ``hr``, ``LR``, ``x4``, ``low_res``, ``train_HR`` and ``set_hr`` qualify;
+    ``movie_x264`` and ``scene1`` do not.
     """
-    folded = _ROLE_SEP_RE.sub("", name.lower())
-    return folded in _ROLE_TOKENS or _SCALE_TOKEN_RE.fullmatch(folded) is not None
+    return any(_is_role_or_scale_token(t) for t in _folder_tokens(name))
+
+
+def _role_folders_match(a: str, b: str) -> bool:
+    """Return True if folders ``a`` and ``b`` name the same content.
+
+    They match when their tokens are equal, or when they differ only in role,
+    scale and resampling tokens, both have a role or scale token, and at least
+    one has a role token: ``train_HR``/``train_LR``, ``HR``/``LR_bicubic`` and
+    ``hr``/``x4`` match, ``movieA_x264``/``movieB_x264`` and ``take-3x``/``take-2x``
+    do not.
+    """
+    ta, tb = _folder_tokens(a), _folder_tokens(b)
+    if ta == tb:
+        return True
+    if _content_tokens(ta) != _content_tokens(tb):
+        return False
+    if not (is_role_folder(a) and is_role_folder(b)):
+        return False
+    return any(t in _ROLE_TOKENS for t in ta + tb)
+
+
+def _is_extra_role_folder(name: str) -> bool:
+    """Return True if ``name`` may be stripped from one side only.
+
+    It must contain a role token (``hr``, ``set_hr``) or consist of role, scale
+    and resampling tokens only (``x4``); ``take-3x`` does not qualify.
+    """
+    tokens = _folder_tokens(name)
+    return any(t in _ROLE_TOKENS for t in tokens) or (
+        is_role_folder(name) and not _content_tokens(tokens)
+    )
+
+
+def _same_depth_wrappers_match(a: list[str], b: list[str]) -> bool:
+    diffs = [(x, y) for x, y in zip(a, b, strict=True) if x != y]
+    return len(diffs) <= 1 and all(_role_folders_match(x, y) for x, y in diffs)
 
 
 def role_wrappers_match(prefix_a: str, prefix_b: str) -> bool:
     """Return True if wrapper folders ``prefix_a`` and ``prefix_b`` may be stripped.
 
-    The two wrapper paths must be identical folder by folder except for a
-    single role folder: either both have a role folder at the same depth
-    (``hr/`` vs ``lr/``, ``ds/hr/`` vs ``ds/lr/``), or one side has one extra
-    role folder (``hr/`` vs no wrapper, ``ds/hr/`` vs ``ds/``). Anything else,
-    such as ``scene1/lr/`` vs ``scene2/hr/`` or ``movieA_x264/`` vs
-    ``movieB_x264/``, may name different content and is never stripped.
+    The two wrapper paths must be the same folder for folder, except that:
+
+    - one folder at the same depth may differ in its HR/LR role tokens
+      (``hr/`` vs ``lr/``, ``train_HR/`` vs ``train_LR/``, ``HR/`` vs
+      ``LR_bicubic/``; see :func:`_role_folders_match`), and
+    - one side may have one extra folder that contains a role token or is a
+      scale folder (``ds/hr/`` vs ``ds/``, ``set_hr/`` vs no wrapper, ``HR/`` vs
+      ``LR/x4/``).
+
+    Anything else, such as ``ds1/hr/`` vs ``ds2/lr/``, ``scene1/`` vs ``scene2/``
+    or ``movieA_x264/`` vs ``movieB_x264/``, may name different content and is
+    never stripped.
     """
     a = [p for p in prefix_a.split("/") if p]
     b = [p for p in prefix_b.split("/") if p]
     if len(a) == len(b):
-        diffs = [(x, y) for x, y in zip(a, b, strict=True) if x != y]
-        return len(diffs) == 1 and all(is_role_folder(p) for p in diffs[0])
+        return _same_depth_wrappers_match(a, b)
     if abs(len(a) - len(b)) != 1:
         return False
     longer, shorter = (a, b) if len(a) > len(b) else (b, a)
     return any(
-        is_role_folder(longer[i]) and longer[:i] + longer[i + 1 :] == shorter
+        _is_extra_role_folder(longer[i])
+        and _same_depth_wrappers_match(longer[:i] + longer[i + 1 :], shorter)
         for i in range(len(longer))
     )
 
@@ -733,11 +810,17 @@ class _ZipArchiveHandle:
             if self._trusted:
                 return False
             _LOGGER.warning(
-                "ZIP index for '%s' does not match the archive (it was probably "
-                "rebuilt in place with the same size and timestamp); rebuilding it.",
+                "ZIP index for '%s' does not match the archive: the cached index "
+                "file is corrupt, or the archive's local file headers disagree "
+                "with its central directory. Rebuilding the index from the "
+                "central directory.",
                 self.zip_path,
             )
+            stale_copy: bytes | None = None
             if stale.mm is not None:
+                # Keep a copy, so the handle still has a readable index if the
+                # rebuild fails; later reads then try the rebuild again.
+                stale_copy = stale.mm[:]
                 # Release our mapping first: Windows cannot replace a file that
                 # this process still has mapped, and the stale file would stay
                 # on disk. Threads still reading the stale index get ValueError
@@ -746,7 +829,22 @@ class _ZipArchiveHandle:
                     stale.mm.close()
                 except BufferError:
                     self._retired.append(stale.mm)
-            index, _ = _load_index(self.zip_path, force_rebuild=True)
+            try:
+                try:
+                    index, _ = _load_index(self.zip_path, force_rebuild=True)
+                except OSError as exc:
+                    _LOGGER.warning(
+                        "Could not rebuild the shared ZIP index for '%s' (%s); "
+                        "using an in-memory index instead.",
+                        self.zip_path,
+                        exc,
+                    )
+                    data = _encode_index_bytes(self.zip_path)
+                    index = _ZipIndex(data, _index_count(data) or 0)
+            except Exception:
+                if stale_copy is not None:
+                    self._index = _ZipIndex(stale_copy, stale.count)
+                raise
             self._offsets = {}
             self._index = index
             self._trusted = True

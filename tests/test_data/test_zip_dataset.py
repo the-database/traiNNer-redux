@@ -610,6 +610,75 @@ def test_stale_index_with_same_size_and_mtime(tmp_path: Path) -> None:
         assert handle.read_member(n) == new[n]
 
 
+def _zip_with_stale_index(tmp_path: Path) -> tuple[Path, dict[str, bytes]]:
+    """Return a zip whose shared index passes the spot check but is stale."""
+    names = [f"m{i}.png" for i in range(5)]
+    old = {n: bytes([65 + i]) * 64 for i, n in enumerate(names)}
+    new = {n: bytes([97 + i]) * 64 for i, n in enumerate(names)}
+    first = _write_store_zip(tmp_path / "first.zip", old)
+    get_zip_handle(str(first))
+    close_zip_handles()
+    old_index = Path(zip_index_path(str(first))).read_bytes()
+    # m1 and m3 trade places; entries 0, 2 and 4 keep their offsets
+    zp = tmp_path / "stale.zip"
+    with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_STORED) as zf:
+        for n in ("m0.png", "m3.png", "m2.png", "m1.png", "m4.png"):
+            zf.writestr(n, new[n])
+    Path(zip_index_path(str(zp))).write_bytes(old_index)
+    return zp, new
+
+
+def test_failed_index_rebuild_falls_back_to_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    zp, new = _zip_with_stale_index(tmp_path)
+    handle = get_zip_handle(str(zp))
+    assert handle.uses_shared_index
+    assert not handle.built_from_archive
+
+    real_load = zip_util._load_index  # noqa: SLF001
+
+    def failing_load(path: str, force_rebuild: bool = False):  # noqa: ANN202
+        if force_rebuild:
+            raise PermissionError("index cache is locked")
+        return real_load(path, force_rebuild)
+
+    monkeypatch.setattr(zip_util, "_load_index", failing_load)
+    for n, data in new.items():
+        assert handle.read_member(n) == data
+    assert not handle.uses_shared_index
+    assert handle.built_from_archive
+    assert set(handle.list_members()) == set(new)
+    assert "cached index file is corrupt" in caplog.text
+    assert "using an in-memory index" in caplog.text
+
+
+def test_failed_index_rebuild_retries_on_next_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zp, new = _zip_with_stale_index(tmp_path)
+    handle = get_zip_handle(str(zp))
+    real_load = zip_util._load_index  # noqa: SLF001
+    real_encode = zip_util._encode_index_bytes  # noqa: SLF001
+
+    def failing(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("archive is locked")
+
+    monkeypatch.setattr(zip_util, "_load_index", failing)
+    monkeypatch.setattr(zip_util, "_encode_index_bytes", failing)
+    with pytest.raises(PermissionError):
+        handle.read_member("m1.png")
+
+    # the handle kept a readable copy of the stale index, not a closed mapping
+    monkeypatch.setattr(zip_util, "_load_index", real_load)
+    monkeypatch.setattr(zip_util, "_encode_index_bytes", real_encode)
+    assert set(handle.list_members()) == set(new)
+    for n, data in new.items():
+        assert handle.read_member(n) == data
+    assert handle.built_from_archive
+    assert handle.uses_shared_index
+
+
 class _Unseekable(io.RawIOBase):
     """Write-only stream, so zipfile streams members with data descriptors."""
 
@@ -953,12 +1022,20 @@ def test_mismatched_content_wrappers_do_not_pair(tmp_path: Path) -> None:
         ("a", "movieA_x264", "b", "movieB_x264"),
         ("a", "take-3x", "b", "take-2x"),
         ("a", "dog_target", "b", "cat_input"),
+        # codec names are not scale tokens (only x1 to x16 are)
+        ("a", "x264", "b", "x265"),
+        ("a", "movie_x264", "b", ""),
+        ("a", "x17", "b", "x4"),
         # folders named like their archive may still hold different content
         ("scene1", "scene1", "scene2", "scene2"),
+        ("a", "scene1_hr", "b", "scene2_lr"),
         # more than one folder differs
         ("a", "x/hr", "b", "y/lr"),
+        ("a", "ds1/hr", "b", "ds2/lr"),
+        ("a", "ds1_hr/x4", "b", "ds2_lr"),
         # the extra folder on one side is not a role
         ("a", "scene1/hr", "b", ""),
+        ("a", "hr", "b", "lr/scene1"),
     ],
 )
 def test_content_wrappers_are_never_stripped(
@@ -990,6 +1067,16 @@ def test_content_wrappers_are_never_stripped(
         ("high_res", "low_res"),
         ("ds/hr", "ds"),
         ("hr", ""),
+        # one role token differs inside a longer folder name
+        ("train_HR", "train_LR"),
+        ("DIV2K_train_HR", "DIV2K_train_LR"),
+        ("mydata_hr", "mydata_lr"),
+        ("set_hr", ""),
+        # an extra scale folder, or a resampling filter after the role
+        ("HR", "LR/x4"),
+        ("HR", "LR_bicubic"),
+        ("DIV2K_train_HR", "DIV2K_train_LR_bicubic/X4"),
+        ("data-HR", "data.lr x2"),
     ],
 )
 def test_role_wrappers_are_stripped(tmp_path: Path, gt_dir: str, lq_dir: str) -> None:
@@ -1011,6 +1098,64 @@ def test_role_wrappers_are_stripped(tmp_path: Path, gt_dir: str, lq_dir: str) ->
         ("0000.png", "0000.png"),
         ("0001.png", "0001.png"),
     ]
+
+
+def test_archive_named_wrappers_are_stripped(tmp_path: Path) -> None:
+    hr = _write_store_zip(
+        tmp_path / "mydata_hr.zip",
+        {f"mydata_hr/{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(2)},
+    )
+    lr = _write_store_zip(
+        tmp_path / "mydata_lr.zip",
+        {f"mydata_lr/{i:04d}.png": _encode_png(16, 16, seed=5 + i) for i in range(2)},
+    )
+    assert len(_paired_ds(hr, lr)) == 2
+
+    # a wrapped zip paired with a plain folder
+    set_hr = _write_store_zip(
+        tmp_path / "set_hr.zip",
+        {f"set_hr/{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(2)},
+    )
+    plain = tmp_path / "set_lr"
+    plain.mkdir()
+    for i in range(2):
+        (plain / f"{i:04d}.png").write_bytes(_encode_png(16, 16, seed=5 + i))
+    assert _pair_names(_paired_ds(set_hr, plain)) == [
+        ("0000.png", "0000.png"),
+        ("0001.png", "0001.png"),
+    ]
+
+
+def test_wrapper_hint_says_to_rezip(tmp_path: Path) -> None:
+    gt = _write_store_zip(
+        tmp_path / "a.zip", {"scene1/0001.png": _encode_png(32, 32, seed=1)}
+    )
+    lq = _write_store_zip(
+        tmp_path / "b.zip", {"scene2/0001.png": _encode_png(16, 16, seed=2)}
+    )
+    with pytest.raises(ValueError, match="re-create the archive"):
+        _paired_ds(gt, lq)
+
+
+def test_no_wrapper_hint_when_wrappers_match(tmp_path: Path) -> None:
+    # hr/ vs lr/ may be stripped, but the filenames themselves do not pair
+    gt = _write_store_zip(
+        tmp_path / "gt.zip", {"hr/0001.png": _encode_png(32, 32, seed=1)}
+    )
+    lq = _write_store_zip(
+        tmp_path / "lq.zip", {"lr/0002.png": _encode_png(16, 16, seed=2)}
+    )
+    with pytest.raises(ValueError, match="files are missing") as excinfo:
+        _paired_ds(gt, lq)
+    assert "not stripped" not in str(excinfo.value)
+
+    # the same for a wrapped zip against a plain folder
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "0002.png").write_bytes(_encode_png(16, 16, seed=2))
+    with pytest.raises(ValueError, match="files are missing") as excinfo:
+        _paired_ds(gt, plain)
+    assert "not stripped" not in str(excinfo.value)
 
 
 def test_unstripped_names_win_when_they_pair(tmp_path: Path) -> None:

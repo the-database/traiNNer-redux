@@ -46,8 +46,8 @@ def select_wrapper_prefixes(
     ``score(prefix_a, prefix_b)`` returns ``(all_paired, pair_count)`` for names
     with those prefixes stripped. Unstripped names are kept whenever they pair
     completely. Otherwise wrapper folders of zip archives are stripped only
-    when the two wrapper paths differ in a single whole HR/LR role folder
-    (``hr/`` vs ``lr/``, ``ds/hr/`` vs ``ds/lr/``; see
+    when the two wrapper paths differ only in their HR/LR role (``hr/`` vs
+    ``lr/``, ``train_HR/`` vs ``train_LR/``, ``HR/`` vs ``LR/x4/``; see
     :func:`role_wrappers_match`), and only if that pairs more files. Folders
     such as ``scene1/`` vs ``scene2/`` are never stripped, so archives holding
     different content still fail to pair.
@@ -88,6 +88,10 @@ def select_wrapper_prefixes(
             roots[1],
         )
         return best, ""
+    full = (options[0][-1], options[1][-1])
+    if (full[0] or full[1]) and role_wrappers_match(*full):
+        # the whole wrappers could be stripped; the files themselves do not pair
+        return best, ""
     blocked = [
         f"'{side_options[-1]}' in {root}"
         for side_options, root in zip(options, roots, strict=True)
@@ -98,10 +102,11 @@ def select_wrapper_prefixes(
             "\nWrapper folder(s) "
             + ", ".join(blocked)
             + " were not stripped, because wrapper folders are only stripped "
-            "automatically when the two sides differ in a single folder named "
-            "after an HR/LR role (hr/ vs lr/, ds/hr/ vs ds/lr/; role names are "
-            "hr, lr, gt, lq, x4, ...). Point both dataroots at matching folders "
-            "or rename the wrapper folders."
+            "automatically when the two sides' folder names differ only in their "
+            "HR/LR role (hr/ vs lr/, train_HR/ vs train_LR/, HR/ vs LR/x4/; role "
+            "names are hr, lr, gt, lq, x2, x4, ...). A dataroot cannot point to a "
+            "folder inside a zip, so re-create the archive without the wrapper "
+            "folder, or with the wrapper folder named after its role (hr/, lr/)."
         )
     return best, ""
 
