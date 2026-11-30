@@ -4,7 +4,7 @@ import warnings
 from collections import OrderedDict
 from contextlib import AbstractContextManager, nullcontext
 from os import path as osp
-from typing import Any
+from typing import Any, cast
 
 import cv2
 import torch
@@ -1120,7 +1120,9 @@ class SRModel(BaseModel):
         if isinstance(inner, torch._dynamo.OptimizedModule):  # noqa: SLF001
             return nullcontext()
         cache = getattr(inner, "cache_rep_params", None)
-        return cache() if callable(cache) else nullcontext()
+        if callable(cache):
+            return cast(AbstractContextManager[Any], cache())
+        return nullcontext()
 
     def test(self) -> None:
         with torch.autocast(

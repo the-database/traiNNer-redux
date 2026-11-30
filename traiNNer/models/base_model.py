@@ -8,7 +8,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import torch
@@ -655,7 +655,7 @@ class BaseModel:
         converted keys."""
         map_state_dict = getattr(self.get_bare_model(net), "map_state_dict", None)
         if callable(map_state_dict):
-            load_net = map_state_dict(load_net)
+            load_net = cast(StateDict, map_state_dict(load_net))
         return load_net
 
     def load_network(
