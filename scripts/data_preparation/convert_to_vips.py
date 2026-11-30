@@ -41,7 +41,9 @@ def convert(src: Path, dst: Path, tmp_dir: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(
+        description="Convert an image folder to libvips .v files for faster training."
+    )
     parser.add_argument("input", type=Path, help="folder of images")
     parser.add_argument("output", type=Path, help="folder for the .v files")
     parser.add_argument(
