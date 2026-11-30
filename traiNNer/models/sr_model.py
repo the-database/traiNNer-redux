@@ -470,6 +470,17 @@ class SRModel(BaseModel):
         self.setup_optimizers()
         self.setup_schedulers()
 
+        if self.reuse_d_fake_forward and (
+            self.net_d is None
+            or self.optimizer_d is None
+            or self.optimizer_g is None
+            or "l_g_gan" not in self.losses
+        ):
+            logger.warning(
+                "reuse_d_fake_forward is on but has no effect: it needs a "
+                "discriminator, optim_g, optim_d and a GAN loss."
+            )
+
         if self.opt.use_cuda_graph:
             reason = self._cuda_graph_unsupported_reason()
             if reason is None:
@@ -983,9 +994,9 @@ class SRModel(BaseModel):
                     # The same gradients as backward() of the guarded total, in two
                     # parts. autograd.grad takes the GAN term only down to the
                     # detached copy, so D's parameters get no gradient from it, and
-                    # keeps the D graph for D's fake term. The surrogate term then
-                    # hands that gradient to output, and this backward frees the
-                    # generator's graph as usual.
+                    # keeps the D graph for D's fake term. The backward below then
+                    # feeds that gradient into output, together with the other
+                    # losses, and frees the generator's graph as usual.
                     guard = (
                         torch.where(l_g_finite, 1.0, float("nan")) / self.accum_iters
                     )
@@ -994,8 +1005,17 @@ class SRModel(BaseModel):
                         d_fake_in,
                         retain_graph=True,
                     )
-                    surrogate = (output.float() * grad_fake.float()).sum()
-                    (self.scaler_g.scale(l_g_rest * guard) + surrogate).backward()
+                    # D's fake-term backward would otherwise store an output-sized
+                    # gradient on the copy that nothing reads
+                    d_fake_in.requires_grad_(False)
+                    # hand grad_fake to output directly, with the other losses
+                    roots: list[Tensor] = [output]
+                    root_grads: list[Tensor | None] = [grad_fake]
+                    scaled_rest = self.scaler_g.scale(l_g_rest * guard)
+                    if scaled_rest.requires_grad:
+                        roots.append(scaled_rest)
+                        root_grads.append(None)
+                    torch.autograd.backward(roots, root_grads)
                 else:
                     self.scaler_g.scale(l_g_backward).backward()
 

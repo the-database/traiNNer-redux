@@ -26,4 +26,5 @@ class SobelEdgeLoss(nn.Module):
         d = pred - gt
         d_luma = 0.299 * d[:, 0:1] + 0.587 * d[:, 1:2] + 0.114 * d[:, 2:3]
         grad = F.conv2d(d_luma, self.sobel_xy, padding=1)
-        return grad.square().mean()
+        # reduce in fp32, as F.mse_loss does under autocast
+        return grad.float().square().mean()
