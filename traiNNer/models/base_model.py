@@ -90,6 +90,7 @@ class BaseModel:
         self.log_dict: dict[str, float | Tensor] = {}
         self.l_g_gan_ema = torch.tensor(0.0, device=self.device)
         self.adaptive_d = False
+        self.aux_crop_size = 0
         self.adaptive_d_ema_decay = 0
         self.adaptive_d_threshold = 1
         self.log_counts: dict[tuple[str, ...], int | Tensor] = {}

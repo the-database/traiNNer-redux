@@ -263,6 +263,12 @@ class TrainOptions(StrictStruct):
     ] = False
     adaptive_d_ema_decay: float = 0.999
     adaptive_d_threshold: float = 1.02
+    aux_crop_size: Annotated[
+        int,
+        Meta(
+            description="Experimental. When above 0, the perceptual-type losses (perceptualloss, distsloss, adistsloss) and the GAN loss, for both the generator and the discriminator, see one random aux_crop_size x aux_crop_size window of each HR patch per iteration instead of the whole patch. Pixel, SSIM and color losses still see the whole patch. For light generators, those losses and the discriminator are most of a GAN step, so a smaller window makes the step much cheaper, at the cost of noisier gradients for those terms. It changes training, so compare quality at equal training time before relying on it. Must be a multiple of 16; patches no larger than it are used whole. 0 turns it off."
+        ),
+    ] = 0
     optim_g: Annotated[
         dict[str, Any] | None,
         Meta(description="The optimizer to use for the generator model."),

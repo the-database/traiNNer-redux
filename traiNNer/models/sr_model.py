@@ -26,7 +26,9 @@ from traiNNer.archs.arch_info import (
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.degradations import resize_pt
 from traiNNer.losses import build_loss
+from traiNNer.losses.adists_loss import ADISTSLoss
 from traiNNer.losses.basic_loss import HSLuvLoss
+from traiNNer.losses.dists_loss import DISTSLoss
 from traiNNer.losses.perceptual_loss import PerceptualLoss
 from traiNNer.metrics import calculate_metric
 from traiNNer.models.base_model import BaseModel
@@ -37,6 +39,7 @@ from traiNNer.utils.amp_util import (
     make_grad_scaler,
     update_grad_scaler,
 )
+from traiNNer.utils.aux_crop import apply_window, aux_window, check_aux_crop_size
 from traiNNer.utils.color_util import pixelformat2rgb_pt, rgb2pixelformat_pt
 from traiNNer.utils.cuda_graph import CudaGraphStep, supports_cuda_graph
 from traiNNer.utils.eco import compute_alpha, eco_synthesize
@@ -50,6 +53,8 @@ from traiNNer.utils.types import DataFeed
 # elementwise work to matter (perceptual 43 -> 19 ms, HSLuv 11 -> 3 ms on the SPAN
 # GAN template), with gradients as close to float64 as eager.
 COMPILED_BY_DEFAULT = (PerceptualLoss, HSLuvLoss)
+# losses that see the aux_crop_size window (besides the GAN loss)
+AUX_CROP_LOSSES = (PerceptualLoss, DISTSLoss, ADISTSLoss)
 
 # Logged once per update, on the microbatch that applies the gradients
 UPDATE_LOG_KEYS = frozenset({"grad_norm_g", "scale_g", "grad_norm_d", "scale_d"})
@@ -261,6 +266,8 @@ class SRModel(BaseModel):
                     self.net_d = self.model_to_device(self.net_d)
 
             self.losses = {}
+            # labels of the losses that see the aux_crop_size window
+            self._aux_crop_labels: set[str] = set()
 
             self.ema_decay = 0
             self.net_g_ema: EMA | None = None
@@ -301,6 +308,8 @@ class SRModel(BaseModel):
         self.accum_iters = self.opt.datasets["train"].accum_iter
 
         self.adaptive_d = train_opt.adaptive_d
+        check_aux_crop_size(train_opt.aux_crop_size)
+        self.aux_crop_size = train_opt.aux_crop_size
         self.adaptive_d_ema_decay = train_opt.adaptive_d_ema_decay
         self.adaptive_d_threshold = train_opt.adaptive_d_threshold
         self.ema_decay = train_opt.ema_decay
@@ -400,6 +409,9 @@ class SRModel(BaseModel):
                     memory_format=self.memory_format,
                     non_blocking=True,
                 )  # pyright: ignore[reportCallIssue] # https://github.com/pytorch/pytorch/issues/131765
+                # decided before compiling, which wraps the module
+                if isinstance(self.losses[label], AUX_CROP_LOSSES):
+                    self._aux_crop_labels.add(label)
 
                 if self.use_compile:
                     logger.info(
@@ -790,6 +802,9 @@ class SRModel(BaseModel):
             lq_rgb, self.opt.input_pixel_format
         )  # lq: input_pixel_format
 
+        # one random window per step for the aux losses and both D terms (aux_crop.py)
+        window = aux_window(self.aux_crop_size, gt)
+
         with torch.autocast(
             device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp
         ):
@@ -824,7 +839,7 @@ class SRModel(BaseModel):
 
                     if label == "l_g_gan":
                         assert self.net_d is not None
-                        fake_g_pred = self.net_d(output)
+                        fake_g_pred = self.net_d(apply_window(output, window))
                         l_g_loss = loss(fake_g_pred, True, is_disc=False)
 
                         if self.adaptive_d:
@@ -854,6 +869,10 @@ class SRModel(BaseModel):
                                 self.opt.output_pixel_format,
                             )
                         l_g_loss = loss(output, output_ema, target)
+                    elif label in self._aux_crop_labels:
+                        l_g_loss = loss(
+                            apply_window(output, window), apply_window(target, window)
+                        )
                     else:
                         l_g_loss = loss(output, target)
 
@@ -936,12 +955,14 @@ class SRModel(BaseModel):
                 # fidelity losses; D must see the pre-ECO real HR to stay
                 # anchored to the true distribution. real_hr is None when
                 # ECO is off, falling back to gt (normal behavior).
-                real_d_pred = self.net_d(real_hr if real_hr is not None else gt)
+                real_d_pred = self.net_d(
+                    apply_window(real_hr if real_hr is not None else gt, window)
+                )
                 l_d_real = cri_gan(real_d_pred, True, is_disc=True)
                 loss_dict["l_d_real"] = l_d_real
                 loss_dict["out_d_real"] = torch.mean(real_d_pred.detach())
                 # fake
-                fake_d_pred = self.net_d(output.detach())
+                fake_d_pred = self.net_d(apply_window(output.detach(), window))
                 l_d_fake = cri_gan(fake_d_pred, False, is_disc=True)
                 loss_dict["l_d_fake"] = l_d_fake
                 loss_dict["out_d_fake"] = torch.mean(fake_d_pred.detach())
