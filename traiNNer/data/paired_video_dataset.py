@@ -8,8 +8,8 @@ import torch
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.data_util import select_wrapper_prefixes, strip_wrapper
 from traiNNer.data.transforms import (
-    augment_vips,
-    augment_vips_pair,
+    augment_np,
+    augment_np_pair,
     paired_random_crop_vips,
     patch_wh,
     single_crop_vips,
@@ -197,6 +197,9 @@ class PairedVideoDataset(BaseDataset):
         force_vflip = None
         force_rot90 = None
         lq_w, lq_h = 0, 0
+        gt_w, gt_h = 0, 0
+        crop_lq_w, crop_lq_h = 0, 0
+        crop_gt_w, crop_gt_h = 0, 0
 
         if self.opt.phase == "train":
             assert self.gt_size is not None
@@ -225,51 +228,51 @@ class PairedVideoDataset(BaseDataset):
                     force_hflip = self.opt.use_hflip and random.random() < 0.5
                     force_vflip = self.opt.use_rot and random.random() < 0.5
                     if force_rot90:
-                        h_lq, w_lq = w_lq, h_lq  # swap dimensions if rotating
-                    if h_lq < lq_h or w_lq < lq_w:
+                        crop_lq_w, crop_lq_h = lq_h, lq_w
+                        crop_gt_w, crop_gt_h = gt_h, gt_w
+                    else:
+                        crop_lq_w, crop_lq_h = lq_w, lq_h
+                        crop_gt_w, crop_gt_h = gt_w, gt_h
+                    if h_lq < crop_lq_h or w_lq < crop_lq_w:
                         raise ValueError(
                             f"LQ ({h_lq}, {w_lq}) is smaller than patch size "
-                            f"({lq_h}, {lq_w}). Please remove {lq_path}."
+                            f"({crop_lq_h}, {crop_lq_w}). Please remove {lq_path}."
                         )
-                    force_y = random.randint(0, h_lq - lq_h)
-                    force_x = random.randint(0, w_lq - lq_w)
+                    force_y = random.randint(0, h_lq - crop_lq_h)
+                    force_x = random.randint(0, w_lq - crop_lq_w)
 
+                # Crop first (keeping libvips sequential PNG streaming), then augment the small patch.
                 if i == middle_idx:
-                    vips_img_gt_aug, vips_img_lq = augment_vips_pair(
-                        (vips_img_gt, vips_img_lq),
-                        self.opt.use_hflip,
-                        self.opt.use_rot,
-                        self.opt.use_rot,
-                        force_hflip,
-                        force_vflip,
-                        force_rot90,
-                    )
                     img_gt, img_lq = paired_random_crop_vips(
-                        vips_img_gt_aug,
+                        vips_img_gt,
                         vips_img_lq,
-                        self.gt_size,
+                        (crop_gt_w, crop_gt_h),
                         scale,
                         lq_path,
                         hr_path,
                         force_x,
                         force_y,
                     )
+                    img_gt, img_lq = augment_np_pair(
+                        (img_gt, img_lq),
+                        force_hflip=force_hflip,
+                        force_vflip=force_vflip,
+                        force_rot90=force_rot90,
+                    )
                 else:
                     assert force_hflip is not None
                     assert force_vflip is not None
                     assert force_rot90 is not None
                     assert force_y is not None
-                    # For non-middle frames, only augment LR
-                    vips_img_lq = augment_vips(
-                        vips_img_lq,
+                    img_lq = single_crop_vips(
+                        vips_img_lq, (crop_lq_w, crop_lq_h), force_x, force_y, lq_path
+                    )
+                    img_lq = augment_np(
+                        img_lq,
                         force_hflip,
                         force_vflip,
                         force_rot90,
                         randomize=False,
-                    )
-                    # Crop LR only
-                    img_lq = single_crop_vips(
-                        vips_img_lq, (lq_w, lq_h), force_x, force_y, lq_path
                     )
             else:
                 img_lq = img2rgb(vips_img_lq.numpy())

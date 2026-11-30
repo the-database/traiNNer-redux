@@ -13,9 +13,11 @@ from traiNNer.losses.basic_loss import (
     LumaLoss,
     MSELoss,
 )
+from traiNNer.losses.contextual_loss import ContextualLoss
 from traiNNer.losses.cosim_loss import CosimLoss
 from traiNNer.losses.dists_loss import DISTSLoss
-from traiNNer.losses.ldl_loss import LDLLoss
+from traiNNer.losses.flip_loss import FLIPLoss
+from traiNNer.losses.ldl_loss import LDLLoss, get_local_weights
 from traiNNer.losses.mssim_loss import MSSIMLoss, SSIMLoss
 from traiNNer.losses.perceptual_loss import (
     VGG19_CONV_LAYER_WEIGHTS,
@@ -266,3 +268,82 @@ class TestLosses:
 
         print(mssimlum_fn(pred, gt))
         print(mssimnolum_fn(pred, gt))
+
+    def test_flip_inference_mode_then_train_backward(self) -> None:
+        loss_fn = FLIPLoss(1.0)
+        ref = torch.rand(1, 3, 16, 16)
+        with torch.inference_mode():
+            _ = loss_fn(torch.rand(1, 3, 16, 16), ref)
+
+        pred = torch.rand(1, 3, 16, 16, requires_grad=True)
+        loss = loss_fn(pred, ref)
+        loss.backward()
+        assert pred.grad is not None
+        assert torch.isfinite(pred.grad).all()
+
+    def test_ldl_local_weights_flat_region_precision(self) -> None:
+        torch.manual_seed(0)
+        residual = torch.full((1, 1, 24, 24), 1.0) + torch.randn(1, 1, 24, 24) * 1e-4
+        pad = 3
+        ref_unfold = (
+            torch.nn.functional.pad(residual, [pad, pad, pad, pad], mode="reflect")
+            .unfold(2, 7, 1)
+            .unfold(3, 7, 1)
+            .var(dim=(-1, -2), unbiased=True, keepdim=True)
+            .squeeze(-1)
+            .squeeze(-1)
+        )
+        actual = get_local_weights(residual, 7)
+        torch.testing.assert_close(actual, ref_unfold, atol=1e-10, rtol=1e-4)
+
+    @pytest.mark.parametrize("pattern", ["two_levels", "ramp"])
+    def test_ldl_local_weights_nonuniform_offset(self, pattern: str) -> None:
+        # The per-image mean shift only removes a uniform offset. With offsets that
+        # vary across the image, avg_pool's E[x^2] - E[x]^2 keeps about 1e-6
+        # absolute error against unfold (8e-7 measured here), which is well below
+        # the variances LDL thresholds on.
+        torch.manual_seed(0)
+        noise = 1e-4 * torch.randn(1, 1, 48, 48)
+        if pattern == "two_levels":
+            base = torch.cat(
+                [torch.full((1, 1, 48, 24), 1.0), torch.full((1, 1, 48, 24), -1.0)],
+                dim=-1,
+            )
+        else:
+            base = torch.linspace(-1, 1, 48).view(1, 1, 1, 48).expand(1, 1, 48, 48)
+        residual = base + noise
+        pad = 3
+        ref_unfold = (
+            torch.nn.functional.pad(
+                residual.double(), [pad, pad, pad, pad], mode="reflect"
+            )
+            .unfold(2, 7, 1)
+            .unfold(3, 7, 1)
+            .var(dim=(-1, -2), unbiased=True)
+        )
+        actual = get_local_weights(residual, 7).double()
+        torch.testing.assert_close(actual, ref_unfold, atol=2e-6, rtol=0)
+
+    def test_contextual_loss_default_layers_are_used(self) -> None:
+        # conv3_2-style names used to be dropped, which left the defaults empty
+        # and the loss always 0
+        loss_fn = ContextualLoss(1.0)
+        assert set(loss_fn.layer_weights) == {"conv3_2", "conv4_2"}
+        assert ContextualLoss(1.0, layer_weights={"conv_3_2": 1.0}).layer_weights == {
+            "conv3_2": 1.0
+        }
+        torch.manual_seed(0)
+        pred = torch.rand(1, 3, 32, 32)
+        gt = torch.rand(1, 3, 32, 32)
+        assert loss_fn(pred, gt) > 0
+
+    def test_contextual_loss_runs_in_fp32_under_autocast(self) -> None:
+        loss_fn = ContextualLoss(1.0, distance_type="l2")
+        torch.manual_seed(0)
+        pred = torch.rand(1, 3, 32, 32)
+        gt = torch.rand(1, 3, 32, 32)
+        expected = loss_fn(pred, gt)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            actual = loss_fn(pred, gt)
+        assert actual.dtype == torch.float32
+        torch.testing.assert_close(actual, expected)

@@ -10,7 +10,7 @@ import torch
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.data_util import paths_from_folder
 from traiNNer.data.degradations import circular_lowpass_kernel, random_mixed_kernels
-from traiNNer.data.transforms import augment_vips, single_random_crop_vips
+from traiNNer.data.transforms import augment_np, single_random_crop_vips
 from traiNNer.utils import (
     RNG,
     FileClient,
@@ -127,9 +127,6 @@ class RealESRGANDataset(BaseDataset):
 
         vips_img_gt = vipsimfrompath(gt_path)
 
-        # -------------------- Do augmentation for training: flip, rotation -------------------- #
-        vips_img_gt = augment_vips(vips_img_gt, self.opt.use_hflip, self.opt.use_rot)
-
         h: int = vips_img_gt.height  # type: ignore
         w: int = vips_img_gt.width  # type: ignore
         assert isinstance(self.opt.gt_size, int), (
@@ -142,11 +139,15 @@ class RealESRGANDataset(BaseDataset):
             pad_h = max(0, crop_pad_size - h)
             pad_w = max(0, crop_pad_size - w)
             vips_img_gt: pyvips.Image = vips_img_gt.embed(0, 0, w + pad_w, h + pad_h)  # type: ignore
-        # crop
+        # crop first so libvips keeps sequential PNG streaming, then augment the small patch
         if w > crop_pad_size or h > crop_pad_size:
             img_gt = single_random_crop_vips(vips_img_gt, crop_pad_size)
         else:
             img_gt = img2rgb(vips_img_gt.numpy())
+
+        img_gt = augment_np(
+            img_gt, self.opt.use_hflip, self.opt.use_rot, self.opt.use_rot
+        )
 
         # ------------------------ Generate kernels (used in the first degradation) ------------------------ #
         kernel_size = random.choice(self.kernel_range)

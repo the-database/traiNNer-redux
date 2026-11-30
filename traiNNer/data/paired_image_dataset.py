@@ -1,3 +1,4 @@
+import random
 from collections import OrderedDict
 from typing import Any
 
@@ -11,7 +12,7 @@ from traiNNer.data.data_util import (
     paired_paths_from_meta_info_file,
 )
 from traiNNer.data.transforms import (
-    augment_vips_pair,
+    augment_np_pair,
     get_vips_dtype,
     paired_random_crop_vips,
     patch_wh,
@@ -149,23 +150,29 @@ class PairedImageDataset(BaseDataset):
             assert self.opt.use_hflip is not None
             assert self.opt.use_rot is not None
 
-            # flip, rotation. Only rotate 90 degrees if the crop still fits the
-            # rotated image, which can fail for rectangular or full-frame crops.
+            # Decide flip/rotation before cropping so we can crop first (preserving
+            # libvips sequential PNG streaming) and augment only the small patch.
+            # Only rotate 90 degrees if the rotated crop fits the image.
             gt_patch_w, gt_patch_h = patch_wh(self.opt.gt_size)
             rot90_fits = (
                 vips_img_lq.height >= gt_patch_w // scale
                 and vips_img_lq.width >= gt_patch_h // scale
             )
-            vips_img_gt, vips_img_lq = augment_vips_pair(
-                (vips_img_gt, vips_img_lq),
-                self.opt.use_hflip,
-                self.opt.use_rot,
-                self.opt.use_rot and rot90_fits,
-            )
+            do_hflip = self.opt.use_hflip and random.random() < 0.5
+            do_vflip = self.opt.use_rot and random.random() < 0.5
+            do_rot90 = self.opt.use_rot and rot90_fits and random.random() < 0.5
 
-            # random crop
+            crop_size: tuple[int, int] = (
+                (gt_patch_h, gt_patch_w) if do_rot90 else (gt_patch_w, gt_patch_h)
+            )
             img_gt, img_lq = paired_random_crop_vips(
-                vips_img_gt, vips_img_lq, self.opt.gt_size, scale, lq_path, gt_path
+                vips_img_gt, vips_img_lq, crop_size, scale, lq_path, gt_path
+            )
+            img_gt, img_lq = augment_np_pair(
+                (img_gt, img_lq),
+                force_hflip=do_hflip,
+                force_vflip=do_vflip,
+                force_rot90=do_rot90,
             )
 
             assert isinstance(img_gt, np.ndarray)
