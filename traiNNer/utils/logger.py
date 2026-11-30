@@ -12,6 +12,7 @@ from rich.logging import RichHandler
 from rich.markup import escape
 from torch.utils.tensorboard.writer import SummaryWriter
 
+from traiNNer.utils.data_wait import StarvationWarning, starvation_message
 from traiNNer.utils.dist_util import get_dist_info, master_only
 from traiNNer.utils.misc import free_space_gb_str
 from traiNNer.utils.redux_options import ReduxOptions
@@ -76,6 +77,7 @@ class MessageLogger:
         opt: ReduxOptions,
         start_iter: int = 1,
         tb_logger: SummaryWriter | None = None,
+        data_hint: str | None = None,
     ) -> None:
         assert opt.logger is not None
         assert opt.train is not None
@@ -91,6 +93,11 @@ class MessageLogger:
         self.last_time = time.monotonic()
         self.last_iter = start_iter
         self.logger = get_root_logger()
+        # data loader waiting (see traiNNer/utils/data_wait.py)
+        self.data_hint = data_hint
+        train_set = opt.datasets.get("train")
+        self.num_workers = train_set.num_worker_per_gpu if train_set else None
+        self.starvation = StarvationWarning()
 
     @master_only
     def __call__(self, log_vars: dict[str, Any]) -> None:
@@ -116,10 +123,15 @@ class MessageLogger:
         if "samples_per_update" in log_vars:
             torch.cuda.current_stream().synchronize()
             now = time.monotonic()
-            rate = (current_iter - self.last_iter) / (now - self.last_time)
+            window = now - self.last_time
+            rate = (current_iter - self.last_iter) / window
             samples_per_sec = rate * log_vars.pop("samples_per_update")
+            data_wait = log_vars.pop("data_wait_s", None)
+            data_share = None if data_wait is None else min(data_wait / window, 1.0)
             self.last_time, self.last_iter = now, current_iter
+            warmup = False
             if self.start_time is None:
+                warmup = True
                 self.start_time, self.start_iter = now, current_iter
                 eta_str = "warming up" if current_iter < self.max_iters else "0:00:00"
             else:
@@ -128,7 +140,21 @@ class MessageLogger:
                 )
                 eta_sec = time_sec_avg * (self.max_iters - current_iter)
                 eta_str = str(dt.timedelta(seconds=int(eta_sec)))
-            message += f"[performance: {rate:.3f} it/s, {samples_per_sec:.1f} samples/s] [eta: {eta_str}] "
+            data_str = "" if data_share is None else f", data wait: {data_share:.0%}"
+            message += f"[performance: {rate:.3f} it/s, {samples_per_sec:.1f} samples/s{data_str}] [eta: {eta_str}] "
+            if data_share is not None:
+                if self.tb_logger is not None:
+                    self.tb_logger.add_scalar(
+                        "performance/data_wait", data_share, current_iter
+                    )
+                # the first window includes worker startup and warmup
+                if not warmup and self.starvation.update(data_share):
+                    self.logger.warning(
+                        starvation_message(
+                            data_share, self.num_workers, self.data_hint
+                        ),
+                        extra={"markup": False},
+                    )
 
         # peak VRAM
         message += (

@@ -10,6 +10,16 @@ For paired disk images, `datasets.train.decoded_cache_mib` retains color-convert
 
 The maintainer tested 2,000 image pairs with a decoded footprint of 1,594 MiB, eight workers and batch 16. With caching off, the loader delivered about 52 batches/s. At 64 MiB per worker it fell to 41.8, and at 256 MiB it delivered 38–44. Budgets of 1,024 and 2,048 MiB reached about 72 batches/s. On a larger shuffled corpus, start with caching off and compare on the real data before reserving the RAM. [Maintainer's cache measurements](https://github.com/the-database/traiNNer-redux/pull/339#pullrequestreview-6012332521)
 
+### Is the data loader the limit?
+
+The performance part of each log line includes `data wait`. This is the share of the logging interval the training loop spent waiting for the next batch, and TensorBoard records it as `performance/data_wait`. Near 0% means the GPU sets the pace. A high value means the GPU waits for images, and GPU-side settings such as `use_cuda_graph` or `fused_training` can't help until loading gets faster. If the wait stays at or above 20% for three intervals after the first one, training logs one warning with suggestions.
+
+To make loading faster:
+
+- **Pre-tile large images.** Each sample decodes a whole image to take one crop, so a 2040×1400 image costs far more than the 256×256 crop it provides. `scripts/data_preparation/extract_subimages.py` cuts images into tiles once.
+- **Store images as libvips `.v` files.** They hold uncompressed pixels that libvips memory-maps, so reading a crop skips decoding entirely. All workers share one copy in the OS page cache instead of a cache per worker. Convert each folder with `python scripts/data_preparation/convert_to_vips.py <input folder> <output folder>`, then point `dataroot_gt`/`dataroot_lq` at the new folders. The script applies ICC profiles the same way training does, so the loader gets the same pixels. The files are about the size of the raw pixels, several times larger than PNG.
+- **Add loader workers** (`datasets.train.num_worker_per_gpu`) if the CPU has free cores.
+
 This excerpt shows the settings for the eight-block, 64-feature SPANF3 model in an existing 2x paired-image training config.
 
 ```yaml

@@ -38,6 +38,8 @@ from traiNNer.utils import (
     scandir,
 )
 from traiNNer.utils.config import Config
+from traiNNer.utils.config_lint import lint_training_config
+from traiNNer.utils.data_wait import DataWaitMeter, hr_size_hint
 from traiNNer.utils.dist_util import any_rank
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import (
@@ -167,6 +169,8 @@ def create_train_val_dataloader(
                     len(train_set),
                     train_set.label,
                 )
+            for warning in lint_training_config(opt, total_iters):
+                logger.warning(warning, extra={"markup": False})
         elif phase.split("_")[0] == "val":
             if val_enabled:
                 val_set = build_dataset(dataset_opt)
@@ -378,7 +382,15 @@ def train_pipeline(root_path: str) -> None:
         start_epoch = 0
         current_iter = 0
 
-    msg_logger = MessageLogger(opt, current_iter, tb_logger)
+    train_dataset_opt = opt.datasets["train"]
+    assert train_dataset_opt.gt_size is not None
+    msg_logger = MessageLogger(
+        opt,
+        current_iter,
+        tb_logger,
+        data_hint=hr_size_hint(train_loader.dataset, train_dataset_opt.gt_size),
+    )
+    data_wait = DataWaitMeter()
     train_opt = opt.datasets["train"]
     if train_opt.prefetch_mode == "cuda":
         if not train_opt.pin_memory:
@@ -451,7 +463,8 @@ def train_pipeline(root_path: str) -> None:
                 model.set_current_iter(update)
                 next_epoch, consumed = epoch, model.samples_in_epoch
                 for microbatch in range(1, model.accum_iters + 1):
-                    next_epoch, consumed, train_data = next(batches)
+                    with data_wait:
+                        next_epoch, consumed, train_data = next(batches)
                     # A forward can mutate buffers even before the optimizer step.
                     can_recover = False
                     model.feed_data(train_data)
@@ -483,6 +496,7 @@ def train_pipeline(root_path: str) -> None:
                         "iter": update,
                         "lrs": model.get_current_learning_rate(),
                         "samples_per_update": samples_per_update,
+                        "data_wait_s": data_wait.take(),
                         **model.get_current_log(),
                     }
                     model.reset_current_log()
