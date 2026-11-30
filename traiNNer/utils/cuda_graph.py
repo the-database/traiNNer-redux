@@ -14,6 +14,7 @@ when recording, and training carries on without graphs.
 from __future__ import annotations
 
 import gc
+import time
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Hashable
@@ -73,6 +74,50 @@ def _clear_capture_error() -> None:
             continue
 
 
+class AutoTrial:
+    """For ``use_cuda_graph: auto``: time ``steps`` eager training steps, then
+    ``steps`` graph replays, and keep the graph only if replay is clearly faster.
+
+    Times run from one step's start to a later step's start, so they include the
+    work around the step (loading, EMA, logging), which both modes share. The caller
+    synchronizes the GPU before reading the clock at the two boundary calls of each
+    window, and passes in the time.
+    """
+
+    def __init__(self, steps: int = 10, min_speedup: float = 1.05) -> None:
+        self.steps = steps
+        self.min_speedup = min_speedup
+        self.eager_s: float | None = None
+        self.replay_s: float | None = None
+        self._start = 0.0
+        self._replays = 0
+
+    def is_eager_boundary(self, n: int) -> bool:
+        """``n`` counts eager calls after warmup, from 1."""
+        return n in (1, self.steps + 1)
+
+    def eager_call(self, n: int, now: float) -> None:
+        if n == 1:
+            self._start = now
+        elif n == self.steps + 1:
+            self.eager_s = (now - self._start) / self.steps
+
+    def next_replay_is_boundary(self) -> bool:
+        return self._replays + 1 in (1, self.steps + 1)
+
+    def replay_call(self, now: float) -> bool | None:
+        """Count a replay. Returns whether to keep the graph once decided, else None."""
+        self._replays += 1
+        if self._replays == 1:
+            self._start = now
+            return None
+        if self._replays < self.steps + 1:
+            return None
+        assert self.eager_s is not None
+        self.replay_s = (now - self._start) / self.steps
+        return self.eager_s >= self.replay_s * self.min_speedup
+
+
 @dataclass
 class _Graph:
     graph: torch.cuda.CUDAGraph
@@ -109,11 +154,18 @@ class CudaGraphStep:
         scalers: list[GradScaler],
         warmup_steps: int = 3,
         max_graphs: int = 4,
+        auto_trial: AutoTrial | None = None,
+        on_eager: Callable[[], None] | None = None,
     ) -> None:
         self.optimizers = optimizers
         self.scalers = scalers
         self.warmup_steps = warmup_steps
         self.max_graphs = max_graphs
+        # use_cuda_graph: auto: compare eager with replay on the first input shape
+        self.auto_trial = auto_trial
+        self._trial_key: Hashable | None = None
+        # undoes graph-only setup (Triton LayerNorm) when auto keeps eager
+        self._on_eager = on_eager
         self.enabled = True
         self._graphs: dict[Hashable, _Graph] = {}
         self._inputs: dict[Hashable, dict[str, Tensor]] = {}
@@ -144,6 +196,22 @@ class CudaGraphStep:
         )
         recorded = self._graphs.get(full_key)
         if recorded is not None:
+            trial = self.auto_trial
+            if trial is not None and full_key == self._trial_key:
+                if trial.next_replay_is_boundary():
+                    torch.cuda.synchronize()
+                keep = trial.replay_call(time.perf_counter())
+                if keep is not None:
+                    self.auto_trial = None
+                    if not keep:
+                        self._keep_eager(trial)
+                        return fn(inputs)
+                    get_root_logger().info(
+                        "CUDA graph (auto): %.1f ms per step with replay vs %.1f ms "
+                        "eager; keeping the graph.",
+                        (trial.replay_s or 0) * 1e3,
+                        (trial.eager_s or 0) * 1e3,
+                    )
             if self._hparams() != recorded.hparams:
                 self._disable(
                     "an optimizer setting other than lr changed (e.g. a scheduler that "
@@ -176,7 +244,21 @@ class CudaGraphStep:
         for k, v in inputs.items():
             static_inputs[k].copy_(v)
 
-        if self._calls[full_key] <= self.warmup_steps:
+        eager_calls = self.warmup_steps
+        trial = self.auto_trial
+        if trial is not None:
+            if self._trial_key is None:
+                self._trial_key = full_key
+            if full_key == self._trial_key:
+                # the trial's eager steps follow the warmup; the step after them
+                # is recorded, and its start closes the eager window
+                eager_calls += trial.steps
+                n = self._calls[full_key] - self.warmup_steps
+                if n >= 1 and trial.is_eager_boundary(n):
+                    torch.cuda.synchronize()
+                    trial.eager_call(n, time.perf_counter())
+
+        if self._calls[full_key] <= eager_calls:
             # Warmup runs on a side stream, as the CUDA graph docs require.
             current = torch.cuda.current_stream()
             self._side_stream.wait_stream(current)
@@ -242,10 +324,24 @@ class CudaGraphStep:
         gc.collect()
         torch.cuda.synchronize()
 
+    def _keep_eager(self, trial: AutoTrial) -> None:
+        get_root_logger().info(
+            "CUDA graph (auto): %.1f ms per step with replay vs %.1f ms eager; "
+            "the graph isn't faster here, so training continues without it.",
+            (trial.replay_s or 0) * 1e3,
+            (trial.eager_s or 0) * 1e3,
+        )
+        self._release()
+        if self._on_eager is not None:
+            self._on_eager()
+
     def _disable(self, reason: str) -> None:
         get_root_logger().warning(
             "CUDA graph disabled, training continues without it: %s", reason
         )
+        self._release()
+
+    def _release(self) -> None:
         self.enabled = False
         self._graphs.clear()
         self._inputs.clear()

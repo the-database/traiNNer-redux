@@ -89,9 +89,9 @@
   Type: bool
 ### use_cuda_graph
 
-  Record the training step (forward, backward and optimizer step) as a CUDA graph after a few warmup iterations, then replay it every iteration. This removes most of the per-kernel launch overhead, which is often the bottleneck for small archs or small batches, and unlike use_compile it only takes seconds on startup and leaves no cache. It uses somewhat more VRAM, and the speedup shrinks as the batch grows, so leave it off when VRAM limits the batch or crop size. Requires a fused optimizer (Adam or AdamW) and fixed training patch sizes. On several GPUs it needs distributed training (torchrun), and the recorded step averages the gradients itself instead of DistributedDataParallel. If the step can't be recorded, training continues without it and the reason is logged.
+  Record the training step (forward, backward and optimizer step) as a CUDA graph after a few warmup iterations, then replay it every iteration. This removes most of the per-kernel launch overhead, which is often the bottleneck for small archs or small batches, and unlike use_compile it only takes seconds on startup and leaves no cache. It uses somewhat more VRAM, and the speedup shrinks as the batch grows, so leave it off when VRAM limits the batch or crop size. With auto, training times 10 eager steps and 10 replays at startup and keeps the graph only if replay is at least 5% faster; the choice and both times are logged. Requires a fused optimizer (Adam or AdamW) and fixed training patch sizes. On several GPUs it needs distributed training (torchrun), and the recorded step averages the gradients itself instead of DistributedDataParallel, which stays so when auto keeps eager. If the step can't be recorded, training continues without it and the reason is logged.
 
-  Type: bool
+  Type: bool, Literal
 ### compile_losses
 
   Compile the perceptual and HSLuv losses with torch.compile even when use_compile is off. This fuses their elementwise work without making their gradients less accurate: on a SPAN GAN template the perceptual loss goes from 43 to 19 ms and HSLuv from 11 to 3 ms. The first run compiles for about 45 seconds and adds about 70 MB to the compile cache. These losses don't change, so later runs with the same batch and patch size reuse it, even after changing the arch.

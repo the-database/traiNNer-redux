@@ -349,7 +349,9 @@ class BaseModel:
         params: ParamsT,
         opts: dict[str, Any],
     ) -> Optimizer:
-        optimizer = build_optimizer(params, opts, capturable=self.opt.use_cuda_graph)
+        optimizer = build_optimizer(
+            params, opts, capturable=bool(self.opt.use_cuda_graph)
+        )
 
         if hasattr(optimizer, "train"):
             optimizer.train()  # pyright: ignore[reportAttributeAccessIssue]

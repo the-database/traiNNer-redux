@@ -16,6 +16,7 @@ from traiNNer.utils.amp_util import (
     update_grad_scaler,
 )
 from traiNNer.utils.cuda_graph import (
+    AutoTrial,
     CudaGraphStep,
     move_tensor_attributes,
     supports_cuda_graph,
@@ -32,6 +33,7 @@ def train(
     accum: int,
     amp: torch.dtype | None,
     fail: bool = False,
+    auto: AutoTrial | None = None,
 ) -> tuple[Tensor, list[float], CudaGraphStep | None]:
     torch.manual_seed(0)
     net = nn.Sequential(
@@ -44,7 +46,7 @@ def train(
     sched = StepLR(opt, step_size=5, gamma=0.5)
     loss_scaling = amp == torch.float16
     scaler = make_grad_scaler(loss_scaling)
-    runner = CudaGraphStep([opt], [scaler]) if use_graph else None
+    runner = CudaGraphStep([opt], [scaler], auto_trial=auto) if use_graph else None
 
     gen = torch.Generator().manual_seed(1)
     batches = [
@@ -109,6 +111,23 @@ def test_failed_recording_falls_back_to_eager() -> None:
     assert runner is not None
     assert not runner.enabled
     torch.testing.assert_close(graph_params, eager_params, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("keep_graph", [True, False])
+def test_auto_matches_eager_whichever_it_keeps(keep_graph: bool) -> None:
+    """use_cuda_graph: auto switches modes mid-run. Training must match eager
+    training step for step either way (3 warmup + 3 eager + record + 3 replays, then
+    the decision, all within STEPS, across NAN_STEP and lr changes)."""
+    eager_params, eager_losses, _ = train(False, 1, torch.bfloat16)
+    # min_speedup 0 always keeps the graph; a huge one always keeps eager
+    trial = AutoTrial(steps=3, min_speedup=0.0 if keep_graph else 1e9)
+    params, losses, runner = train(True, 1, torch.bfloat16, auto=trial)
+    assert runner is not None
+    assert runner.auto_trial is None  # decided
+    assert runner.enabled is keep_graph
+    assert trial.eager_s is not None and trial.replay_s is not None
+    torch.testing.assert_close(params, eager_params, rtol=0, atol=1e-6)
+    torch.testing.assert_close(losses, eager_losses, rtol=0, atol=1e-6, equal_nan=True)
 
 
 def test_close_releases_the_graphs() -> None:
