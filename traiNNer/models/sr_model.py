@@ -718,8 +718,10 @@ class SRModel(BaseModel):
         fn = getattr(bare, "set_current_iter", None)
         if callable(fn):
             fn(iter_)
+        # opt.is_train, not self.is_train, which a validation pass that raised
+        # can leave False
         if (
-            self.is_train
+            self.opt.is_train
             and isinstance(self.net_g, DataParallel)
             and getattr(bare, "aux_loss_state", False)
         ):
@@ -733,7 +735,8 @@ class SRModel(BaseModel):
                 "training loss inside its forward, which is lost with several GPUs "
                 "under DataParallel (num_gpu > 1 without torchrun). Train with "
                 "torchrun (distributed training), on one GPU, or turn the auxiliary "
-                "loss off (flow_aux_weight: 0 for tfdatv2)."
+                "loss off (flow_aux_weight: 0 for tfdatv2). A run resumed after the "
+                "loss has annealed away (flow_aux_anneal_iters) is allowed."
             )
 
     def optimize_parameters(
@@ -1114,11 +1117,15 @@ class SRModel(BaseModel):
         return out_final[:, :, : h * scale, : w * scale]
 
     def _inference_net(self) -> nn.Module:
-        """The network test() runs: the EMA model if there is one, without DDP."""
+        """The network test() runs: the EMA model if there is one, without a
+        DDP or DataParallel wrapper."""
         net = self.net_g_ema if self.net_g_ema is not None else self.net_g
         # Validation runs on rank 0 only, so it must not go through the DDP
         # wrapper, whose forward syncs buffers with the other ranks.
-        if isinstance(net, DistributedDataParallel):
+        # DataParallel would build new replicas on every forward, so DIS2 would
+        # fuse on each replica and never reuse the cache of the bare module;
+        # validation images are batch 1 and only reach one GPU anyway.
+        if isinstance(net, DataParallel | DistributedDataParallel):
             net = net.module
         return net
 

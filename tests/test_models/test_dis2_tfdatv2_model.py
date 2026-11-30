@@ -230,8 +230,31 @@ def test_dataparallel_with_flow_aux_loss_raises_until_annealed(
     model, _ = _train_model(tmp_path, monkeypatch)  # anneals over 3 iterations
     with pytest.raises(ValueError, match="DataParallel"):
         model.set_current_iter(1)
+    # a validation pass that raised leaves self.is_train False; still checked
+    model.is_train = False
+    with pytest.raises(ValueError, match="DataParallel"):
+        model.set_current_iter(2)
     # a run resumed after the anneal no longer computes the loss
     model.set_current_iter(3)
+
+
+@pytest.mark.skipif(not _can_wrap_dataparallel(), reason="CUDA has no devices")
+def test_inference_net_unwraps_dataparallel() -> None:
+    # Through DataParallel every forward runs on fresh replicas, which would
+    # fuse DIS2 again on each one instead of using the validation cache.
+    model = SRModel(
+        ReduxOptions(
+            name="cache",
+            scale=2,
+            num_gpu=0,
+            path=PathOptions(),
+            network_g={"type": "compact", "num_feat": 8, "num_conv": 1},
+        )
+    )
+    net = dis2_fast(scale=2, num_features=16, num_convs=2)
+    model.net_g = DataParallel(net)
+    model.net_g_ema = None
+    assert model._inference_net() is net  # noqa: SLF001
 
 
 class _FakeGraphStep:
