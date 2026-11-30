@@ -10,16 +10,23 @@ import os
 import statistics
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Self
 
 # A window counts as starved at or above this share of its time spent waiting.
 STARVED_SHARE = 0.2
 # Consecutive starved windows (after the first, warmup window) before warning.
 STARVED_WINDOWS = 3
+# Images whose median pixel count is at least this many crops get the tiling hint.
+TILE_HINT_RATIO = 16
 
 
 class DataWaitMeter:
-    """Accumulates the time spent blocked on the data loader since the last take()."""
+    """Accumulates the time spent inside ``with meter:`` since the last take().
+
+    The training loop uses one for waiting on the data loader and one for
+    checkpoint saves and validation, which it leaves out of the logging window.
+    """
 
     def __init__(self) -> None:
         self.waited = 0.0
@@ -38,21 +45,49 @@ class DataWaitMeter:
 
 
 class StarvationWarning:
-    """Decides when to warn: STARVED_WINDOWS starved windows in a row, once per run."""
+    """Decides when to warn: STARVED_WINDOWS starved windows in a row, once per run.
+
+    A window with a save or validation in it is ``paused``: the loader refilled its
+    queue during the pause, so the window reads lower than the steady state. A
+    starved reading still counts, but a healthy one doesn't break the streak, so a
+    run that validates every few windows can still be warned.
+    """
 
     def __init__(self) -> None:
         self.streak = 0
         self.warned = False
 
-    def update(self, share: float) -> bool:
-        self.streak = self.streak + 1 if share >= STARVED_SHARE else 0
+    def update(self, share: float, paused: bool = False) -> bool:
+        if share >= STARVED_SHARE:
+            self.streak += 1
+        elif not paused:
+            self.streak = 0
         if self.warned or self.streak < STARVED_WINDOWS:
             return False
         self.warned = True
         return True
 
 
+@dataclass(frozen=True)
+class LoaderSetup:
+    """What the starvation warning knows about the training data, so it only
+    suggests changes that would make a difference."""
+
+    workers: int | None = None
+    # hint about images much larger than the crop, if they are
+    size_hint: str | None = None
+    # the sampled training images are already libvips .v files
+    vips: bool = False
+    # decoded_cache_mib setting; None when the dataset has no decoded cache
+    decoded_cache_mib: int | None = None
+
+
 def _image_paths(dataset: Any, limit: int) -> list[str]:
+    """Up to ``limit`` training image paths, spread over the dataset.
+
+    Paired datasets store dicts, OTF datasets plain paths. LMDB keys and other
+    entries that aren't files on disk are left out.
+    """
     paths: Sequence[Any] = getattr(dataset, "paths", None) or []
     if not paths:
         return []
@@ -65,31 +100,35 @@ def _image_paths(dataset: Any, limit: int) -> list[str]:
     return out
 
 
-def hr_size_hint(
-    dataset: Any, gt_size: int | tuple[int, int], limit: int = 16
-) -> str | None:
+def hr_size_hint(paths: Sequence[str], crop: int | tuple[int, int]) -> str | None:
     """A remedy hint when the training images are much larger than the crop.
 
-    Reads only the headers of up to ``limit`` images, spread over the dataset.
-    Each sample decodes a whole image to take one crop, so a large image-to-crop
-    ratio makes decoding the loader's main cost.
+    ``crop`` is the size read from each image on disk, as an int (square) or
+    (width, height). Reads only the image headers. Each sample decodes a whole image
+    to take one crop, so a large image-to-crop ratio makes decoding the loader's
+    main cost. Never raises: files libvips can't read are left out.
     """
     try:
         import pyvips
 
+        crop_w, crop_h = (crop, crop) if isinstance(crop, int) else crop
+        if crop_w <= 0 or crop_h <= 0:
+            return None
         sizes = []
-        for path in _image_paths(dataset, limit):
-            img: Any = pyvips.Image.new_from_file(path)  # header only, lazy
-            sizes.append((img.width, img.height))
+        for path in paths:
+            try:
+                img: Any = pyvips.Image.new_from_file(path)  # header only, lazy
+                sizes.append((int(img.width), int(img.height)))
+            except Exception:  # noqa: BLE001, S112 - an unreadable file drops only itself
+                continue
+        if not sizes:
+            return None
+        width = statistics.median(w for w, _ in sizes)
+        height = statistics.median(h for _, h in sizes)
+        ratio = (width * height) / (crop_w * crop_h)
     except Exception:  # noqa: BLE001 - a hint must never stop training
         return None
-    if not sizes:
-        return None
-    crop_w, crop_h = (gt_size, gt_size) if isinstance(gt_size, int) else gt_size
-    width = statistics.median(w for w, _ in sizes)
-    height = statistics.median(h for _, h in sizes)
-    ratio = (width * height) / (crop_w * crop_h)
-    if ratio < 16:
+    if ratio < TILE_HINT_RATIO:
         return None
     return (
         f"The training images are about {width:.0f}x{height:.0f} for a "
@@ -100,26 +139,56 @@ def hr_size_hint(
     )
 
 
-def starvation_message(share: float, workers: int | None, hint: str | None) -> str:
+def describe_loader(
+    dataset: Any,
+    crop: int | tuple[int, int],
+    workers: int | None,
+    decoded_cache_mib: int | None,
+    limit: int = 16,
+) -> LoaderSetup:
+    """Look at up to ``limit`` training images. Never raises."""
+    try:
+        paths = _image_paths(dataset, limit)
+    except Exception:  # noqa: BLE001 - a hint must never stop training
+        paths = []
+    vips = bool(paths) and all(p.lower().endswith(".v") for p in paths)
+    return LoaderSetup(
+        workers=workers,
+        # a .v crop reads only the crop's pixels, so large images cost little
+        size_hint=None if vips else hr_size_hint(paths, crop),
+        vips=vips,
+        decoded_cache_mib=decoded_cache_mib,
+    )
+
+
+def starvation_message(share: float, setup: LoaderSetup) -> str:
     lines = [
         (
             f"Training spends {share:.0%} of its time waiting for the data loader, "
             "so the GPU is idle for that share. Options:"
         ),
     ]
-    if hint:
-        lines.append(f"  - {hint}")
-    if workers is not None:
+    if setup.size_hint:
+        lines.append(f"  - {setup.size_hint}")
+    if setup.workers is not None:
         lines.append(
-            f"  - Raise datasets.train.num_worker_per_gpu (now {workers}) if the "
-            "CPU has free cores."
+            f"  - Raise datasets.train.num_worker_per_gpu (now {setup.workers}) if "
+            "the CPU has free cores."
         )
-    lines.append(
-        "  - Store the images in a format that needs no decoding, such as libvips "
-        "'.v' files (scripts/data_preparation/convert_to_vips.py)."
-    )
-    lines.append(
-        "  - For paired datasets, datasets.train.decoded_cache_mib keeps decoded "
-        "images in memory, which helps when the whole dataset fits."
-    )
+    if not setup.vips:
+        lines.append(
+            "  - Store the images in a format that needs no decoding, such as "
+            "libvips '.v' files (scripts/data_preparation/convert_to_vips.py)."
+        )
+        if setup.decoded_cache_mib == 0:
+            lines.append(
+                "  - datasets.train.decoded_cache_mib keeps decoded images in "
+                "memory, which helps when the whole dataset fits."
+            )
+        elif setup.decoded_cache_mib:
+            lines.append(
+                "  - datasets.train.decoded_cache_mib is "
+                f"{setup.decoded_cache_mib} MiB per worker. It helps most when "
+                "every worker's cache holds the whole dataset."
+            )
     return "\n".join(lines)

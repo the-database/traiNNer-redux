@@ -1,3 +1,4 @@
+import importlib.util
 import logging
 import subprocess
 import sys
@@ -14,13 +15,33 @@ from traiNNer.utils import logger as logger_module
 from traiNNer.utils.data_wait import (
     STARVED_WINDOWS,
     DataWaitMeter,
+    LoaderSetup,
     StarvationWarning,
+    describe_loader,
     hr_size_hint,
     starvation_message,
 )
 from traiNNer.utils.img_util import vipsimfrompath
 
 ROOT = Path(__file__).resolve().parents[2]
+CONVERT_SCRIPT = ROOT / "scripts/data_preparation/convert_to_vips.py"
+
+
+def _load_convert_script() -> Any:
+    spec = importlib.util.spec_from_file_location("convert_to_vips", CONVERT_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_convert(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(CONVERT_SCRIPT), *args, "--workers", "1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def _png(path: Path, width: int, height: int) -> Path:
@@ -49,6 +70,20 @@ def test_warning_needs_consecutive_starved_windows_and_fires_once() -> None:
     assert not any(warning.update(0.9) for _ in range(10))
 
 
+def test_paused_window_counts_when_starved_but_never_resets_the_streak() -> None:
+    warning = StarvationWarning()
+    # validation every other window: the refilled queue makes those read healthy
+    assert not warning.update(0.5)
+    assert not warning.update(0.05, paused=True)
+    assert not warning.update(0.5)
+    assert warning.update(0.4, paused=True)
+    # an unpaused healthy window still resets
+    warning = StarvationWarning()
+    warning.update(0.5)
+    warning.update(0.05)
+    assert warning.streak == 0
+
+
 def test_hr_size_hint_only_for_images_much_larger_than_the_crop(
     tmp_path: Path,
 ) -> None:
@@ -56,22 +91,68 @@ def test_hr_size_hint_only_for_images_much_larger_than_the_crop(
     small = [_png(tmp_path / f"small{i}.png", 256, 256) for i in range(3)]
     # paired datasets store dicts, OTF datasets plain paths
     paired = SimpleNamespace(paths=[{"gt_path": str(p)} for p in big])
-    hint = hr_size_hint(paired, 128)
+    hint = describe_loader(paired, 128, 4, None).size_hint
     assert hint is not None
     assert "1024x768" in hint
     assert "128x128" in hint
-    assert hr_size_hint(SimpleNamespace(paths=[str(p) for p in small]), 128) is None
+    assert hr_size_hint([str(p) for p in small], 128) is None
+    # rectangular crops are (width, height)
+    assert hr_size_hint([str(p) for p in big], (128, 96)) is not None
     # no paths, or paths that aren't files (lmdb keys): no hint, no error
-    assert hr_size_hint(SimpleNamespace(paths=["not/a/file"]), 128) is None
-    assert hr_size_hint(object(), 128) is None
+    assert describe_loader(SimpleNamespace(paths=["x/y"]), 128, 4, 0).size_hint is None
+    assert describe_loader(object(), 128, 4, 0).size_hint is None
+
+
+def test_hr_size_hint_never_raises(tmp_path: Path) -> None:
+    big = [str(_png(tmp_path / f"big{i}.png", 1024, 768)) for i in range(3)]
+    # a crop of 0 (or a missing gt_size) gives no hint instead of ZeroDivisionError
+    assert hr_size_hint(big, 0) is None
+    assert hr_size_hint(big, (0, 64)) is None
+    # an unreadable file drops only itself, not the whole hint
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_bytes(b"not a png")
+    hint = hr_size_hint([*big, str(corrupt)], 128)
+    assert hint is not None
+    assert "1024x768" in hint
+    assert hr_size_hint([str(corrupt)], 128) is None
+
+
+def test_describe_loader_recognises_a_v_dataset(tmp_path: Path) -> None:
+    paths = []
+    for i in range(3):
+        img: Any = vipsimfrompath(str(_png(tmp_path / f"{i}.png", 1024, 768)))
+        img.vipssave(str(tmp_path / f"{i}.v"))
+        paths.append({"gt_path": str(tmp_path / f"{i}.v")})
+    setup = describe_loader(SimpleNamespace(paths=paths), 128, 4, 0)
+    # a .v crop reads only its own pixels, so image size doesn't matter
+    assert setup.vips
+    assert setup.size_hint is None
+    msg = starvation_message(0.5, setup)
+    assert "convert_to_vips.py" not in msg
+    assert "decoded_cache_mib" not in msg
+    assert "num_worker_per_gpu (now 4)" in msg
 
 
 def test_starvation_message_names_the_remedies() -> None:
-    msg = starvation_message(0.42, 8, "The training images are big.")
+    setup = LoaderSetup(
+        workers=8, size_hint="The training images are big.", decoded_cache_mib=0
+    )
+    msg = starvation_message(0.42, setup)
     assert "42%" in msg
     assert "The training images are big." in msg
     assert "num_worker_per_gpu (now 8)" in msg
     assert "convert_to_vips.py" in msg
+    assert "decoded_cache_mib keeps decoded images" in msg
+
+
+def test_starvation_message_follows_the_cache_setting() -> None:
+    # set already: say so instead of suggesting it
+    msg = starvation_message(0.5, LoaderSetup(workers=8, decoded_cache_mib=1024))
+    assert "decoded_cache_mib is 1024 MiB per worker" in msg
+    assert "keeps decoded images" not in msg
+    # a dataset without the cache (OTF, video): don't mention it
+    msg = starvation_message(0.5, LoaderSetup(workers=8, decoded_cache_mib=None))
+    assert "decoded_cache_mib" not in msg
 
 
 def test_unreachable_milestones() -> None:
@@ -84,7 +165,7 @@ def test_unreachable_milestones() -> None:
 
 
 def test_worker_lint(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(config_lint.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(config_lint, "usable_cpus", lambda: 8)
     opt: Any = SimpleNamespace(
         train=SimpleNamespace(scheduler=None),
         datasets={"train": SimpleNamespace(num_worker_per_gpu=6)},
@@ -98,6 +179,25 @@ def test_worker_lint(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "12 worker processes" in warnings[0]
     opt.num_gpu = 1
     assert config_lint.lint_training_config(opt, 1000) == []
+    # DDP: torchrun's LOCAL_WORLD_SIZE counts only this node's ranks
+    opt.dist, opt.world_size = True, 4
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    assert "12 worker processes" in config_lint.lint_training_config(opt, 1000)[0]
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    assert config_lint.lint_training_config(opt, 1000) == []
+
+
+def test_usable_cpus_respects_affinity_and_cgroup_quota(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(config_lint.os, "process_cpu_count", lambda: 16, raising=False)
+    cpu_max = tmp_path / "cpu.max"
+    monkeypatch.setattr(config_lint, "CGROUP_CPU_MAX", cpu_max)
+    assert config_lint.usable_cpus() == 16  # no cgroup file
+    cpu_max.write_text("max 100000\n")
+    assert config_lint.usable_cpus() == 16
+    cpu_max.write_text("250000 100000\n")  # docker run --cpus 2.5
+    assert config_lint.usable_cpus() == 3
 
 
 def test_message_logger_reports_data_wait_and_warns_once(
@@ -117,7 +217,9 @@ def test_message_logger_reports_data_wait_and_warns_once(
         train=SimpleNamespace(total_iter=1000),
         datasets={"train": SimpleNamespace(num_worker_per_gpu=4)},
     )
-    msg_logger = logger_module.MessageLogger(opt, 0, None, data_hint="HINT")
+    msg_logger = logger_module.MessageLogger(
+        opt, 0, None, loader_setup=LoaderSetup(workers=4, size_hint="HINT")
+    )
     msg_logger.logger = logging.getLogger("data_wait_test")
     caplog.set_level(logging.INFO, logger="data_wait_test")
 
@@ -143,6 +245,50 @@ def test_message_logger_reports_data_wait_and_warns_once(
     assert "HINT" in warnings[0].getMessage()
 
 
+def test_message_logger_leaves_saves_and_validation_out_of_the_window(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(logger_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        logger_module.torch.cuda,
+        "current_stream",
+        lambda: SimpleNamespace(synchronize=lambda: None),
+    )
+    monkeypatch.setattr(logger_module.torch.cuda, "max_memory_allocated", lambda: 0)
+    opt: Any = SimpleNamespace(
+        name="t",
+        logger=SimpleNamespace(print_freq=10, use_tb_logger=False),
+        train=SimpleNamespace(total_iter=1000),
+        datasets={"train": SimpleNamespace(num_worker_per_gpu=4)},
+    )
+    msg_logger = logger_module.MessageLogger(opt, 0, None)
+    msg_logger.logger = logging.getLogger("data_wait_pause_test")
+    caplog.set_level(logging.INFO, logger="data_wait_pause_test")
+
+    def log(it: int, waited: float, paused: float) -> None:
+        clock[0] += 10.0 + paused
+        msg_logger(
+            {
+                "epoch": 0,
+                "iter": it,
+                "lrs": [1e-4],
+                "samples_per_update": 8,
+                "data_wait_s": waited,
+                "paused_s": paused,
+            }
+        )
+
+    log(10, 9.0, 0.0)  # warmup
+    # validation after every window (val_freq == print_freq): 30 s of each 40 s
+    # window is validation, and the 3 s wait is 30% of the 10 s of training
+    for i in range(STARVED_WINDOWS):
+        log(20 + 10 * i, 3.0, 30.0)
+    assert "data wait: 30%" in caplog.text
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
 def test_convert_to_vips_keeps_pixels_and_layout(tmp_path: Path) -> None:
     src = tmp_path / "hr"
     (src / "sub").mkdir(parents=True)
@@ -152,17 +298,9 @@ def test_convert_to_vips_keeps_pixels_and_layout(tmp_path: Path) -> None:
         img: Any = pyvips.Image.new_from_array(arr)
         img.copy(interpretation="srgb").pngsave(str(src / name))
     out = tmp_path / "hr_v"
-    subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "scripts/data_preparation/convert_to_vips.py"),
-            str(src),
-            str(out),
-            "--workers",
-            "1",
-        ],
-        check=True,
-    )
+    result = _run_convert(str(src), str(out))
+    assert result.returncode == 0, result.stderr
+    assert "2 converted, 0 failed" in result.stdout
     for name in ("a", "sub/b"):
         expected = vipsimfrompath(str(src / f"{name}.png")).numpy()
         actual = vipsimfrompath(str(out / f"{name}.v")).numpy()
@@ -172,3 +310,66 @@ def test_convert_to_vips_keeps_pixels_and_layout(tmp_path: Path) -> None:
         p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()
     ) == ["a.v", "sub/b.v"]
     assert not any(p.name.endswith(".converting") for p in tmp_path.iterdir())
+
+
+def _write_png(path: Path) -> None:
+    arr = np.zeros((8, 8, 3), dtype=np.uint8)
+    img: Any = pyvips.Image.new_from_array(arr)
+    img.copy(interpretation="srgb").pngsave(str(path))
+
+
+def test_convert_to_vips_stops_on_duplicate_destinations(tmp_path: Path) -> None:
+    src = tmp_path / "hr"
+    (src / "sub").mkdir(parents=True)
+    for name in ("a.png", "a.jpg", "b.png", "sub/c.png", "sub/c.webp"):
+        img: Any = pyvips.Image.new_from_array(np.zeros((8, 8, 3), dtype=np.uint8))
+        img.copy(interpretation="srgb").write_to_file(str(src / name))
+    out = tmp_path / "hr_v"
+    result = _run_convert(str(src), str(out))
+    assert result.returncode != 0
+    assert "a.jpg, a.png" in result.stderr
+    assert "c.png, " in result.stderr
+    assert "b.png" not in result.stderr
+    # nothing is converted until the names are fixed
+    assert not out.exists()
+
+
+def test_convert_to_vips_skips_unreadable_files(tmp_path: Path) -> None:
+    src = tmp_path / "hr"
+    src.mkdir()
+    _write_png(src / "good.png")
+    (src / "corrupt.png").write_bytes(b"not a png")
+    # macOS metadata file: training's scandir skips it, so the script does too
+    (src / "._good.png").write_bytes(b"\x00\x05\x16\x07")
+    out = tmp_path / "hr_v"
+    result = _run_convert(str(src), str(out))
+    assert result.returncode == 1
+    assert "1 converted, 1 failed" in result.stdout
+    assert "corrupt.png" in result.stdout
+    assert "._good" not in result.stdout
+    assert sorted(p.name for p in out.iterdir()) == ["good.v"]
+    assert not any(p.name.endswith(".converting") for p in tmp_path.iterdir())
+
+
+def test_convert_to_vips_rerun_points_to_overwrite(tmp_path: Path) -> None:
+    src = tmp_path / "hr"
+    src.mkdir()
+    _write_png(src / "a.png")
+    out = tmp_path / "hr_v"
+    assert _run_convert(str(src), str(out)).returncode == 0
+    rerun = _run_convert(str(src), str(out))
+    assert "Nothing to convert" in rerun.stdout
+    assert "--overwrite" in rerun.stdout
+    assert "1 converted" in _run_convert(str(src), str(out), "--overwrite").stdout
+
+
+def test_convert_to_vips_clamps_workers_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _load_convert_script()
+    monkeypatch.setattr(script.sys, "platform", "win32")
+    assert script.clamp_workers(128) == 61
+    assert script.clamp_workers(8) == 8
+    assert script.clamp_workers(0) == 1
+    monkeypatch.setattr(script.sys, "platform", "linux")
+    assert script.clamp_workers(128) == 128
