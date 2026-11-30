@@ -1,8 +1,14 @@
+import random
 from os import path as osp
+from pathlib import Path
+from typing import Any
 
 import msgspec
 import pytest
+import torch
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
+from traiNNer.data.single_video_dataset import SingleVideoDataset
+from traiNNer.utils.img_util import vipsimfrompath
 from traiNNer.utils.options import derive_train_patch_size
 from traiNNer.utils.redux_options import DatasetOptions
 
@@ -146,3 +152,60 @@ def test_pairedvideodataset_rectangular_crop(
         assert "lq" in result and "gt" in result
         assert result["lq"].shape == (clip_size, 3, h, w)
         assert result["gt"].shape == (3, h * scale, w * scale)
+
+
+def test_video_datasets_read_converted_v_frames(tmp_path: Path) -> None:
+    """Frames converted by scripts/data_preparation/convert_to_vips.py load the
+    same clips, with the same pixels, as the PNG frames."""
+    roots = {}
+    for side in ("hr", "lr"):
+        src = Path("datasets/train/video") / side
+        dst = tmp_path / side
+        dst.mkdir()
+        for png in src.glob("*.png"):
+            img: Any = vipsimfrompath(str(png))
+            img.vipssave(str(dst / f"{png.stem}.v"))
+        roots[side] = (str(src), str(dst))
+
+    def opts(side_index: int) -> DatasetOptions:
+        return DatasetOptions(
+            name="Test",
+            type="PairedVideoDataset",
+            dataroot_gt=[roots["hr"][side_index]],
+            dataroot_lq=[roots["lr"][side_index]],
+            clip_size=5,
+            scale=2,
+            gt_size=64,
+            use_hflip=False,
+            use_rot=False,
+            phase="train",
+        )
+
+    png_set, v_set = PairedVideoDataset(opts(0)), PairedVideoDataset(opts(1))
+    assert len(v_set) == len(png_set) > 0
+    for i in (0, len(v_set) - 1):
+        random.seed(i)
+        expected: dict[str, Any] = dict(png_set[i])
+        random.seed(i)
+        actual: dict[str, Any] = dict(v_set[i])
+        assert str(actual["gt_path"]).endswith(".v")
+        torch.testing.assert_close(actual["lq"], expected["lq"], rtol=0, atol=0)
+        torch.testing.assert_close(actual["gt"], expected["gt"], rtol=0, atol=0)
+
+    single = [
+        SingleVideoDataset(
+            DatasetOptions(
+                name="Test",
+                type="SingleVideoDataset",
+                dataroot_lq=[roots["lr"][k]],
+                clip_size=5,
+                scale=2,
+                phase="val",
+            )
+        )
+        for k in (0, 1)
+    ]
+    assert len(single[1]) == len(single[0]) > 0
+    png_clip: dict[str, Any] = dict(single[0][0])
+    v_clip: dict[str, Any] = dict(single[1][0])
+    torch.testing.assert_close(v_clip["lq"], png_clip["lq"], rtol=0, atol=0)
