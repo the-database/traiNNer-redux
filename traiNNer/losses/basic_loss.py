@@ -140,17 +140,20 @@ class CharbonnierLoss(nn.Module):
 class FFTLoss(nn.Module):
     def __init__(self, loss_weight: float = 1.0, reduction: str = "mean") -> None:
         super().__init__()
+        if reduction not in ("mean", "sum", "none"):
+            raise ValueError(f"Unsupported reduction mode: {reduction}")
         self.loss_weight = loss_weight
-        self.criterion = torch.nn.L1Loss(reduction=reduction)
+        self.reduction = reduction
 
     def forward(self, pred: Tensor, target: Tensor) -> Tensor:
-        pred_fft = torch.fft.rfft2(pred)
-        target_fft = torch.fft.rfft2(target)
-
-        pred_fft = torch.stack([pred_fft.real, pred_fft.imag], dim=-1)
-        target_fft = torch.stack([target_fft.real, target_fft.imag], dim=-1)
-
-        return self.criterion(pred_fft, target_fft)
+        # rfft2 is linear, so one FFT of the residual equals the difference of two
+        # FFTs. view_as_real gives the same (..., 2) layout as stacking real/imag.
+        diff = torch.view_as_real(torch.fft.rfft2(pred - target)).abs()
+        if self.reduction == "mean":
+            return diff.mean()
+        if self.reduction == "sum":
+            return diff.sum()
+        return diff
 
 
 @LOSS_REGISTRY.register()

@@ -215,9 +215,17 @@ class ECB(nn.Module):
         return y
 
     def train(self, mode: bool = True) -> ECB:
-        # a training step changes the weights the cached kernel was fused from
-        self._rep_cache = None
+        # A training step changes the weights the cached kernel was fused from.
+        # Inside a cache_rep_params() block the weights are fixed by contract, so
+        # the eval()/train() toggles around each validation image keep the cache.
+        if not self._cache_rep:
+            self._rep_cache = None
         return super().train(mode)
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        # loading new weights, even inside a cache_rep_params() block
+        self._rep_cache = None
+        super()._load_from_state_dict(*args, **kwargs)
 
     def __getstate__(self) -> dict[str, Any]:
         # A copy or pickle (deepcopy for an EMA, torch.save) is outside the
@@ -421,8 +429,10 @@ class DIS2(nn.Module):
         The weights must not change inside the block. That can't be checked
         automatically: ema_pytorch writes the EMA weights through ``.data``,
         which bumps no version counter, so an always-on cache would go stale
-        there. The cache is used only without autograd and is dropped on exit
-        and on ``train()``.
+        there. The cache is used only without autograd and is dropped on exit,
+        on ``load_state_dict()``, and on ``train()``/``eval()`` outside a block
+        (inside one they keep it, so a validation pass can toggle the mode
+        around each image).
         """
         ecbs = [m for m in self.modules() if isinstance(m, ECB) and not m.deploy]
         previous = [m._cache_rep for m in ecbs]  # noqa: SLF001
