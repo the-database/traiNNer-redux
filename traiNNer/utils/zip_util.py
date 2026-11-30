@@ -167,14 +167,14 @@ def wrapper_prefixes(names: Iterable[str]) -> list[str]:
     content = [n for n in names if "/" in n or n.lower().endswith(_MEDIA_EXTS)]
     if not content:
         return []
-    common = osp.commonprefix(content)
-    common = common[: common.rfind("/") + 1]
-    prefixes: list[str] = []
-    pos = common.find("/")
-    while pos > 0:
-        prefixes.append(common[: pos + 1])
-        pos = common.find("/", pos + 1)
-    return prefixes
+    # compare whole folder names, so hr/ and hr2/ share no wrapper
+    folders = [n.split("/")[:-1] for n in content]
+    common: list[str] = []
+    for parts in zip(*folders, strict=False):
+        if any(p != parts[0] for p in parts):
+            break
+        common.append(parts[0])
+    return ["/".join(common[: i + 1]) + "/" for i in range(len(common))]
 
 
 def is_role_wrapper(prefix: str, root: str) -> bool:
@@ -349,8 +349,7 @@ def _check_local_header(
     if (
         compress_type == zipfile.ZIP_STORED
         and not flags & _LFH_FLAG_DATA_DESCRIPTOR
-        and comp_size != 0xFFFFFFFF
-        and comp_size != file_size
+        and comp_size not in (0xFFFFFFFF, file_size)
     ):
         return None
     if name_len != len(name_bytes) or head[_LFH_SIZE:] != name_bytes:
@@ -527,8 +526,8 @@ def _map_index_file(idx_path: str) -> mmap.mmap | None:
 def _same_bytes(mm: mmap.mmap, data: bytes) -> bool:
     if len(mm) != len(data):
         return False
-    with memoryview(mm) as view:
-        return view == data
+    with memoryview(mm) as view, memoryview(data) as expected:
+        return view == expected
 
 
 def _publish_index(cache_dir: str, idx_path: str, data: bytes) -> mmap.mmap | None:
