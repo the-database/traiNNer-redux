@@ -12,7 +12,9 @@ The maintainer tested 2,000 image pairs with a decoded footprint of 1,594 MiB, e
 
 ### Is the data loader the limit?
 
-The performance part of each log line includes `data wait`. This is the share of the logging interval the training loop spent waiting for the next batch, and TensorBoard records it as `performance/data_wait`. Near 0% means the GPU sets the pace. A high value means the GPU waits for images, and GPU-side settings such as `use_cuda_graph` or `fused_training` can't help until loading gets faster. If the wait stays at or above 20% for three intervals after the first one, training logs one warning with suggestions.
+The performance part of each log line includes `data wait`. This is the share of the logging interval the training loop spent waiting for the next batch, and TensorBoard records it as `performance/data_wait`. Time spent saving checkpoints and validating is left out of the interval. Near 0% means the GPU sets the pace. A high value means the GPU waits for images, and GPU-side settings such as `use_cuda_graph` or `fused_training` can't help until loading gets faster. If the wait stays at or above 20% for three intervals after the first one, training logs one warning with suggestions.
+
+With multiple GPUs (DDP), only the first GPU's process reports `data wait`. If another process's loader is the slow one, the first process waits for it inside the gradient sync on the GPU instead, so its `data wait` stays low while `it/s` drops.
 
 To make loading faster:
 
@@ -22,23 +24,24 @@ To make loading faster:
 
 ### Choosing a dataset format
 
-Loose PNG files are the default and are fine when the GPU sets the pace. Two other formats can help, each with a different trade-off. Neither is better overall: pick the one that fits what limits you.
+Loose PNG files are the default and are fine when the GPU sets the pace. When decoding limits the loader, libvips `.v` files trade disk space for loading speed.
 
-| | libvips `.v` files | Store ZIP of PNGs |
+| | Loose PNG | libvips `.v` files |
 |---|---|---|
-| **What it saves** | Decoding. Each sample reads its crop without decoding the image | File opens. The whole dataset is one file |
-| **Loader speed** | 1.5–1.7 ms per paired sample, against 6–18 ms for PNG | About the same as loose PNG on a local SSD. Faster where opening many small files is slow: network drives, WSL `/mnt/c`, very large folders |
-| **Disk space** | Raw pixels: 1.1–2.7× PNG on photos, more on flat art such as anime | About the size of the PNGs |
-| **Good for** | Training runs where decoding limits the loader, with disk space to spare | Storing and sharing datasets, and slow or many-file file systems |
+| **Loader time per paired sample, 512px tiles** | 2.2 ms | 0.4 ms |
+| **Loader time per paired sample, 2040×1356 images** | 11 ms | 0.4 ms |
+| **Disk space** | Compressed | Raw pixels: 1.1–2.7× PNG on photos, more on flat art such as anime |
+| **Opens in image viewers** | Yes | No |
 
-The timings are single-threaded `PairedImageDataset` calls with a warm page cache, on 512px tiles and on DF2K-size images, with a 256px HR crop. A common setup uses both: keep the dataset as a Store ZIP, and convert a `.v` working copy for a run that is limited by decoding.
+The timings are the median of single-threaded `PairedImageDataset` calls on one CPU (Ryzen 9 9950X3D), with a warm page cache and a 256px HR crop at 4x. Other CPUs give different times, but a similar ratio. For comparison, `decoded_cache_mib` large enough to hold the dataset took 0.25 ms per sample on both sizes, at the cost of that RAM in every worker.
 
-**`.v` files.** They hold uncompressed pixels that libvips memory-maps, so reading a crop skips decoding entirely. All loader workers share one copy in the OS page cache instead of keeping a cache each. Convert each folder with `python scripts/data_preparation/convert_to_vips.py <input folder> <output folder>`, then point `dataroot_gt`/`dataroot_lq` at the new folders. The script applies ICC profiles the same way training does, so the loader gets the same pixels. Before converting, consider these trade-offs:
+**`.v` files.** They hold uncompressed pixels that libvips memory-maps, so reading a crop skips decoding entirely, and a large image costs no more than a small one. All loader workers share one copy in the OS page cache instead of keeping a cache each. Convert each folder with `python scripts/data_preparation/convert_to_vips.py <input folder> <output folder>`, then point `dataroot_gt`/`dataroot_lq` at the new folders. The script applies ICC profiles the same way training does, so the loader gets the same pixels. It keeps subfolders and file names, so HR and LR folders still pair, and it stops with an error if two images would become the same `.v` file (such as `a.png` and `a.jpg`). Files it can't read are skipped and listed at the end. Before converting, consider these trade-offs:
 
 - **Disk space:** a `.v` file is the size of the raw pixels, 3 bytes per pixel for 8-bit RGB and 6 for 16-bit.
 - **Cold disks are unmeasured.** The speed above assumes the files are in the OS page cache or on a fast SSD. On a slow disk with a dataset larger than RAM, reading uncompressed pixels can cost more than decoding a smaller PNG.
-- **Keep the originals.** Common image viewers can't open `.v`, so treat the `.v` folders as a working copy, and convert both HR and LR again when the dataset changes.
-- **No `.v` inside a ZIP.** `.v` files can't be read from inside a ZIP: the ZIP reader passes image bytes to libvips, which can't load `.v` from memory.
+- **Keep the originals.** Common image viewers can't open `.v`, so treat the `.v` folders as a working copy.
+- **Converting again:** the script skips images whose `.v` file already exists, so an interrupted run picks up where it stopped. After the source images change, convert both HR and LR again with `--overwrite`.
+- **Where `.v` works:** datasets that scan folders (paired, single and OTF image datasets, and the video datasets) pick up `.v` files. A `meta_info` file lists file names with their extensions, so change them to `.v` (for example `0001.png` to `0001.v`) or the names won't match.
 
 This excerpt shows the settings for the eight-block, 64-feature SPANF3 model in an existing 2x paired-image training config.
 
