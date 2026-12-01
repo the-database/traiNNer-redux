@@ -36,7 +36,7 @@ from traiNNer.losses.line_distiller_loss import LineDistillerLoss
 from traiNNer.losses.perceptual_anime_loss import PerceptualAnimeLoss
 from traiNNer.losses.perceptual_loss import PerceptualLoss
 from traiNNer.metrics import calculate_metric
-from traiNNer.models.base_model import BaseModel
+from traiNNer.models.base_model import BaseModel, val_dataset_identity
 from traiNNer.utils import get_root_logger, imwrite, tensor2img
 from traiNNer.utils.amp_util import (
     grad_scaler_scale,
@@ -1443,7 +1443,10 @@ class SRModel(BaseModel):
                     self.opt.val.metrics.keys(), 0
                 )
             # initialize the best metric results for each dataset_name (supporting multiple validation datasets)
-            self._initialize_best_metric_results(dataset_name)
+            self._initialize_best_metric_results(
+                dataset_name,
+                val_dataset_identity(dataloader.dataset.opt, len(dataloader.dataset)),
+            )
         # zero self.metric_results
         if self.with_metrics:
             self.metric_results = dict.fromkeys(self.metric_results, 0)

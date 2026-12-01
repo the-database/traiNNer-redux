@@ -24,6 +24,7 @@ from traiNNer.data.data_sampler import EnlargedSampler
 from traiNNer.data.paired_image_dataset import PairedImageDataset
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
 from traiNNer.data.prefetch_dataloader import CPUPrefetcher, CUDAPrefetcher
+from traiNNer.metrics.net_cache import metric_net_cache
 from traiNNer.models import build_model
 from traiNNer.utils import (
     MessageLogger,
@@ -421,9 +422,12 @@ def train_pipeline(root_path: str) -> None:
             else:
                 logger.info("Finishing the current optimizer update before saving.")
 
-    def save(step: int) -> None:
+    def save(step: int, state_only: bool = False) -> None:
         try:
-            model.save(epoch if step != -1 else -1, step)
+            if state_only:
+                model.save_training_state(epoch, step)
+            else:
+                model.save(epoch if step != -1 else -1, step)
         except Exception:
             if opt.dist:
                 any_rank(True)
@@ -435,10 +439,16 @@ def train_pipeline(root_path: str) -> None:
 
     def validate(step: int) -> None:
         if opt.val is not None:
-            for val_loader in val_loaders:
-                model.validation(
-                    val_loader, step, tb_logger, opt.val.save_img, len(val_loaders) > 1
-                )
+            # one metric network build per validation pass, shared by all val datasets
+            with metric_net_cache():
+                for val_loader in val_loaders:
+                    model.validation(
+                        val_loader,
+                        step,
+                        tb_logger,
+                        opt.val.save_img,
+                        len(val_loaders) > 1,
+                    )
 
     previous_handler = signal.signal(signal.SIGINT, request_stop)
     logger.info("Start training from epoch: %d, iter: %d.", epoch, current_iter)
@@ -510,6 +520,11 @@ def train_pipeline(root_path: str) -> None:
                 ):
                     validate(update)
                     last_validated = update
+                    if last_saved == update:
+                        # N.state and the weights were on disk before this
+                        # validation started; write N.state again so it holds
+                        # this validation's best.
+                        save(update, state_only=True)
 
         if current_iter != last_saved:
             can_recover = False
@@ -518,6 +533,9 @@ def train_pipeline(root_path: str) -> None:
             save(-1)
             if val_loaders and last_validated != current_iter:
                 validate(current_iter)
+                # the last state is already on disk; write it again with this
+                # validation's best
+                save(current_iter, state_only=True)
     except Exception:
         if can_recover and not opt.dist:
             try:

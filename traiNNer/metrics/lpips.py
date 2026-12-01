@@ -5,6 +5,7 @@ import torch
 from torch import Tensor
 
 from traiNNer.archs.lpips_arch import LPIPS
+from traiNNer.metrics.net_cache import get_metric_net
 from traiNNer.utils.img_util import img2batchedtensor
 from traiNNer.utils.registry import METRIC_REGISTRY
 
@@ -21,8 +22,7 @@ def calculate_lpips(
         f"Image shapes are different: {img.shape}, {img2.shape}."
     )
 
-    loss = LPIPS(net=net).to(device)
-    loss.eval()
+    loss = get_metric_net(("lpips", net, device), lambda: LPIPS(net=net).to(device))
 
     with torch.inference_mode():
         return loss(
