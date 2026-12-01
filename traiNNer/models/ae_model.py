@@ -133,6 +133,12 @@ class AEModel(BaseModel):
         train_opt = self.opt.train
         assert train_opt is not None
 
+        if train_opt.aux_crop_size:
+            raise ValueError(
+                "aux_crop_size isn't supported by the autoencoder model (network_ae); "
+                "set it to 0."
+            )
+
         logger = get_root_logger()
 
         self.use_loss_scaling = self.use_amp and self.amp_dtype == torch.float16
