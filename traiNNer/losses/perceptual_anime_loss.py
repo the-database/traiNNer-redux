@@ -109,6 +109,7 @@ def resnet50(
             state = torch.hub.load_state_dict_from_url(
                 "https://github.com/RF5/danbooru-pretrained/releases/download/v0.1/resnet50-13306192.pth",
                 progress=progress,
+                map_location="cpu",
             )
             old_keys = list(state)
             for old_key in old_keys:

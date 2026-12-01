@@ -28,6 +28,7 @@ def _model(
     reuse: bool,
     accum_iter: int,
     network_d: str | None = None,
+    aux_crop_size: int = 0,
 ) -> SRModel:
     with open(osp.join(ROOT, "options/_templates/train/SPAN/SPAN_S_gan.yml")) as f:
         cfg = yaml.safe_load(f)
@@ -36,6 +37,7 @@ def _model(
     cfg["val"]["val_enabled"] = False
     cfg["use_amp"] = False
     cfg["train"]["reuse_d_fake_forward"] = reuse
+    cfg["train"]["aux_crop_size"] = aux_crop_size
     if network_d is not None:
         cfg["network_d"] = {"type": network_d}
     cfg_path = tmp_path / f"reuse_{reuse}.yml"
@@ -57,10 +59,13 @@ def _pair(
     accum_iter: int = 1,
     network_d: str | None = None,
     freeze_power_iteration: bool = True,
+    aux_crop_size: int = 0,
 ) -> dict[bool, SRModel]:
     """The default and the reuse model, with the same weights."""
     models = {
-        reuse: _model(tmp_path, monkeypatch, reuse, accum_iter, network_d)
+        reuse: _model(
+            tmp_path, monkeypatch, reuse, accum_iter, network_d, aux_crop_size
+        )
         for reuse in (False, True)
     }
     base, reuse = models[False], models[True]
@@ -133,6 +138,8 @@ def _batches(iters: int, accum_iter: int) -> list[list[DataFeed]]:
 
 def _train(models: Iterable[SRModel], batches: list[list[DataFeed]]) -> None:
     for model in models:
+        # the same aux_crop_size windows for every model
+        torch.manual_seed(2)
         for it, micro in enumerate(batches, start=1):
             for i, batch in enumerate(micro):
                 model.feed_data(batch)
@@ -144,19 +151,25 @@ def _params(net: nn.Module) -> list[Tensor]:
 
 
 @pytest.mark.parametrize(
-    ("accum_iter", "freeze_power_iteration"), [(1, True), (2, True), (1, False)]
+    ("accum_iter", "freeze_power_iteration", "aux_crop_size"),
+    [(1, True, 0), (2, True, 0), (1, False, 0), (1, True, 32), (2, True, 32)],
 )
 def test_reuse_d_fake_forward_matches_default(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
     accum_iter: int,
     freeze_power_iteration: bool,
+    aux_crop_size: int,
 ) -> None:
+    # With aux_crop_size, D runs on the window of the full-size detached copy, so
+    # the GAN gradient handed back to the output is output-shaped (zero outside
+    # the window) and the backward is the same as without it.
     models = _pair(
         tmp_path,
         monkeypatch,
         accum_iter,
         freeze_power_iteration=freeze_power_iteration,
+        aux_crop_size=aux_crop_size,
     )
     base, reuse = models[False], models[True]
     forwards = {k: _count_d_forwards(m) for k, m in models.items()}
