@@ -5,7 +5,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 import pytest
@@ -13,6 +13,7 @@ import pyvips
 from traiNNer.utils import config_lint
 from traiNNer.utils import logger as logger_module
 from traiNNer.utils.data_wait import (
+    HEALTHY_PAUSED_WINDOWS,
     STARVED_WINDOWS,
     DataWaitMeter,
     LoaderSetup,
@@ -84,6 +85,19 @@ def test_paused_window_counts_when_starved_but_never_resets_the_streak() -> None
     assert warning.streak == 0
 
 
+def test_healthy_paused_windows_in_a_row_reset_the_streak() -> None:
+    # val_freq == print_freq: every window is paused. Starved windows far apart,
+    # with healthy ones between them, must not add up to a warning.
+    warning = StarvationWarning()
+    for _ in range(STARVED_WINDOWS + 2):
+        assert not warning.update(0.3, paused=True)
+        for _ in range(HEALTHY_PAUSED_WINDOWS):
+            assert not warning.update(0.0, paused=True)
+    # starved windows in a row still warn when every window is paused
+    assert not any(warning.update(0.3, paused=True) for _ in range(STARVED_WINDOWS - 1))
+    assert warning.update(0.3, paused=True)
+
+
 def test_hr_size_hint_only_for_images_much_larger_than_the_crop(
     tmp_path: Path,
 ) -> None:
@@ -101,6 +115,41 @@ def test_hr_size_hint_only_for_images_much_larger_than_the_crop(
     # no paths, or paths that aren't files (lmdb keys): no hint, no error
     assert describe_loader(SimpleNamespace(paths=["x/y"]), 128, 4, 0).size_hint is None
     assert describe_loader(object(), 128, 4, 0).size_hint is None
+
+
+def test_describe_loader_reads_video_datasets(tmp_path: Path) -> None:
+    big = [str(_png(tmp_path / f"s_{i}.png", 1024, 768)) for i in range(3)]
+    small = [str(_png(tmp_path / f"lr_{i}.png", 256, 192)) for i in range(3)]
+    # PairedVideoDataset: (lr_paths, hr_path) per clip; the HR frame is sized
+    paired = SimpleNamespace(clips=[(small, hr) for hr in big])
+    hint = describe_loader(paired, 128, 4, None).size_hint
+    assert hint is not None
+    assert "1024x768" in hint
+    # SingleVideoDataset: scene -> frame paths
+    single = SimpleNamespace(frames={"s": big})
+    assert describe_loader(single, 128, 4, None).size_hint is not None
+    # converted frames are recognised as .v
+    v_clips = []
+    for i, hr in enumerate(big):
+        img: Any = vipsimfrompath(hr)
+        img.vipssave(str(tmp_path / f"s_{i}.v"))
+        v_clips.append((small, str(tmp_path / f"s_{i}.v")))
+    setup = describe_loader(SimpleNamespace(clips=v_clips), 128, 4, None)
+    assert setup.vips
+    assert setup.size_hint is None
+
+
+def test_describe_loader_sizes_only_the_decoded_images(tmp_path: Path) -> None:
+    # .v files would pull the median toward their own size, so they're left out
+    pngs = [_png(tmp_path / f"p{i}.png", 256, 256) for i in range(2)]
+    paths = [{"gt_path": str(p)} for p in pngs]
+    for i in range(3):
+        img: Any = vipsimfrompath(str(_png(tmp_path / f"b{i}.png", 2048, 2048)))
+        img.vipssave(str(tmp_path / f"b{i}.v"))
+        paths.append({"gt_path": str(tmp_path / f"b{i}.v")})
+    setup = describe_loader(SimpleNamespace(paths=paths), 128, 4, 0)
+    assert not setup.vips
+    assert setup.size_hint is None
 
 
 def test_hr_size_hint_never_raises(tmp_path: Path) -> None:
@@ -131,6 +180,11 @@ def test_describe_loader_recognises_a_v_dataset(tmp_path: Path) -> None:
     assert "convert_to_vips.py" not in msg
     assert "decoded_cache_mib" not in msg
     assert "num_worker_per_gpu (now 4)" in msg
+    # without a worker count there is still something to try
+    msg = starvation_message(0.5, LoaderSetup(workers=None, vips=True))
+    assert msg.splitlines()[-1] == (
+        "  - Raise datasets.train.num_worker_per_gpu if the CPU has free cores."
+    )
 
 
 def test_starvation_message_names_the_remedies() -> None:
@@ -198,6 +252,8 @@ def test_usable_cpus_respects_affinity_and_cgroup_quota(
     assert config_lint.usable_cpus() == 16
     cpu_max.write_text("250000 100000\n")  # docker run --cpus 2.5
     assert config_lint.usable_cpus() == 3
+    cpu_max.write_text("250000 0\n")  # malformed: ignored
+    assert config_lint.usable_cpus() == 16
 
 
 def test_message_logger_reports_data_wait_and_warns_once(
@@ -373,3 +429,148 @@ def test_convert_to_vips_clamps_workers_on_windows(
     assert script.clamp_workers(0) == 1
     monkeypatch.setattr(script.sys, "platform", "linux")
     assert script.clamp_workers(128) == 128
+
+
+def test_convert_to_vips_errors_on_a_missing_input_folder(tmp_path: Path) -> None:
+    result = _run_convert(str(tmp_path / "missing"), str(tmp_path / "out"))
+    assert result.returncode != 0
+    assert "Input folder not found" in result.stderr
+    assert not (tmp_path / "out").exists()
+
+
+def test_convert_to_vips_folds_case_on_windows_and_macos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _load_convert_script()
+    for platform in ("win32", "darwin"):
+        monkeypatch.setattr(script.sys, "platform", platform)
+        assert script.destination_key(Path("x.v")) == script.destination_key(
+            Path("X.v")
+        )
+    monkeypatch.setattr(script.sys, "platform", "linux")
+    assert script.destination_key(Path("x.v")) != script.destination_key(Path("X.v"))
+
+
+def test_convert_to_vips_stops_once_when_the_pool_breaks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+
+    script = _load_convert_script()
+    src = tmp_path / "hr"
+    src.mkdir()
+    for name in ("a", "b", "c"):
+        _write_png(src / f"{name}.png")
+
+    class BrokenPool:
+        """A pool whose worker died: every future fails with BrokenProcessPool."""
+
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def submit(self, *_: object) -> Future[None]:
+            future: Future[None] = Future()
+            future.set_exception(BrokenProcessPool("terminated abruptly"))
+            return future
+
+    monkeypatch.setattr(script, "ProcessPoolExecutor", BrokenPool)
+    monkeypatch.setattr(
+        script.sys, "argv", ["convert_to_vips.py", str(src), str(tmp_path / "out")]
+    )
+    with pytest.raises(SystemExit) as exc:
+        script.main()
+    assert "fewer --workers" in str(exc.value.code)
+    assert "could not be read" not in capsys.readouterr().out
+    assert not any(p.name.endswith(".converting") for p in tmp_path.iterdir())
+
+
+def test_convert_to_vips_workers_do_not_import_torch(tmp_path: Path) -> None:
+    # On Windows each worker is spawned and re-imports the script; torch there
+    # costs ~1.8 GiB of commit memory per worker. Spawn one here the same way.
+    src = tmp_path / "a.png"
+    _write_png(src)
+    (tmp_path / "tmp").mkdir()
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        f"""
+import multiprocessing
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, {str(CONVERT_SCRIPT.parent)!r})
+import convert_to_vips
+
+
+def probe(src, dst, tmp_dir):
+    convert_to_vips.convert(src, dst, tmp_dir)
+    return [m for m in ("torch", "traiNNer") if m in sys.modules]
+
+
+if __name__ == "__main__":
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
+        args = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+        print("loaded:", pool.submit(probe, *args).result())
+"""
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(driver),
+            str(src),
+            str(tmp_path / "a.v"),
+            str(tmp_path / "tmp"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "loaded: []" in result.stdout
+    assert (tmp_path / "a.v").is_file()
+
+
+def _icc_tagged_png(path: Path) -> Path:
+    arr = np.random.default_rng(1).integers(0, 256, (8, 8, 3), dtype=np.uint8)
+    img: Any = pyvips.Image.new_from_array(arr).copy(interpretation="srgb")
+    img.icc_transform("p3").pngsave(str(path))  # embeds the P3 profile
+    return path
+
+
+@pytest.mark.parametrize(
+    ("vips_format", "bands"),
+    [("uchar", 3), ("uchar", 4), ("ushort", 3), ("short", 1), ("float", 3), ("int", 1)],
+)
+def test_convert_script_loads_images_like_training(
+    tmp_path: Path, vips_format: str, bands: int
+) -> None:
+    # the script keeps its own copy of vipsimfrompath so its workers don't import
+    # torch; it must give the same pixels as training's
+    script = _load_convert_script()
+    arr = np.random.default_rng(0).integers(0, 200, (8, 8, bands)).astype(np.float32)
+    img: Any = pyvips.Image.new_from_array(arr).cast(vips_format)
+    img = img.copy(interpretation="srgb" if bands >= 3 else "b-w")
+    paths = [
+        tmp_path / f"{vips_format}_{bands}.tif",
+        _icc_tagged_png(tmp_path / "p3.png"),
+    ]
+    img.tiffsave(str(paths[0]))
+    for path in paths:
+        expected: Any = vipsimfrompath(str(path))
+        actual: Any = script.vipsimfrompath(str(path))
+        assert (actual.format, actual.bands, actual.interpretation) == (
+            expected.format,
+            expected.bands,
+            expected.interpretation,
+        )
+        np.testing.assert_array_equal(actual.numpy(), expected.numpy())

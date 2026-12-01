@@ -12,7 +12,7 @@ The maintainer tested 2,000 image pairs with a decoded footprint of 1,594 MiB, e
 
 ### Is the data loader the limit?
 
-The performance part of each log line includes `data wait`. This is the share of the logging interval the training loop spent waiting for the next batch, and TensorBoard records it as `performance/data_wait`. Time spent saving checkpoints and validating is left out of the interval. Near 0% means the GPU sets the pace. A high value means the GPU waits for images, and GPU-side settings such as `use_cuda_graph` or `fused_training` can't help until loading gets faster. If the wait stays at or above 20% for three intervals after the first one, training logs one warning with suggestions.
+The performance part of each log line includes `data wait`. This is the share of the logging interval the training loop spent waiting for the next batch, and TensorBoard records it as `performance/data_wait`. Time spent saving checkpoints and validating is left out of the interval that `data wait` is measured against. `it/s` and `samples/s` on the same line still include that time, so an interval with validation in it shows a lower `it/s` than training alone runs at. Near 0% means the GPU sets the pace. A high value means the GPU waits for images, and GPU-side settings such as `use_cuda_graph` or `fused_training` can't help until loading gets faster. If the wait reads 20% or more in three intervals after the first one, with no healthy interval between them, training logs one warning with suggestions. An interval with a save or validation in it often reads low, because the loader refills its queue during the pause, so it takes two such healthy intervals in a row to start the count again.
 
 With multiple GPUs (DDP), only the first GPU's process reports `data wait`. If another process's loader is the slow one, the first process waits for it inside the gradient sync on the GPU instead, so its `data wait` stays low while `it/s` drops.
 
@@ -20,7 +20,7 @@ To make loading faster:
 
 - **Pre-tile large images.** Each sample decodes a whole image to take one crop, so a 2040×1400 image costs far more than the 256×256 crop it provides. `scripts/data_preparation/extract_subimages.py` cuts images into tiles once.
 - **Change the dataset format** (see the next section).
-- **Add loader workers** (`datasets.train.num_worker_per_gpu`) if the CPU has free cores.
+- **Add loader workers** (`datasets.train.num_worker_per_gpu`) if the CPU has free cores. At startup, training warns if the workers on this machine outnumber its usable CPU cores. With DDP it counts this machine's processes from `LOCAL_WORLD_SIZE`, which `torchrun` sets. Without it, it assumes one machine with no more processes than visible GPUs, which can undercount when each process sees only its own GPU, so the warning may not show.
 
 ### Choosing a dataset format
 
@@ -41,6 +41,7 @@ The timings are the median of single-threaded `PairedImageDataset` calls on one 
 - **Cold disks are unmeasured.** The speed above assumes the files are in the OS page cache or on a fast SSD. On a slow disk with a dataset larger than RAM, reading uncompressed pixels can cost more than decoding a smaller PNG.
 - **Keep the originals.** Common image viewers can't open `.v`, so treat the `.v` folders as a working copy.
 - **Converting again:** the script skips images whose `.v` file already exists, so an interrupted run picks up where it stopped. After the source images change, convert both HR and LR again with `--overwrite`.
+- **No decoded cache:** `decoded_cache_mib` skips `.v` files, since a crop already reads only its own pixels and caching would copy the whole image on every miss. You can set it to 0 for a `.v` dataset.
 - **Where `.v` works:** datasets that scan folders (paired, single and OTF image datasets, and the video datasets) pick up `.v` files. A `meta_info` file lists file names with their extensions, so change them to `.v` (for example `0001.png` to `0001.v`) or the names won't match.
 
 This excerpt shows the settings for the eight-block, 64-feature SPANF3 model in an existing 2x paired-image training config.

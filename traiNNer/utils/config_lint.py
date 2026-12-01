@@ -32,7 +32,7 @@ def usable_cpus() -> int | None:
         if quota != "max":
             limit = max(math.ceil(int(quota) / int(period)), 1)
             cpus = min(cpus, limit) if cpus else limit
-    except (OSError, ValueError):
+    except (OSError, ValueError, ZeroDivisionError):
         pass
     return cpus
 
@@ -45,7 +45,9 @@ def worker_sets_per_node(opt: ReduxOptions) -> int:
     local = os.environ.get("LOCAL_WORLD_SIZE")  # set by torchrun
     if local and local.isdigit():
         return int(local)
-    # without torchrun, assume one node, which can't run more ranks than GPUs
+    # Without torchrun, assume one node, which can't run more ranks than GPUs. This
+    # undercounts when each rank sees one GPU through CUDA_VISIBLE_DEVICES, so it
+    # can miss a warning but never gives a wrong one.
     world_size = opt.world_size or 1
     return min(world_size, torch.cuda.device_count() or world_size)
 

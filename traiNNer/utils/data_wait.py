@@ -15,8 +15,10 @@ from typing import Any, Self
 
 # A window counts as starved at or above this share of its time spent waiting.
 STARVED_SHARE = 0.2
-# Consecutive starved windows (after the first, warmup window) before warning.
+# Starved windows (after the first, warmup window) before warning.
 STARVED_WINDOWS = 3
+# Healthy windows in a row that reset the count when each had a save or validation.
+HEALTHY_PAUSED_WINDOWS = 2
 # Images whose median pixel count is at least this many crops get the tiling hint.
 TILE_HINT_RATIO = 16
 
@@ -45,23 +47,33 @@ class DataWaitMeter:
 
 
 class StarvationWarning:
-    """Decides when to warn: STARVED_WINDOWS starved windows in a row, once per run.
+    """Decides when to warn: once per run, after STARVED_WINDOWS starved windows
+    with no healthy reading between them.
 
     A window with a save or validation in it is ``paused``: the loader refilled its
     queue during the pause, so the window reads lower than the steady state. A
-    starved reading still counts, but a healthy one doesn't break the streak, so a
-    run that validates every few windows can still be warned.
+    starved paused window counts. A single healthy paused window doesn't reset the
+    count, so a run that validates every other window can still be warned, but
+    HEALTHY_PAUSED_WINDOWS of them in a row do, as does one healthy window without
+    a pause.
     """
 
     def __init__(self) -> None:
         self.streak = 0
+        self.healthy_paused = 0
         self.warned = False
 
     def update(self, share: float, paused: bool = False) -> bool:
         if share >= STARVED_SHARE:
             self.streak += 1
-        elif not paused:
+            self.healthy_paused = 0
+        elif paused:
+            self.healthy_paused += 1
+            if self.healthy_paused >= HEALTHY_PAUSED_WINDOWS:
+                self.streak = 0
+        else:
             self.streak = 0
+            self.healthy_paused = 0
         if self.warned or self.streak < STARVED_WINDOWS:
             return False
         self.warned = True
@@ -82,19 +94,43 @@ class LoaderSetup:
     decoded_cache_mib: int | None = None
 
 
+def _dataset_entries(dataset: Any) -> Sequence[Any]:
+    """The dataset's list of samples, in whichever form the dataset keeps it."""
+    paths = getattr(dataset, "paths", None)
+    if paths:
+        return paths
+    # PairedVideoDataset: (lr_paths, hr_path) per clip
+    clips = getattr(dataset, "clips", None)
+    if clips:
+        return clips
+    # SingleVideoDataset: scene -> frame paths
+    frames = getattr(dataset, "frames", None)
+    if isinstance(frames, dict):
+        return [f for scene in frames.values() for f in scene]
+    return []
+
+
+def _entry_path(entry: Any) -> Any:
+    """The HR (or only) image path of one sample."""
+    if isinstance(entry, dict):  # paired image datasets
+        return entry.get("gt_path")
+    if isinstance(entry, tuple | list) and entry:  # video clips: HR path last
+        return entry[-1]
+    return entry  # OTF and single datasets: a plain path
+
+
 def _image_paths(dataset: Any, limit: int) -> list[str]:
     """Up to ``limit`` training image paths, spread over the dataset.
 
-    Paired datasets store dicts, OTF datasets plain paths. LMDB keys and other
-    entries that aren't files on disk are left out.
+    LMDB keys and other entries that aren't files on disk are left out.
     """
-    paths: Sequence[Any] = getattr(dataset, "paths", None) or []
-    if not paths:
+    entries = _dataset_entries(dataset)
+    if not entries:
         return []
-    step = max(len(paths) // limit, 1)
+    step = max(len(entries) // limit, 1)
     out = []
-    for entry in paths[::step][:limit]:
-        path = entry.get("gt_path") if isinstance(entry, dict) else entry
+    for entry in entries[::step][:limit]:
+        path = _entry_path(entry)
         if isinstance(path, str) and os.path.isfile(path):
             out.append(path)
     return out
@@ -151,11 +187,12 @@ def describe_loader(
         paths = _image_paths(dataset, limit)
     except Exception:  # noqa: BLE001 - a hint must never stop training
         paths = []
-    vips = bool(paths) and all(p.lower().endswith(".v") for p in paths)
+    # a .v crop reads only the crop's pixels, so large .v images cost little
+    decoded = [p for p in paths if not p.lower().endswith(".v")]
+    vips = bool(paths) and not decoded
     return LoaderSetup(
         workers=workers,
-        # a .v crop reads only the crop's pixels, so large images cost little
-        size_hint=None if vips else hr_size_hint(paths, crop),
+        size_hint=hr_size_hint(decoded, crop) if decoded else None,
         vips=vips,
         decoded_cache_mib=decoded_cache_mib,
     )
@@ -170,11 +207,10 @@ def starvation_message(share: float, setup: LoaderSetup) -> str:
     ]
     if setup.size_hint:
         lines.append(f"  - {setup.size_hint}")
-    if setup.workers is not None:
-        lines.append(
-            f"  - Raise datasets.train.num_worker_per_gpu (now {setup.workers}) if "
-            "the CPU has free cores."
-        )
+    now = "" if setup.workers is None else f" (now {setup.workers})"
+    lines.append(
+        f"  - Raise datasets.train.num_worker_per_gpu{now} if the CPU has free cores."
+    )
     if not setup.vips:
         lines.append(
             "  - Store the images in a format that needs no decoding, such as "
