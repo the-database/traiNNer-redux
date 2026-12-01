@@ -144,14 +144,14 @@ def disk_crop(
     None when the dataset reads whole images: ``SingleVideoDataset`` takes no crop,
     so every decoded pixel is used and the tiling hint doesn't apply.
     """
-    from traiNNer.data.realesrgan_dataset import RealESRGANDataset
-    from traiNNer.data.single_video_dataset import SingleVideoDataset
-
-    if isinstance(dataset, SingleVideoDataset):
+    # matched by class name (subclasses included) rather than imported: the
+    # dataset modules import traiNNer.utils, which imports this module
+    names = {cls.__name__ for cls in type(dataset).__mro__}
+    if "SingleVideoDataset" in names:
         return None
     crop = gt_size or 0
     # RealESRGANDataset pads its crop by 32 before degrading it
-    if isinstance(dataset, RealESRGANDataset) and isinstance(crop, int):
+    if "RealESRGANDataset" in names and isinstance(crop, int):
         crop += 32
     return crop
 
