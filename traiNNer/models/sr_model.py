@@ -615,12 +615,14 @@ class SRModel(BaseModel):
             net_d.train(was_training)
 
     def _d_in_channels(self, net_d: nn.Module) -> int:
-        """The discriminator's input channels: its first conv's, or else 1 for a
-        color: y dataset and 3 otherwise."""
+        """The discriminator's input channels: its first conv's, or else 3, since
+        paired training data has 3 channels even with color: y. A first conv that
+        reports 0 (a LazyConv2d before its first forward) takes any count, so it
+        also gets 3."""
         for module in net_d.modules():
             if isinstance(module, nn.Conv2d):
-                return module.in_channels
-        return 1 if self.opt.datasets["train"].color == "y" else 3
+                return module.in_channels if module.in_channels > 0 else 3
+        return 3
 
     def release_cuda_graphs(self) -> None:
         if self.cuda_graph_step is not None:

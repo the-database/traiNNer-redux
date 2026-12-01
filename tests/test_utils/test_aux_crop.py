@@ -244,15 +244,21 @@ def test_one_channel_discriminator_passes_setup(
     assert shapes == [(1, 1, 32, 32)]
 
 
-@pytest.mark.parametrize(("color", "channels"), [(None, 3), ("y", 1)])
-def test_d_in_channels_falls_back_to_the_dataset_color(
-    color: str | None, channels: int
-) -> None:
-    # a D without a Conv2d: the dataset's color decides
+@pytest.mark.parametrize("color", [None, "y"])
+def test_d_in_channels_falls_back_to_3(color: str | None) -> None:
+    # a D without a Conv2d gets 3 channels: paired training data has 3 even
+    # with color: y
     fake = SimpleNamespace(
         opt=SimpleNamespace(datasets={"train": SimpleNamespace(color=color)})
     )
-    assert SRModel._d_in_channels(fake, nn.Identity()) == channels  # pyright: ignore[reportArgumentType] # noqa: SLF001
+    assert SRModel._d_in_channels(fake, nn.Identity()) == 3  # pyright: ignore[reportArgumentType] # noqa: SLF001
+
+
+def test_d_in_channels_skips_a_lazy_conv() -> None:
+    # a LazyConv2d reports 0 input channels until its first forward
+    # and takes any count, so a later conv's in_channels doesn't apply
+    net_d = nn.Sequential(nn.LazyConv2d(8, 3), nn.Conv2d(8, 8, 3))
+    assert SRModel._d_in_channels(SimpleNamespace(), net_d) == 3  # pyright: ignore[reportArgumentType] # noqa: SLF001
 
 
 def test_out_of_memory_in_the_check_is_not_reported_as_a_bad_size(
