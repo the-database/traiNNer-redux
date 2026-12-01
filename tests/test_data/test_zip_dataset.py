@@ -1366,6 +1366,36 @@ def test_filename_tmpl_raises_when_nothing_pairs(
         _tmpl_ds(gt, lq, "{}x2")
 
 
+@_ZIP_SIDES
+def test_filename_tmpl_pairs_vips_files(
+    tmp_path: Path, gt_zip: bool, lq_zip: bool
+) -> None:
+    # .v files from scripts/convert_to_vips.py are images, not junk to filter out
+    gt = _tmpl_side(
+        tmp_path, "gt", gt_zip, {f"{i:04d}.v": b"vips" for i in range(1, 4)}
+    )
+    lq = _tmpl_side(
+        tmp_path, "lq", lq_zip, {f"{i:04d}x4.v": b"vips" for i in range(1, 4)}
+    )
+    assert _pair_names(_tmpl_ds(gt, lq, "{}x4")) == [
+        (f"{i:04d}.v", f"{i:04d}x4.v") for i in range(1, 4)
+    ]
+
+
+@_ZIP_SIDES
+def test_filename_tmpl_raises_when_no_gt_file_is_a_known_image(
+    tmp_path: Path, gt_zip: bool, lq_zip: bool
+) -> None:
+    gt = _tmpl_side(
+        tmp_path, "gt", gt_zip, {f"{i:04d}.xyz": b"data" for i in range(1, 4)}
+    )
+    lq = _tmpl_side(
+        tmp_path, "lq", lq_zip, {f"{i:04d}x4.xyz": b"data" for i in range(1, 4)}
+    )
+    with pytest.raises(ValueError, match="known image extension"):
+        _tmpl_ds(gt, lq, "{}x4")
+
+
 @pytest.mark.parametrize("tmpl", ["{}", "{}x4"])
 def test_stray_root_image_is_named_in_the_error(tmp_path: Path, tmpl: str) -> None:
     # cover.jpg at the LQ zip root keeps LR/x4/ from being detected as a wrapper

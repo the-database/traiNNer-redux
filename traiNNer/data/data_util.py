@@ -448,6 +448,15 @@ def paired_paths_from_folder(
         if filename_tmpl != "{}":
             # non-image files such as Thumbs.db or readme.txt never pair
             gt_names = [name for name in gt_scan if is_image_name(name)]
+            if gt_scan and not gt_names:
+                # an image format the filter doesn't know would otherwise leave
+                # the dataset silently empty
+                raise ValueError(
+                    f"None of the {len(gt_scan)} files in {gt_folder} has a known "
+                    f"image extension, so none can pair through filename_tmpl "
+                    f"'{filename_tmpl}'. The first few are: "
+                    f"{', '.join(sorted(gt_scan)[:5])}"
+                )
 
         def stem_map(names: list[str], prefix: str) -> dict[str, str]:
             return {

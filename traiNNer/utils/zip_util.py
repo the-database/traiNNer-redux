@@ -95,6 +95,7 @@ _MEDIA_EXTS = (
     ".j2k",
     ".qoi",
     ".svg",
+    ".v",  # libvips native format, from scripts/convert_to_vips.py
 )
 
 # Tokens that name the HR/LR role of a wrapper folder rather than its content,
