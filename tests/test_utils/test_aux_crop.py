@@ -128,17 +128,21 @@ def test_ae_model_rejects_it() -> None:
         AEModel.init_training_settings(fake)  # pyright: ignore[reportArgumentType]
 
 
-def _record_warnings(monkeypatch: MonkeyPatch) -> list[str]:
+def _record_log(monkeypatch: MonkeyPatch, level: str) -> list[str]:
     messages: list[str] = []
     logger = sr_model.get_root_logger()
-    real_warning = logger.warning
+    real_log = getattr(logger, level)
 
-    def warning(msg: str, *args: Any, **kwargs: Any) -> None:
+    def log(msg: str, *args: Any, **kwargs: Any) -> None:
         messages.append(msg % args if args else msg)
-        real_warning(msg, *args, **kwargs)
+        real_log(msg, *args, **kwargs)
 
-    monkeypatch.setattr(logger, "warning", warning)
+    monkeypatch.setattr(logger, level, log)
     return messages
+
+
+def _record_warnings(monkeypatch: MonkeyPatch) -> list[str]:
+    return _record_log(monkeypatch, "warning")
 
 
 def test_not_smaller_than_the_patch_warns_and_turns_off(
@@ -185,7 +189,12 @@ def test_nothing_to_crop_warns_and_draws_nothing(
 
 @pytest.mark.parametrize(
     ("network_d", "size"),
-    [({"type": "vggstylediscriminator", "input_size": 128}, 64)],
+    [
+        ({"type": "vggstylediscriminator", "input_size": 128}, 64),
+        # accepts 128 (below), but not 64 or 32
+        ({"type": "multiscalepatchgandiscriminatorsn"}, 64),
+        ({"type": "multiscalepatchgandiscriminatorsn"}, 32),
+    ],
 )
 def test_window_the_discriminator_rejects_fails_at_setup(
     tmp_path: Path, monkeypatch: MonkeyPatch, network_d: dict[str, Any], size: int
@@ -195,6 +204,162 @@ def test_window_the_discriminator_rejects_fails_at_setup(
 
     with pytest.raises(ValueError, match=r"discriminator .* fails on the"):
         _gan_model(tmp_path, monkeypatch, aux=size, edit=use_d)
+
+
+def test_window_the_discriminator_accepts_passes_setup(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    def use_d(cfg: dict[str, Any]) -> None:
+        cfg["network_d"] = {"type": "multiscalepatchgandiscriminatorsn"}
+
+    model = _gan_model(tmp_path, monkeypatch, aux=128, edit=use_d)
+    assert model.aux_crop_size == 128
+
+
+def _record_d_checks(monkeypatch: MonkeyPatch) -> list[tuple[int, ...]]:
+    """The input shape of every setup check of the discriminator."""
+    shapes: list[tuple[int, ...]] = []
+    real_d_in_channels = SRModel._d_in_channels  # noqa: SLF001
+
+    def spy(self: SRModel, net_d: nn.Module) -> int:
+        net_d.register_forward_pre_hook(
+            lambda _m, args: shapes.append(tuple(args[0].shape))
+        )
+        return real_d_in_channels(self, net_d)
+
+    monkeypatch.setattr(SRModel, "_d_in_channels", spy)
+    return shapes
+
+
+def test_one_channel_discriminator_passes_setup(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    # a D for color: y data takes 1 channel, and the check must feed it 1
+    def gray_d(cfg: dict[str, Any]) -> None:
+        cfg["network_d"] = {"type": "dunet", "num_in_ch": 1}
+
+    shapes = _record_d_checks(monkeypatch)
+    model = _gan_model(tmp_path, monkeypatch, aux=32, edit=gray_d)
+    assert model.aux_crop_size == 32
+    assert shapes == [(1, 1, 32, 32)]
+
+
+@pytest.mark.parametrize(("color", "channels"), [(None, 3), ("y", 1)])
+def test_d_in_channels_falls_back_to_the_dataset_color(
+    color: str | None, channels: int
+) -> None:
+    # a D without a Conv2d: the dataset's color decides
+    fake = SimpleNamespace(
+        opt=SimpleNamespace(datasets={"train": SimpleNamespace(color=color)})
+    )
+    assert SRModel._d_in_channels(fake, nn.Identity()) == channels  # pyright: ignore[reportArgumentType] # noqa: SLF001
+
+
+def test_out_of_memory_in_the_check_is_not_reported_as_a_bad_size(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    model = _gan_model(tmp_path, monkeypatch, aux=0)
+    assert model.net_d is not None
+
+    def oom(*_args: Any) -> None:
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    model.net_d.register_forward_pre_hook(oom)
+    model.aux_crop_size = 32
+    with pytest.raises(torch.OutOfMemoryError):
+        model._check_d_accepts(32, 32)  # noqa: SLF001
+    assert model.net_d.training
+
+
+def test_non_square_gt_size_not_smaller_than_the_window_warns(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    # lq_size [32, 16] at 4x: a 128x64 (width x height) HR patch
+    def rect(cfg: dict[str, Any]) -> None:
+        cfg["datasets"]["train"]["lq_size"] = [32, 16]
+
+    warnings = _record_warnings(monkeypatch)
+    model = _gan_model(tmp_path, monkeypatch, aux=128, edit=rect)
+    assert model.opt.datasets["train"].gt_size == (128, 64)
+    assert model.aux_crop_size == 0
+    assert any("isn't smaller than the 128x64 HR patch" in w for w in warnings), (
+        warnings
+    )
+
+
+def test_non_square_gt_size_checks_d_on_the_rectangular_window(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    # lq_size [64, 20] at 4x: 256x80 (width x height), so a 128x80 window
+    def rect(cfg: dict[str, Any]) -> None:
+        cfg["datasets"]["train"]["lq_size"] = [64, 20]
+
+    info = _record_log(monkeypatch, "info")
+    shapes = _record_d_checks(monkeypatch)
+    model = _gan_model(tmp_path, monkeypatch, aux=128, edit=rect)
+    assert model.aux_crop_size == 128
+    assert shapes == [(1, 3, 80, 128)]
+    assert any("one random 128x80 (width x height) window" in m for m in info), info
+
+
+def test_non_square_window_the_discriminator_rejects_fails_at_setup(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    # lq_size [64, 21] at 4x: an 84 px high window, which dunet rejects
+    def rect(cfg: dict[str, Any]) -> None:
+        cfg["datasets"]["train"]["lq_size"] = [64, 21]
+
+    with pytest.raises(ValueError, match=r"fails on the 128x84 \(width x height\)"):
+        _gan_model(tmp_path, monkeypatch, aux=128, edit=rect)
+
+
+@pytest.mark.parametrize(
+    ("loss_type", "label"),
+    [
+        ("contextualloss", "l_g_contextual"),
+        ("perceptualanimeloss", "l_g_perceptualanime"),
+        ("linedistillerloss", "l_g_linedistiller"),
+    ],
+)
+def test_new_feature_losses_are_cropped(
+    tmp_path: Path, monkeypatch: MonkeyPatch, loss_type: str, label: str
+) -> None:
+    # perceptualanimeloss calls .cuda() on its extractor; build it on the CPU
+    monkeypatch.setattr(nn.Module, "cuda", lambda self, *_a, **_k: self)
+
+    def one_feature_loss(cfg: dict[str, Any]) -> None:
+        cfg["train"]["losses"] = [
+            {"type": "l1loss", "loss_weight": 1.0},
+            {"type": loss_type, "loss_weight": 1.0},
+        ]
+        cfg.pop("network_d", None)
+        cfg["train"].pop("optim_d", None)
+
+    info = _record_log(monkeypatch, "info")
+    model = _gan_model(tmp_path, monkeypatch, aux=32, edit=one_feature_loss)
+    assert model._aux_crop_labels == {label}  # noqa: SLF001
+    assert model.aux_crop_size == 32
+    # one cropped loss and no GAN: "sees", not "see"
+    assert any(f"aux_crop_size 32: {label} sees one random" in m for m in info), info
+
+
+def test_info_line_lists_several_cropped_losses(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    def two_feature_losses(cfg: dict[str, Any]) -> None:
+        cfg["train"]["losses"] = [
+            {"type": "perceptualloss", "loss_weight": 1.0},
+            {"type": "distsloss", "loss_weight": 1.0},
+        ]
+        cfg.pop("network_d", None)
+        cfg["train"].pop("optim_d", None)
+
+    info = _record_log(monkeypatch, "info")
+    _gan_model(tmp_path, monkeypatch, aux=32, edit=two_feature_losses)
+    assert any(
+        "aux_crop_size 32: l_g_dists and l_g_perceptual see one random" in m
+        for m in info
+    ), info
 
 
 def test_setup_check_leaves_the_discriminator_unchanged(

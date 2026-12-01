@@ -540,6 +540,9 @@ class SRModel(BaseModel):
         cropped = sorted(self._aux_crop_labels)
         if crops_gan:
             cropped.append("l_g_gan and the discriminator")
+        verb = "see" if crops_gan or len(cropped) > 1 else "sees"
+        if not crops_gan and len(cropped) > 1:
+            cropped[-2:] = [f"{cropped[-2]} and {cropped[-1]}"]
         if not cropped:
             logger.warning(
                 "aux_crop_size is %d but has no effect: there's no GAN loss and none "
@@ -573,11 +576,12 @@ class SRModel(BaseModel):
             window_hw(size, h, w) if h is not None and w is not None else (size, size)
         )
         logger.info(
-            "aux_crop_size %d: %s see one random %dx%d (width x height) window of the "
+            "aux_crop_size %d: %s %s one random %dx%d (width x height) window of the "
             "HR patch per iteration, the same for every sample in the batch. The other "
             "losses see the whole patch.",
             size,
             ", ".join(cropped),
+            verb,
             win_w,
             win_h,
         )
@@ -590,16 +594,17 @@ class SRModel(BaseModel):
         assert self.net_d is not None and self.opt.network_d is not None
         net_d = self.get_bare_model(self.net_d)
         was_training = net_d.training
-        x = torch.zeros(1, 3, h, w, device=self.device).contiguous(
-            memory_format=self.memory_format
-        )
+        x = torch.zeros(1, self._d_in_channels(net_d), h, w, device=self.device)
+        x = x.contiguous(memory_format=self.memory_format)
         # eval: spectral norm skips its power iteration and batch norm keeps its
         # running stats, so the check leaves D's state as it was
         net_d.eval()
         try:
             with torch.no_grad():
                 net_d(x)
-        except Exception as e:
+        except torch.OutOfMemoryError:
+            raise  # not a sign that D rejects the size
+        except (RuntimeError, AssertionError, ValueError) as e:
             raise ValueError(
                 f"aux_crop_size {self.aux_crop_size}: the discriminator "
                 f"({self.opt.network_d['type']}) fails on the {w}x{h} (width x "
@@ -608,6 +613,14 @@ class SRModel(BaseModel):
             ) from e
         finally:
             net_d.train(was_training)
+
+    def _d_in_channels(self, net_d: nn.Module) -> int:
+        """The discriminator's input channels: its first conv's, or else 1 for a
+        color: y dataset and 3 otherwise."""
+        for module in net_d.modules():
+            if isinstance(module, nn.Conv2d):
+                return module.in_channels
+        return 1 if self.opt.datasets["train"].color == "y" else 3
 
     def release_cuda_graphs(self) -> None:
         if self.cuda_graph_step is not None:
