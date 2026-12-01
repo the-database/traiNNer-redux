@@ -15,19 +15,22 @@ Existing outputs are skipped, so an interrupted run resumes where it stopped. Af
 the source images change, pass ``--overwrite`` to convert them all again.
 """
 
+# Worker processes must import only pyvips and the standard library. On Windows each
+# worker re-imports this script, and importing traiNNer at the top would load torch
+# in every worker, about 1.8 GiB of commit memory each.
 import argparse
 import os
 import shutil
 import sys
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import pyvips
 
-from traiNNer.utils.config_lint import usable_cpus
-from traiNNer.utils.img_util import vipsimfrompath
+ROOT = Path(__file__).resolve().parents[2]
 
 IMAGE_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".avif", ".jxl",
@@ -42,6 +45,34 @@ def clamp_workers(workers: int) -> int:
     if sys.platform == "win32":
         workers = min(workers, WINDOWS_MAX_WORKERS)
     return workers
+
+
+def vipsimfrompath(path: str) -> pyvips.Image:
+    """Load an image as training does.
+
+    Same as ``traiNNer.utils.img_util.vipsimfrompath`` (a test checks they agree),
+    copied so the worker processes don't import torch.
+    """
+    img: Any = pyvips.Image.new_from_file(path, access="sequential", fail=True)
+    if (
+        img.get_typeof("icc-profile-data") != 0
+        or img.format not in ("uchar", "ushort")
+        or img.bands not in (1, 3, 4)
+        or img.interpretation not in ("srgb", "b-w", "rgb16", "grey16")
+    ):
+        depth = 16 if img.format in ["ushort", "short"] else 8
+        img = img.icc_transform("srgb", depth=depth)
+    return img
+
+
+def destination_key(dst: Path) -> str:
+    """A key that's equal for two paths naming the same file.
+
+    Windows and macOS volumes are case-insensitive by default, so names that differ
+    only by case collide there.
+    """
+    key = os.path.normcase(dst)
+    return key.lower() if sys.platform in ("win32", "darwin") else key
 
 
 def find_sources(input_dir: Path, output_dir: Path) -> list[tuple[Path, Path]]:
@@ -62,8 +93,7 @@ def find_sources(input_dir: Path, output_dir: Path) -> list[tuple[Path, Path]]:
         ):
             continue
         dst = (output_dir / src.relative_to(input_dir)).with_suffix(".v")
-        # normcase: names differing only by case collide on Windows
-        by_dst[os.path.normcase(dst)].append(src)
+        by_dst[destination_key(dst)].append(src)
         jobs.append((src, dst))
     duplicates = [srcs for srcs in by_dst.values() if len(srcs) > 1]
     if duplicates:
@@ -96,6 +126,10 @@ def convert(src: Path, dst: Path, tmp_dir: Path) -> None:
 
 
 def main() -> None:
+    # imported here, not at the top, so the worker processes don't load torch
+    sys.path.insert(0, str(ROOT))
+    from traiNNer.utils.config_lint import usable_cpus
+
     parser = argparse.ArgumentParser(
         description="Convert an image folder to libvips .v files for faster training."
     )
@@ -112,6 +146,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if not args.input.is_dir():
+        sys.exit(f"Input folder not found: {args.input}")
     try:
         sources = find_sources(args.input, args.output)
     except ValueError as exc:
@@ -139,6 +175,14 @@ def main() -> None:
             for i, ((src, _), future) in enumerate(zip(jobs, futures, strict=True), 1):
                 try:
                     future.result()
+                except BrokenProcessPool as exc:
+                    # every remaining file would fail the same way, so stop here
+                    sys.exit(
+                        f"A conversion process stopped unexpectedly ({exc}). This "
+                        "can happen when the system runs low on memory; try fewer "
+                        "--workers. Files converted so far are kept, and running "
+                        "the same command again converts the rest."
+                    )
                 except Exception as exc:  # noqa: BLE001 - reported in the summary
                     reason = str(exc).strip().splitlines() or [type(exc).__name__]
                     failed.append((src, reason[0]))
