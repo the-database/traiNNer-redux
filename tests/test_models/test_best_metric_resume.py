@@ -1,5 +1,6 @@
 """The best validation metrics survive saving and resuming the training state."""
 
+import logging
 import sys
 from os import path as osp
 from pathlib import Path
@@ -8,7 +9,7 @@ from typing import Any
 import pytest
 import torch
 import yaml
-from pytest import MonkeyPatch
+from pytest import LogCaptureFixture, MonkeyPatch
 from traiNNer.models.sr_model import SRModel
 from traiNNer.utils.config import Config
 
@@ -127,7 +128,11 @@ def test_best_metrics_survive_resume(tmp_path: Path, monkeypatch: MonkeyPatch) -
     ],
 )
 def test_changed_metric_options_start_over(
-    tmp_path: Path, monkeypatch: MonkeyPatch, metric: str, changed: dict[str, Any]
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+    metric: str,
+    changed: dict[str, Any],
 ) -> None:
     model = _saved_model(tmp_path, monkeypatch)
     model.save_training_state(1, 4000)
@@ -135,11 +140,17 @@ def test_changed_metric_options_start_over(
     resumed = _resume(
         tmp_path, monkeypatch, metrics, "resumed", _load_state(model, 4000)
     )
-    resumed._initialize_best_metric_results("val", VAL)  # noqa: SLF001
+    with caplog.at_level(logging.INFO, logger="traiNNer"):
+        resumed._initialize_best_metric_results("val", VAL)  # noqa: SLF001
     best = resumed.best_metric_results["val"]
     assert _val_iter(best[metric]) == _empty(changed.get("better", "higher"))
     other = "psnr" if metric == "lpips" else "lpips"
     assert best[other]["iter"] != -1
+    # the reset is logged once, naming the metric and why
+    resets = [m for m in caplog.messages if "Starting the best" in m]
+    assert len(resets) == 1
+    assert f"best {metric} on val over" in resets[0]
+    assert "options changed" in resets[0]
 
 
 @pytest.mark.parametrize(
@@ -151,7 +162,10 @@ def test_changed_metric_options_start_over(
     ],
 )
 def test_changed_val_dataset_starts_over(
-    tmp_path: Path, monkeypatch: MonkeyPatch, changed: dict[str, Any]
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+    changed: dict[str, Any],
 ) -> None:
     model = _saved_model(tmp_path, monkeypatch)
     model._initialize_best_metric_results("other", OTHER)  # noqa: SLF001
@@ -163,12 +177,18 @@ def test_changed_val_dataset_starts_over(
     metrics = {"psnr": PSNR, "lpips": LPIPS}
     resumed = _resume(tmp_path, monkeypatch, metrics, "resumed", state)
     # same name, other images: every metric of that dataset starts over
-    resumed._initialize_best_metric_results("val", changed)  # noqa: SLF001
-    resumed._initialize_best_metric_results("other", OTHER)  # noqa: SLF001
+    with caplog.at_level(logging.INFO, logger="traiNNer"):
+        resumed._initialize_best_metric_results("val", changed)  # noqa: SLF001
+        resumed._initialize_best_metric_results("other", OTHER)  # noqa: SLF001
     best = resumed.best_metric_results
     assert _val_iter(best["val"]["psnr"]) == _empty("higher")
     assert _val_iter(best["val"]["lpips"]) == _empty("lower")
     assert _val_iter(best["other"]["psnr"]) == {"val": 28.0, "iter": 1000}
+    # one line per dropped best, naming the metric and the reason
+    resets = sorted(m for m in caplog.messages if "Starting the best" in m)
+    assert len(resets) == 2
+    assert "best lpips on val over: its dataset changed" in resets[0]
+    assert "best psnr on val over: its dataset changed" in resets[1]
 
 
 def test_dropped_metric_and_removed_dataset(

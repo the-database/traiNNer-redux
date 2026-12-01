@@ -279,12 +279,28 @@ class BaseModel:
             # net, crop_border, ...) and same dataroots and image count. Otherwise
             # the old best may be unreachable.
             saved = resumed.get(metric)
-            if (
-                saved is not None
-                and saved.get("better") == better
-                and saved.get("options") == options
-                and saved.get("dataset") == dataset
-            ):
+            if saved is None:
+                continue
+            changed = [
+                reason
+                for reason, same in (
+                    ("better", saved.get("better") == better),
+                    ("options", saved.get("options") == options),
+                    ("dataset", saved.get("dataset") == dataset),
+                )
+                if not same
+            ]
+            if changed:
+                get_root_logger().info(
+                    "Starting the best %s on %s over: its %s changed since the "
+                    "saved best (%s @ %s iter).",
+                    metric,
+                    dataset_name,
+                    " and ".join(changed),
+                    saved.get("val"),
+                    saved.get("iter"),
+                )
+            else:
                 record[metric]["val"] = float(saved["val"])
                 record[metric]["iter"] = int(saved["iter"])
         self.best_metric_results[dataset_name] = record

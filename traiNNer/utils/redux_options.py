@@ -421,7 +421,7 @@ class ValOptions(StrictStruct):
     metrics: Annotated[
         dict[str, Any] | None,
         Meta(
-            description="Metrics to calculate during validation, keyed by name. Each validation dataset's best value and iteration for each metric are saved in the training state. On resume, a best value is kept only if the metric's options and the dataset's dataroots and image count are unchanged. Options are compared as written, without defaults filled in, so writing out a default (such as `test_y_channel: false`) also starts that metric's best over."
+            description="Metrics to calculate during validation, keyed by name. Each validation dataset's best value and iteration for each metric are saved in the training state. On resume, a best value is kept only if the metric's options and the dataset's dataroots and image count are unchanged. Options and dataroots are compared as written. Defaults aren't filled in, so writing out a default (such as `test_y_channel: false`) also starts that metric's best over. Paths aren't normalized, so a trailing slash, backslashes for slashes, a different drive-letter case or a reordered dataroot list also starts that dataset's bests over."
         ),
     ] = None
     pbar: bool = True
