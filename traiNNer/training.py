@@ -24,7 +24,6 @@ from traiNNer.data.data_sampler import EnlargedSampler
 from traiNNer.data.paired_image_dataset import PairedImageDataset
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
 from traiNNer.data.prefetch_dataloader import CPUPrefetcher, CUDAPrefetcher
-from traiNNer.data.realesrgan_dataset import RealESRGANDataset
 from traiNNer.models import build_model
 from traiNNer.utils import (
     MessageLogger,
@@ -40,7 +39,7 @@ from traiNNer.utils import (
 )
 from traiNNer.utils.config import Config
 from traiNNer.utils.config_lint import lint_training_config
-from traiNNer.utils.data_wait import DataWaitMeter, describe_loader
+from traiNNer.utils.data_wait import DataWaitMeter, describe_loader, disk_crop
 from traiNNer.utils.dist_util import any_rank
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import (
@@ -384,19 +383,13 @@ def train_pipeline(root_path: str) -> None:
         current_iter = 0
 
     train_dataset_opt = opt.datasets["train"]
-    # the size each sample reads from disk: RealESRGANDataset pads its crop by 32
-    disk_crop = train_dataset_opt.gt_size or 0
-    if isinstance(train_loader.dataset, RealESRGANDataset) and isinstance(
-        disk_crop, int
-    ):
-        disk_crop += 32
     msg_logger = MessageLogger(
         opt,
         current_iter,
         tb_logger,
         loader_setup=describe_loader(
             train_loader.dataset,
-            disk_crop,
+            disk_crop(train_loader.dataset, train_dataset_opt.gt_size),
             train_dataset_opt.num_worker_per_gpu,
             train_dataset_opt.decoded_cache_mib
             if isinstance(train_loader.dataset, PairedImageDataset)

@@ -1,5 +1,6 @@
 import importlib.util
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ from traiNNer.utils.data_wait import (
     LoaderSetup,
     StarvationWarning,
     describe_loader,
+    disk_crop,
     hr_size_hint,
     starvation_message,
 )
@@ -125,8 +127,9 @@ def test_describe_loader_reads_video_datasets(tmp_path: Path) -> None:
     hint = describe_loader(paired, 128, 4, None).size_hint
     assert hint is not None
     assert "1024x768" in hint
-    # SingleVideoDataset: scene -> frame paths
+    # SingleVideoDataset: scene -> frame paths, read whole (no crop), so no hint
     single = SimpleNamespace(frames={"s": big})
+    assert describe_loader(single, None, 4, None).size_hint is None
     assert describe_loader(single, 128, 4, None).size_hint is not None
     # converted frames are recognised as .v
     v_clips = []
@@ -137,6 +140,21 @@ def test_describe_loader_reads_video_datasets(tmp_path: Path) -> None:
     setup = describe_loader(SimpleNamespace(clips=v_clips), 128, 4, None)
     assert setup.vips
     assert setup.size_hint is None
+
+
+def test_disk_crop_matches_what_each_dataset_reads() -> None:
+    from traiNNer.data.paired_image_dataset import PairedImageDataset
+    from traiNNer.data.realesrgan_dataset import RealESRGANDataset
+    from traiNNer.data.single_video_dataset import SingleVideoDataset
+
+    # instances without __init__: only the type matters
+    paired = object.__new__(PairedImageDataset)
+    assert disk_crop(paired, 128) == 128
+    assert disk_crop(paired, (128, 96)) == (128, 96)
+    assert disk_crop(paired, None) == 0
+    assert disk_crop(object.__new__(RealESRGANDataset), 256) == 288
+    # SingleVideoDataset uses whole LR frames, so there's no crop to compare with
+    assert disk_crop(object.__new__(SingleVideoDataset), 128) is None
 
 
 def test_describe_loader_sizes_only_the_decoded_images(tmp_path: Path) -> None:
@@ -447,7 +465,10 @@ def test_convert_to_vips_folds_case_on_windows_and_macos(
         assert script.destination_key(Path("x.v")) == script.destination_key(
             Path("X.v")
         )
+    # on Windows itself normcase lowercases whatever sys.platform says, so give
+    # the Linux leg Linux's normcase too
     monkeypatch.setattr(script.sys, "platform", "linux")
+    monkeypatch.setattr(script.os.path, "normcase", os.fspath)
     assert script.destination_key(Path("x.v")) != script.destination_key(Path("X.v"))
 
 
@@ -466,7 +487,10 @@ def test_convert_to_vips_stops_once_when_the_pool_breaks(
         _write_png(src / f"{name}.png")
 
     class BrokenPool:
-        """A pool whose worker died: every future fails with BrokenProcessPool."""
+        """The first file is unreadable, then a worker dies and the rest fail with
+        BrokenProcessPool."""
+
+        submitted = 0
 
         def __init__(self, **_: object) -> None:
             pass
@@ -479,7 +503,11 @@ def test_convert_to_vips_stops_once_when_the_pool_breaks(
 
         def submit(self, *_: object) -> Future[None]:
             future: Future[None] = Future()
-            future.set_exception(BrokenProcessPool("terminated abruptly"))
+            if BrokenPool.submitted == 0:
+                future.set_exception(ValueError("a.png: not a known file format"))
+            else:
+                future.set_exception(BrokenProcessPool("terminated abruptly"))
+            BrokenPool.submitted += 1
             return future
 
     monkeypatch.setattr(script, "ProcessPoolExecutor", BrokenPool)
@@ -489,7 +517,12 @@ def test_convert_to_vips_stops_once_when_the_pool_breaks(
     with pytest.raises(SystemExit) as exc:
         script.main()
     assert "fewer --workers" in str(exc.value.code)
-    assert "could not be read" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    # the file that failed before the pool broke is listed; the others aren't
+    assert "could not be read" in out
+    assert "a.png: not a known file format" in out
+    assert "b.png" not in out
+    assert "c.png" not in out
     assert not any(p.name.endswith(".converting") for p in tmp_path.iterdir())
 
 
@@ -538,6 +571,53 @@ if __name__ == "__main__":
     assert result.returncode == 0, result.stderr
     assert "loaded: []" in result.stdout
     assert (tmp_path / "a.v").is_file()
+
+
+def test_convert_to_vips_parent_does_not_import_torch(tmp_path: Path) -> None:
+    # importing torch made --help take ~9 s and the parent commit ~1.8 GiB
+    src = tmp_path / "hr"
+    src.mkdir()
+    _write_png(src / "a.png")
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        f"""
+import runpy
+import sys
+
+script = {str(CONVERT_SCRIPT)!r}
+for argv in (["--help"], [{str(src)!r}, {str(tmp_path / "out")!r}, "--workers", "1"]):
+    sys.argv = [script, *argv]
+    try:
+        runpy.run_path(script, run_name="__main__")
+    except SystemExit as exc:
+        assert not exc.code, exc.code
+print("loaded:", [m for m in ("torch", "traiNNer") if m in sys.modules])
+"""
+    )
+    result = subprocess.run(
+        [sys.executable, str(driver)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert "usage:" in result.stdout
+    assert "loaded: []" in result.stdout
+    assert (tmp_path / "out" / "a.v").is_file()
+
+
+def test_convert_script_counts_cpus_like_config_lint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # the script keeps its own copy so it doesn't import torch
+    script = _load_convert_script()
+    cpu_max = tmp_path / "cpu.max"
+    monkeypatch.setattr(script, "CGROUP_CPU_MAX", cpu_max)
+    monkeypatch.setattr(config_lint, "CGROUP_CPU_MAX", cpu_max)
+    for contents in (None, "max 100000\n", "250000 100000\n", "250000 0\n"):
+        if contents is not None:
+            cpu_max.write_text(contents)
+        assert script.usable_cpus() == config_lint.usable_cpus()
+    if hasattr(os, "process_cpu_count"):
+        monkeypatch.delattr(os, "process_cpu_count")
+        assert script.usable_cpus() == config_lint.usable_cpus()
 
 
 def _icc_tagged_png(path: Path) -> Path:

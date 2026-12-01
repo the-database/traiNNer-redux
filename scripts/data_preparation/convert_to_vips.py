@@ -15,10 +15,11 @@ Existing outputs are skipped, so an interrupted run resumes where it stopped. Af
 the source images change, pass ``--overwrite`` to convert them all again.
 """
 
-# Worker processes must import only pyvips and the standard library. On Windows each
-# worker re-imports this script, and importing traiNNer at the top would load torch
-# in every worker, about 1.8 GiB of commit memory each.
+# This script imports only pyvips and the standard library. On Windows each worker
+# re-imports it, and importing traiNNer would load torch in every worker, about
+# 1.8 GiB of commit memory each (and about 9 s before --help prints).
 import argparse
+import math
 import os
 import shutil
 import sys
@@ -30,14 +31,36 @@ from typing import Any
 
 import pyvips
 
-ROOT = Path(__file__).resolve().parents[2]
-
 IMAGE_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".avif", ".jxl",
 }  # fmt: skip
 
 # ProcessPoolExecutor raises ValueError above this many workers on Windows.
 WINDOWS_MAX_WORKERS = 61
+
+CGROUP_CPU_MAX = Path("/sys/fs/cgroup/cpu.max")
+
+
+def usable_cpus() -> int | None:
+    """Logical CPUs this process may run on.
+
+    Same as ``traiNNer.utils.config_lint.usable_cpus`` (a test checks they agree),
+    copied so that not even the parent process imports torch.
+    """
+    if hasattr(os, "process_cpu_count"):  # Python 3.13+
+        cpus = os.process_cpu_count()
+    elif hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count()
+    try:
+        quota, period = CGROUP_CPU_MAX.read_text().split()[:2]
+        if quota != "max":
+            limit = max(math.ceil(int(quota) / int(period)), 1)
+            cpus = min(cpus, limit) if cpus else limit
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    return cpus
 
 
 def clamp_workers(workers: int) -> int:
@@ -126,10 +149,6 @@ def convert(src: Path, dst: Path, tmp_dir: Path) -> None:
 
 
 def main() -> None:
-    # imported here, not at the top, so the worker processes don't load torch
-    sys.path.insert(0, str(ROOT))
-    from traiNNer.utils.config_lint import usable_cpus
-
     parser = argparse.ArgumentParser(
         description="Convert an image folder to libvips .v files for faster training."
     )
@@ -169,6 +188,7 @@ def main() -> None:
     tmp_dir = output.parent / f".{output.name}.converting"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     failed: list[tuple[Path, str]] = []
+    broken: BrokenProcessPool | None = None
     try:
         with ProcessPoolExecutor(max_workers=clamp_workers(args.workers)) as pool:
             futures = [pool.submit(convert, src, dst, tmp_dir) for src, dst in jobs]
@@ -177,12 +197,8 @@ def main() -> None:
                     future.result()
                 except BrokenProcessPool as exc:
                     # every remaining file would fail the same way, so stop here
-                    sys.exit(
-                        f"A conversion process stopped unexpectedly ({exc}). This "
-                        "can happen when the system runs low on memory; try fewer "
-                        "--workers. Files converted so far are kept, and running "
-                        "the same command again converts the rest."
-                    )
+                    broken = exc
+                    break
                 except Exception as exc:  # noqa: BLE001 - reported in the summary
                     reason = str(exc).strip().splitlines() or [type(exc).__name__]
                     failed.append((src, reason[0]))
@@ -191,11 +207,20 @@ def main() -> None:
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    print(f"{len(jobs) - len(failed)} converted, {len(failed)} failed.")
+    if broken is None:
+        print(f"{len(jobs) - len(failed)} converted, {len(failed)} failed.")
     if failed:
         print("These files could not be read and were skipped:")
         for src, reason in failed:
             print(f"  {src}: {reason}")
+    if broken is not None:
+        sys.exit(
+            f"A conversion process stopped unexpectedly ({broken}). This can happen "
+            "when the system runs low on memory; try fewer --workers. Files "
+            "converted so far are kept, and running the same command again "
+            "converts the rest."
+        )
+    if failed:
         sys.exit(1)
 
 

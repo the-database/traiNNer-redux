@@ -136,14 +136,38 @@ def _image_paths(dataset: Any, limit: int) -> list[str]:
     return out
 
 
-def hr_size_hint(paths: Sequence[str], crop: int | tuple[int, int]) -> str | None:
+def disk_crop(
+    dataset: Any, gt_size: int | tuple[int, int] | None
+) -> int | tuple[int, int] | None:
+    """The size each training sample reads from one image on disk.
+
+    None when the dataset reads whole images: ``SingleVideoDataset`` takes no crop,
+    so every decoded pixel is used and the tiling hint doesn't apply.
+    """
+    from traiNNer.data.realesrgan_dataset import RealESRGANDataset
+    from traiNNer.data.single_video_dataset import SingleVideoDataset
+
+    if isinstance(dataset, SingleVideoDataset):
+        return None
+    crop = gt_size or 0
+    # RealESRGANDataset pads its crop by 32 before degrading it
+    if isinstance(dataset, RealESRGANDataset) and isinstance(crop, int):
+        crop += 32
+    return crop
+
+
+def hr_size_hint(
+    paths: Sequence[str], crop: int | tuple[int, int] | None
+) -> str | None:
     """A remedy hint when the training images are much larger than the crop.
 
     ``crop`` is the size read from each image on disk, as an int (square) or
-    (width, height). Reads only the image headers. Each sample decodes a whole image
+    (width, height), or None when the dataset reads whole images. Reads only the image headers. Each sample decodes a whole image
     to take one crop, so a large image-to-crop ratio makes decoding the loader's
     main cost. Never raises: files libvips can't read are left out.
     """
+    if crop is None:
+        return None
     try:
         import pyvips
 
@@ -177,7 +201,7 @@ def hr_size_hint(paths: Sequence[str], crop: int | tuple[int, int]) -> str | Non
 
 def describe_loader(
     dataset: Any,
-    crop: int | tuple[int, int],
+    crop: int | tuple[int, int] | None,
     workers: int | None,
     decoded_cache_mib: int | None,
     limit: int = 16,
