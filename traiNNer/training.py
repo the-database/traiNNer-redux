@@ -422,9 +422,12 @@ def train_pipeline(root_path: str) -> None:
             else:
                 logger.info("Finishing the current optimizer update before saving.")
 
-    def save(step: int) -> None:
+    def save(step: int, state_only: bool = False) -> None:
         try:
-            model.save(epoch if step != -1 else -1, step)
+            if state_only:
+                model.save_training_state(epoch, step)
+            else:
+                model.save(epoch if step != -1 else -1, step)
         except Exception:
             if opt.dist:
                 any_rank(True)
@@ -495,18 +498,6 @@ def train_pipeline(root_path: str) -> None:
                     model.reset_current_log()
                     msg_logger(log_vars)
 
-                # Validate before saving when both fall on this update, so N.state
-                # holds the best metrics from the validation at N. A Ctrl+C save
-                # skips validation, as before.
-                if (
-                    not interrupted
-                    and val_loaders
-                    and opt.val
-                    and opt.val.val_freq
-                    and update % opt.val.val_freq == 0
-                ):
-                    validate(update)
-                    last_validated = update
                 if update % opt.logger.save_checkpoint_freq == 0 or interrupted:
                     logger.info(
                         "Saving update %d to %s. Free space: %s",
@@ -521,6 +512,19 @@ def train_pipeline(root_path: str) -> None:
                     last_saved = update
                 if interrupted:
                     break
+                if (
+                    val_loaders
+                    and opt.val
+                    and opt.val.val_freq
+                    and update % opt.val.val_freq == 0
+                ):
+                    validate(update)
+                    last_validated = update
+                    if last_saved == update:
+                        # N.state and the weights were on disk before this
+                        # validation started; write N.state again so it holds
+                        # this validation's best.
+                        save(update, state_only=True)
 
         if current_iter != last_saved:
             can_recover = False
@@ -529,6 +533,9 @@ def train_pipeline(root_path: str) -> None:
             save(-1)
             if val_loaders and last_validated != current_iter:
                 validate(current_iter)
+                # the last state is already on disk; write it again with this
+                # validation's best
+                save(current_iter, state_only=True)
     except Exception:
         if can_recover and not opt.dist:
             try:
