@@ -495,6 +495,18 @@ def train_pipeline(root_path: str) -> None:
                     model.reset_current_log()
                     msg_logger(log_vars)
 
+                # Validate before saving when both fall on this update, so N.state
+                # holds the best metrics from the validation at N. A Ctrl+C save
+                # skips validation, as before.
+                if (
+                    not interrupted
+                    and val_loaders
+                    and opt.val
+                    and opt.val.val_freq
+                    and update % opt.val.val_freq == 0
+                ):
+                    validate(update)
+                    last_validated = update
                 if update % opt.logger.save_checkpoint_freq == 0 or interrupted:
                     logger.info(
                         "Saving update %d to %s. Free space: %s",
@@ -509,14 +521,6 @@ def train_pipeline(root_path: str) -> None:
                     last_saved = update
                 if interrupted:
                     break
-                if (
-                    val_loaders
-                    and opt.val
-                    and opt.val.val_freq
-                    and update % opt.val.val_freq == 0
-                ):
-                    validate(update)
-                    last_validated = update
 
         if current_iter != last_saved:
             can_recover = False
