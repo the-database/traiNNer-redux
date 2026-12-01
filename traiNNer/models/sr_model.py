@@ -482,13 +482,16 @@ class SRModel(BaseModel):
                     assert trial is not None
                     logger.info(
                         "CUDA graph (auto): after %d warmup iterations, eager steps "
-                        "are timed in windows of %d until two in a row agree. Then "
-                        "the training step is recorded, after %d more warmup "
-                        "iterations if LayerNorm layers switch to Triton kernels, and "
-                        "replays are timed the same way. The graph is kept only if "
-                        "replay is at least %.0f%% faster per update.",
+                        "are timed in windows of %d until two in a row agree within "
+                        "%.0f%% (at most %d windows). Then the training step is "
+                        "recorded, after %d more warmup iterations if LayerNorm "
+                        "layers switch to Triton kernels, and replays are timed the "
+                        "same way. The graph is kept only if replay is at least "
+                        "%.0f%% faster per update.",
                         self.cuda_graph_step.warmup_steps,
                         trial.steps,
+                        trial.tolerance * 100,
+                        trial.max_windows,
                         self.cuda_graph_step.warmup_steps,
                         (trial.min_speedup - 1) * 100,
                     )

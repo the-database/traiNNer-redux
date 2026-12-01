@@ -150,6 +150,9 @@ class AutoTrial:
         self.window: dict[Hashable, list[_Sample]] = defaultdict(list)
         self.windows = 0
         self.eager_windows = 0
+        # whether the last two windows agreed, rather than hitting max_windows
+        self.settled = False
+        self.eager_settled = False
         self.eager_done = False
         # this GPU's recording failed, and it votes for eager (under torchrun)
         self.failed = False
@@ -163,6 +166,7 @@ class AutoTrial:
         self.calls = defaultdict(int)
         self.window = defaultdict(list)
         self.windows = self.eager_windows = 0
+        self.settled = self.eager_settled = False
         self.eager_done = False
         self.failed = False
 
@@ -210,19 +214,18 @@ class AutoTrial:
             self.eager_s = seconds
         self.windows += 1
         self.window = defaultdict(list)
-        return (
-            self.failed_ranks > 0
-            or self.windows >= self.max_windows
-            or (
-                previous is not None
-                and abs(seconds - previous) <= self.tolerance * previous
-            )
+        self.settled = (
+            previous is not None
+            and abs(seconds - previous) <= self.tolerance * previous
         )
+        return self.failed_ranks > 0 or self.settled or self.windows >= self.max_windows
 
     def start_replays(self) -> None:
         self.eager_done = True
         self.eager_windows = self.windows
+        self.eager_settled = self.settled
         self.windows = 0
+        self.settled = False
 
     def keep(self) -> bool:
         """Whether to keep the graph, once both modes are timed."""
@@ -567,15 +570,27 @@ class CudaGraphStep:
                 dist.get_world_size() if _distributed() else 1,
             )
         elif trial.eager_s is not None and trial.replay_s is not None:
+            unsettled = [
+                mode
+                for mode, settled in (
+                    ("replay", trial.settled),
+                    ("eager", trial.eager_settled),
+                )
+                if not settled
+            ]
             logger.info(
                 "CUDA graph (auto): %.1f ms per update with replay vs %.1f ms eager "
                 "(medians of %d timings of each step, from the last of %d replay "
-                "and %d eager windows); %s",
+                "and %d eager windows%s); %s",
                 trial.replay_s * 1e3,
                 trial.eager_s * 1e3,
                 trial.steps,
                 trial.windows,
                 trial.eager_windows,
+                f"; {' and '.join(unsettled)} didn't settle within "
+                f"{trial.max_windows} windows"
+                if unsettled
+                else "",
                 "keeping the graph."
                 if keep
                 else f"replay isn't at least {(trial.min_speedup - 1) * 100:.0f}% "

@@ -19,6 +19,15 @@ def _no_ranks(values: list[float]) -> list[float]:
     return values
 
 
+def _trial(max_windows: int = 1, **kw: Any) -> AutoTrial:
+    """An AutoTrial with one window per mode unless asked for more. ``max_windows``
+    is set after construction, so tests of behaviour that predates the windows
+    also run on code without them."""
+    trial = AutoTrial(**kw)
+    trial.max_windows = max_windows
+    return trial
+
+
 def _window(trial: AutoTrial, times: dict[str, list[float]]) -> bool:
     for key, ts in times.items():
         for t in ts:
@@ -30,7 +39,7 @@ def _window(trial: AutoTrial, times: dict[str, list[float]]) -> bool:
 
 
 def test_trial_compares_per_update_medians() -> None:
-    trial = AutoTrial(steps=3, min_speedup=1.05, period=4, max_windows=1)
+    trial = _trial(steps=3, min_speedup=1.05, period=4)
     # accum_iter 4: three accumulating calls and one applying call per update
     for _ in range(4):
         for key in ("acc", "acc", "acc", "apply"):
@@ -51,7 +60,7 @@ def test_trial_compares_per_update_medians() -> None:
 def test_trial_keeps_the_graph_only_when_clearly_faster(
     eager: float, replay: float, keep: bool
 ) -> None:
-    trial = AutoTrial(steps=2, max_windows=1)
+    trial = _trial(steps=2)
     trial.count_call("k")
     assert _window(trial, {"k": [eager, eager]})
     trial.start_replays()
@@ -62,7 +71,7 @@ def test_trial_keeps_the_graph_only_when_clearly_faster(
 def test_each_mode_is_timed_until_two_windows_agree() -> None:
     """The GPU speeds up over the first steps after the idle startup; the
     eager steps, timed first, must not be measured before it has."""
-    trial = AutoTrial(steps=2, tolerance=0.03, max_windows=4)
+    trial = _trial(max_windows=4, steps=2, tolerance=0.03)
     trial.count_call("k")
     assert not _window(trial, {"k": [19.0, 19.0]})
     assert not _window(trial, {"k": [16.0, 16.0]})
@@ -119,7 +128,7 @@ class _FakeStep(CudaGraphStep):
                 step.clock[0] += cost
 
         graph: Any = Graph()  # stands in for torch.cuda.CUDAGraph
-        self._graphs[key] = _Graph(graph, static_inputs, "replayed", [])
+        self._graphs[key] = _Graph(graph, static_inputs, "replayed", self._hparams())
         self.recorded_with.append(key[0])
         # recording is slow and isn't timed; it then replays once
         self.clock[0] += self.record_cost + cost
@@ -182,7 +191,7 @@ def test_step_runs_trial_then_keeps_the_faster_mode(
 ) -> None:
     clock, _cuda = fake_cuda
     undone = []
-    trial = AutoTrial(max_windows=1, steps=3)
+    trial = _trial(steps=3)
     step = _FakeStep(
         clock,
         {True: replay_cost},
@@ -220,7 +229,7 @@ def test_accumulation_times_whole_updates(
     """Each key is timed after its own warmup, so the other key's warmup and its
     (slow) recording don't land in the eager timing, and the times are per update."""
     clock, _ = fake_cuda
-    trial = AutoTrial(max_windows=1, steps=3, period=accum)
+    trial = _trial(steps=3, period=accum)
     # eager and replay cost the same: auto must keep eager
     step = _FakeStep(clock, {False: 10.0, True: 12.0}, warmup_steps=2, auto_trial=trial)
     for i in range(30 * accum):
@@ -238,7 +247,7 @@ def test_slow_steps_do_not_decide(fake_cuda: tuple[list[float], _Cuda]) -> None:
     """A validation or a save between steps isn't timed, and a stall inside one
     timed step only moves the median a little."""
     clock, _ = fake_cuda
-    trial = AutoTrial(max_windows=1, steps=5)
+    trial = _trial(steps=5)
     step = _FakeStep(clock, {True: 9.0}, warmup_steps=2, auto_trial=trial)
     for i in range(20):
         cost = 10.0 + (1000.0 if i == 4 else 0.0)  # a stall in a timed eager step
@@ -253,7 +262,7 @@ def test_graph_memory_is_released_after_the_decision(
     fake_cuda: tuple[list[float], _Cuda],
 ) -> None:
     clock, cuda = fake_cuda
-    trial = AutoTrial(max_windows=1, steps=2)
+    trial = _trial(steps=2)
     step = _FakeStep(clock, {True: 10.0}, warmup_steps=1, auto_trial=trial)
     fn = eager_fn(clock, 10.0)
     while not (trial.eager_done and trial.window_complete()):
@@ -276,6 +285,41 @@ def test_graph_memory_is_released_after_the_decision(
     assert cuda.empty_cache_calls == before + 1
     step(True, INPUTS, fn)
     assert cuda.empty_cache_calls == before + 1
+
+
+@pytest.mark.parametrize(
+    ("eager_costs", "note"),
+    [
+        ((20.0, 10.0, 10.0), ""),
+        ((20.0, 14.0, 10.0), "; eager didn't settle within 3 windows"),
+    ],
+)
+def test_the_decision_says_when_a_timing_did_not_settle(
+    fake_cuda: tuple[list[float], _Cuda],
+    monkeypatch: pytest.MonkeyPatch,
+    eager_costs: tuple[float, ...],
+    note: str,
+) -> None:
+    clock, _ = fake_cuda
+    logged: list[str] = []
+    logger = SimpleNamespace(
+        info=lambda msg, *args: logged.append(msg % args),
+        warning=lambda msg, *args: logged.append(msg % args),
+    )
+    monkeypatch.setattr(cuda_graph, "get_root_logger", lambda: logger)
+    trial = _trial(max_windows=3, steps=2)
+    step = _FakeStep(clock, {True: 5.0}, warmup_steps=1, auto_trial=trial)
+    calls = 0
+    while step.auto_trial is not None:
+        # windows of two timed eager steps after the one warmup step
+        cost = eager_costs[min(max(calls - 1, 0) // 2, len(eager_costs) - 1)]
+        step(True, INPUTS, eager_fn(clock, cost))
+        calls += 1
+    # the eager timing ends after the third window either way, settled or not
+    assert (
+        f"from the last of 2 replay and 3 eager windows{note}); keeping the graph."
+        in logged[-1]
+    )
 
 
 def _fake_dist(
@@ -310,7 +354,7 @@ def test_every_rank_decides_from_the_mean(
     clock, _ = fake_cuda
     # the other rank's times
     reduced = _fake_dist(monkeypatch, [[10.0, 1.0, 0.0], [2.0, 1.0, 0.0]])
-    trial = AutoTrial(max_windows=1, steps=2)
+    trial = _trial(steps=2)
     step = _FakeStep(clock, {True: 10.0}, warmup_steps=1, auto_trial=trial)
     for _ in range(10):
         step(True, INPUTS, eager_fn(clock, 10.0))
@@ -330,7 +374,7 @@ def test_graph_only_setup_comes_after_the_eager_timing(
     clock, _ = fake_cuda
     setup = [False]
     timed_with: list[bool] = []
-    trial = AutoTrial(max_windows=1, steps=2)
+    trial = _trial(steps=2)
 
     def on_graph() -> bool:
         setup[0] = True
@@ -391,7 +435,7 @@ def test_reset_during_the_trial_starts_it_over(
     """TFDATv2's flow-loss anneal can end, and reset the step, mid-trial. The trial
     starts over, and still measures the graph that's kept."""
     clock, _ = fake_cuda
-    trial = AutoTrial(max_windows=1, steps=3)
+    trial = _trial(steps=3)
     step = _FakeStep(
         clock, {"a": 10.0 / 3, "b": 10.0 / 3}, warmup_steps=2, auto_trial=trial
     )
@@ -414,7 +458,7 @@ def test_other_input_shapes_wait_for_the_decision(
     fake_cuda: tuple[list[float], _Cuda],
 ) -> None:
     clock, _ = fake_cuda
-    trial = AutoTrial(max_windows=1, steps=3)
+    trial = _trial(steps=3)
     step = _FakeStep(clock, {True: 1.0}, warmup_steps=1, auto_trial=trial)
     fn: Callable[[dict[str, Tensor]], str] = eager_fn(clock, 10.0)
     first, other = {"x": torch.zeros(2)}, {"x": torch.zeros(3)}
@@ -428,6 +472,58 @@ def test_other_input_shapes_wait_for_the_decision(
     assert step.enabled
     assert step(True, other, fn) == "eager"  # warms up
     assert step(True, other, fn) == "replayed"
+
+
+_REPLAY = {False: 2.0, True: 3.0, "late": 1.0}  # far faster than eager
+
+
+def _rank(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: list[float],
+    other_rank: list[list[float]],
+    *,
+    accum: int = 1,
+    fail_key: Any = None,
+    calls: int | None = None,
+    key_of: Callable[[int], Any] | None = None,
+    before_call: Callable[[int, _FakeStep], None] | None = None,
+    max_windows: int = 1,
+    eager_cost: Callable[[int], float] = lambda _i: 10.0,
+    **step_kw: Any,
+) -> tuple[list[tuple[int, str]], list[list[float]], CudaGraphStep]:
+    """One of two ranks under torchrun (see _fake_dist), whose eager step costs
+    ``eager_cost(call)``. Returns what happened at which call (each all_reduce, the
+    graph being dropped for good, this rank's recording failing), the values it
+    all_reduced, and the step."""
+    reduced = _fake_dist(monkeypatch, other_rank)
+    trial = _trial(max_windows=max_windows, steps=3, period=accum)
+    step = _FakeStep(clock, _REPLAY, warmup_steps=2, auto_trial=trial, **step_kw)
+    if fail_key is not None:
+        step.fail_keys = {fail_key}
+    events: list[tuple[int, str]] = []
+    for i in range(calls or 40 * accum):
+        if before_call is not None:
+            before_call(i, step)
+        key = key_of(i) if key_of is not None else i % accum == accum - 1
+        # getattr: the failing-rank tests also run on code from before trial.failed
+        n, enabled = len(reduced), step.enabled
+        failed = getattr(trial, "failed", False)
+        step(key, INPUTS, eager_fn(clock, eager_cost(i)))
+        if len(reduced) > n:
+            events.append((i, "all_reduce"))
+        if enabled and not step.enabled:
+            events.append((i, "disabled"))
+        if not failed and getattr(trial, "failed", False):
+            events.append((i, "failed"))
+    return events, reduced, step
+
+
+def _same_calls(
+    failed: list[tuple[int, str]], ok: list[tuple[int, str]]
+) -> list[tuple[int, str]]:
+    """Both ranks all_reduce, and drop the graph, at the same calls."""
+    assert [e for e in failed if e[1] != "failed"] == ok
+    return ok
 
 
 @pytest.mark.parametrize(
@@ -444,46 +540,203 @@ def test_a_rank_whose_recording_fails_still_takes_part_in_the_decision(
     smaller one, say). Both ranks must all_reduce at the decision on the same call,
     or the others wait there forever, and then both continue eagerly."""
     clock, _ = fake_cuda
-    replay = {False: 2.0, True: 3.0}  # far faster than eager
-
-    def run(
-        fail_key: bool | None, other_rank: list[list[float]]
-    ) -> tuple[list[int], list[list[float]]]:
-        reduced = _fake_dist(monkeypatch, other_rank)
-        trial = AutoTrial(max_windows=1, steps=3, period=accum)
-        step = _FakeStep(clock, replay, warmup_steps=2, auto_trial=trial)
-        if fail_key is not None:
-            step.fail_keys = {fail_key}
-        reduced_at = []
-        for i in range(40 * accum):
-            apply = i % accum == accum - 1
-            n = len(reduced)
-            step(apply, INPUTS, eager_fn(clock, 10.0))
-            if len(reduced) > n:
-                reduced_at.append(i)
-        assert step.auto_trial is None
-        assert not step.enabled
-        assert not step._graphs  # noqa: SLF001
-        return reduced_at, reduced
-
     # with accumulation, the accumulating key is recorded first, so when the
     # applying one fails, a recorded graph is dropped too
     # the windows: eager, then replay
-    failed_at, failed_votes = run(
-        fails == "apply", [[10.0 * accum, 1.0, 0.0], [3.0, 1.0, 0.0]]
+    failed, failed_votes, failed_step = _rank(
+        monkeypatch,
+        clock,
+        [[10.0 * accum, 1.0, 0.0], [3.0, 1.0, 0.0]],
+        accum=accum,
+        fail_key=fails == "apply",
     )
-    ok_at, ok_votes = run(None, failed_votes)
-    assert len(failed_at) == 2
-    assert failed_at == ok_at
+    # the failing rank votes at the decision too, for eager
     assert failed_votes == [[10.0 * accum, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    ok, ok_votes, ok_step = _rank(monkeypatch, clock, failed_votes, accum=accum)
+    assert len([e for e in _same_calls(failed, ok) if e[1] == "all_reduce"]) == 2
     assert ok_votes[1][1:] == [1.0, 0.0]
+    for step in (failed_step, ok_step):
+        assert step.auto_trial is None
+        assert not step.enabled
+        assert not step._graphs  # noqa: SLF001
+
+
+@pytest.mark.parametrize(("accum", "change_at"), [(1, 7), (2, 14)])
+def test_a_failed_rank_follows_an_hparams_change(
+    fake_cuda: tuple[list[float], _Cuda],
+    monkeypatch: pytest.MonkeyPatch,
+    accum: int,
+    change_at: int,
+) -> None:
+    """An optimizer setting that the graphs bake in changes after this rank's
+    recording failed, while the replays are timed. The other rank drops its graphs
+    at that call; this one, standing in for them, must stop at the same call too,
+    and neither all_reduces at the decision."""
+    clock, _ = fake_cuda
+    stood_in: list[bool] = []
+
+    def run(fail_key: Any, other_rank: list[list[float]]) -> Any:
+        hparams = [[(0.9,)]]
+
+        def before_call(i: int, step: _FakeStep) -> None:
+            if i == 0:
+                monkeypatch.setattr(step, "_hparams", lambda: hparams[0])
+            if i == change_at:
+                hparams[0] = [(0.5,)]
+                if fail_key is not None:
+                    stood_in.append(bool(step._stand_ins))  # noqa: SLF001
+
+        return _rank(
+            monkeypatch,
+            clock,
+            other_rank,
+            accum=accum,
+            fail_key=fail_key,
+            before_call=before_call,
+        )
+
+    failed, failed_votes, _ = run(True, [[10.0 * accum, 1.0, 0.0]])
+    assert stood_in == [True]
+    ok, _, ok_step = run(None, failed_votes)
+    assert _same_calls(failed, ok) == [
+        (5 * accum, "all_reduce"),  # the eager window
+        (change_at, "disabled"),
+    ]
+    assert ok_step.auto_trial is None
+
+
+@pytest.mark.parametrize("accum", [1, 2])
+def test_a_rank_fails_after_the_triton_rewarmup(
+    fake_cuda: tuple[list[float], _Cuda],
+    monkeypatch: pytest.MonkeyPatch,
+    accum: int,
+) -> None:
+    """Recording fails after the graph-only setup made every key warm up again. The
+    failing rank counts those warmup calls too, and undoes the setup."""
+    clock, _ = fake_cuda
+    setups: list[list[bool]] = []
+
+    def run(fail_key: Any, other_rank: list[list[float]], rewarm: bool) -> Any:
+        setup = [False]
+        setups.append(setup)
+
+        def on_graph() -> bool:
+            setup[0] = True
+            return rewarm
+
+        def on_eager() -> None:
+            setup[0] = False
+
+        return _rank(
+            monkeypatch,
+            clock,
+            other_rank,
+            accum=accum,
+            fail_key=fail_key,
+            on_graph=on_graph,
+            on_eager=on_eager,
+        )
+
+    votes = [[10.0 * accum, 1.0, 0.0], [3.0, 1.0, 0.0]]
+    without, _, _ = run(True, votes, rewarm=False)
+    failed, failed_votes, _ = run(True, votes, rewarm=True)
+    # the failing key is recorded a full warmup later
+    assert {e: i for i, e in failed}["failed"] == (
+        {e: i for i, e in without}["failed"] + 2 * accum
+    )
+    assert failed_votes[1] == [0.0, 0.0, 1.0]
+    ok, _, ok_step = run(None, failed_votes, rewarm=True)
+    _same_calls(failed, ok)
+    assert not ok_step.enabled
+    assert setups[1:] == [[False], [False]]
+
+
+@pytest.mark.parametrize("accum", [1, 2])
+def test_a_failed_rank_follows_a_reset(
+    fake_cuda: tuple[list[float], _Cuda],
+    monkeypatch: pytest.MonkeyPatch,
+    accum: int,
+) -> None:
+    """The step is reset (TFDATv2's anneal ends) after this rank's recording
+    failed, before the decision. The trial starts over on both ranks; this time
+    recording works, and both keep the graph."""
+    clock, _ = fake_cuda
+    reset_at = 7 * accum
+    was_failed: list[bool] = []
+
+    def run(fail_key: Any, other_rank: list[list[float]]) -> Any:
+        def before_call(i: int, step: _FakeStep) -> None:
+            if i == reset_at:
+                if fail_key is not None:
+                    assert step.auto_trial is not None
+                    was_failed.append(step.auto_trial.failed)
+                    step.fail_keys = set()
+                step.reset()
+
+        return _rank(
+            monkeypatch,
+            clock,
+            other_rank,
+            accum=accum,
+            fail_key=fail_key,
+            before_call=before_call,
+        )
+
+    eager = [10.0 * accum, 1.0, 0.0]
+    failed, failed_votes, failed_step = run(True, [eager, eager, [3.0, 1.0, 0.0]])
+    assert was_failed == [True]
+    # the eager window, the eager window again after the reset, then the replays
+    assert failed_votes[0] == failed_votes[1] == eager
+    assert failed_votes[2][1:] == [1.0, 0.0]
+    ok, _, ok_step = run(None, failed_votes)
+    assert len(_same_calls(failed, ok)) == 3
+    for step in (failed_step, ok_step):
+        assert step.auto_trial is None
+        assert step.enabled
+
+
+def test_a_rank_fails_in_a_later_window(
+    fake_cuda: tuple[list[float], _Cuda], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over several windows: the GPU speeds up, so the eager timing takes four
+    windows to settle, and the first replay window can't settle either. Then a key that first shows up in the
+    second replay window can't be recorded on this rank. It stands in for the rest
+    of that window, which still ends at the same call on both ranks."""
+    clock, _ = fake_cuda
+
+    def key_of(i: int) -> Any:
+        return "late" if 18 <= i <= 20 else True
+
+    def run(fail_key: Any, other_rank: list[list[float]]) -> Any:
+        return _rank(
+            monkeypatch,
+            clock,
+            other_rank,
+            fail_key=fail_key,
+            key_of=key_of,
+            max_windows=6,
+            eager_cost=lambda i: 20.0 if i < 5 else 14.0 if i < 8 else 10.0,
+        )
+
+    # the windows of the other rank, which runs alike: eager, then replay
+    other = [[t, 1.0, 0.0] for t in (20.0, 14.0, 10.0, 10.0, 3.0, 3.0)]
+    failed, failed_votes, _ = run("late", other)
+    assert ("failed", 20) in [(e, i) for i, e in failed]
+    assert failed_votes[:5] == other[:5]
+    assert failed_votes[5] == [0.0, 0.0, 1.0]
+    ok, _, ok_step = run(None, failed_votes)
+    assert _same_calls(failed, ok) == [
+        *[(i, "all_reduce") for i in (5, 8, 11, 14, 18, 24)],
+        (24, "disabled"),
+    ]
+    assert not ok_step.enabled
 
 
 def test_trial_moves_on_when_its_first_shapes_never_come_back(
     fake_cuda: tuple[list[float], _Cuda],
 ) -> None:
     clock, _ = fake_cuda
-    trial = AutoTrial(max_windows=1, steps=3, shape_patience=5)
+    trial = _trial(steps=3, shape_patience=5)
     step = _FakeStep(clock, {True: 1.0}, warmup_steps=1, auto_trial=trial)
     fn: Callable[[dict[str, Tensor]], str] = eager_fn(clock, 10.0)
     first, other = {"x": torch.zeros(2)}, {"x": torch.zeros(3)}
@@ -507,7 +760,7 @@ def test_every_key_is_timed_the_same_number_of_times(
     """The accumulating key comes first and more often; it stops being timed once
     it has its samples, so the logged count is right for every key."""
     clock, _ = fake_cuda
-    trial = AutoTrial(max_windows=1, steps=3, period=accum)
+    trial = _trial(steps=3, period=accum)
     step = _FakeStep(clock, {False: 1.0, True: 1.0}, warmup_steps=2, auto_trial=trial)
     timed: list[tuple[bool, Any]] = []
     add = trial.add
