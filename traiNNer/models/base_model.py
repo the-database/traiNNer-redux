@@ -41,7 +41,7 @@ from traiNNer.utils.cuda_graph import move_tensor_attributes
 from traiNNer.utils.dist_util import cpu_barrier, master_only
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import is_json_compatible
-from traiNNer.utils.redux_options import ReduxOptions
+from traiNNer.utils.redux_options import DatasetOptions, ReduxOptions
 from traiNNer.utils.types import DataFeed, TrainingState
 
 
@@ -83,6 +83,20 @@ def _metric_options(content: dict[str, Any]) -> dict[str, Any]:
     A copy, so the saved table never aliases the live config.
     """
     return deepcopy({k: v for k, v in content.items() if k != "better"})
+
+
+def val_dataset_identity(opt: DatasetOptions, num_images: int) -> dict[str, Any]:
+    """What a validation dataset's best metrics were measured on.
+
+    Datasets are keyed by ``name``, which templates all set to the same value, so a
+    resume compares these too: pointing the dataroots at other images, or adding or
+    removing images, starts that dataset's bests over.
+    """
+    return {
+        "dataroot_gt": None if opt.dataroot_gt is None else list(opt.dataroot_gt),
+        "dataroot_lq": None if opt.dataroot_lq is None else list(opt.dataroot_lq),
+        "num_images": num_images,
+    }
 
 
 class BaseModel:
@@ -234,8 +248,13 @@ class BaseModel:
     ) -> None:
         pass
 
-    def _initialize_best_metric_results(self, dataset_name: str) -> None:
-        """Initialize the best metric results dict for recording the best metric value and iteration."""
+    def _initialize_best_metric_results(
+        self, dataset_name: str, dataset: dict[str, Any]
+    ) -> None:
+        """Initialize the best metric results dict for recording the best metric value and iteration.
+
+        ``dataset`` is the dataset's ``val_dataset_identity``.
+        """
         if dataset_name in self.best_metric_results:
             return
 
@@ -251,17 +270,20 @@ class BaseModel:
             record[metric] = {
                 "better": better,
                 "options": options,
+                "dataset": dataset,
                 "val": init_val,
                 "iter": -1,
             }
             # A resumed run keeps its best values only for metrics it still computes
-            # the same way: same direction and same options (type, net, crop_border,
-            # ...). Otherwise the old best may be unreachable.
+            # the same way on the same images: same direction, same options (type,
+            # net, crop_border, ...) and same dataroots and image count. Otherwise
+            # the old best may be unreachable.
             saved = resumed.get(metric)
             if (
                 saved is not None
                 and saved.get("better") == better
                 and saved.get("options") == options
+                and saved.get("dataset") == dataset
             ):
                 record[metric]["val"] = float(saved["val"])
                 record[metric]["iter"] = int(saved["iter"])
@@ -892,6 +914,11 @@ class BaseModel:
         Datasets not validated since a resume still have their entries only in
         ``_resumed_best_metric_results``; those are carried over unchanged, so a
         save before the next validation (or a Ctrl+C) doesn't lose them.
+
+        This also carries forward, in every save, datasets (and metrics) that are no
+        longer validated at all, such as one that was renamed or removed from the
+        config. That's on purpose: the table stays small, and a dataset that comes
+        back under its old name, with the same metrics and images, keeps its bests.
         """
         state = {
             dataset: dict(record)
@@ -903,6 +930,7 @@ class BaseModel:
                 metric: {
                     "better": entry["better"],
                     "options": entry["options"],
+                    "dataset": entry["dataset"],
                     "val": float(entry["val"]),
                     "iter": int(entry["iter"]),
                 }

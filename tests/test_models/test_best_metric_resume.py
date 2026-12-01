@@ -58,6 +58,9 @@ def _resume(
 
 
 PSNR = {"type": "calculate_psnr", "crop_border": 4}
+# val_dataset_identity of each val dataset
+VAL = {"dataroot_gt": ["val/hr"], "dataroot_lq": ["val/lr"], "num_images": 10}
+OTHER = {"dataroot_gt": ["other/hr"], "dataroot_lq": None, "num_images": 5}
 LPIPS = {"type": "calculate_lpips", "better": "lower"}
 
 
@@ -72,7 +75,7 @@ def _val_iter(entry: dict[str, Any]) -> dict[str, Any]:
 def _saved_model(tmp_path: Path, monkeypatch: MonkeyPatch) -> SRModel:
     """A model whose "val" dataset has bests psnr 31.5 @ 2000, lpips 0.12 @ 3000."""
     model = _model(tmp_path, monkeypatch, {"psnr": PSNR, "lpips": LPIPS}, "first")
-    model._initialize_best_metric_results("val")  # noqa: SLF001
+    model._initialize_best_metric_results("val", VAL)  # noqa: SLF001
     # metric values reach the table as 0-dim tensors
     model._update_best_metric_result("val", "psnr", torch.tensor(31.5), 2000)  # noqa: SLF001
     model._update_best_metric_result("val", "lpips", torch.tensor(0.12), 3000)  # noqa: SLF001
@@ -89,6 +92,7 @@ def test_best_metrics_survive_resume(tmp_path: Path, monkeypatch: MonkeyPatch) -
     assert state["best_metric_results"]["val"]["psnr"] == {
         "better": "higher",
         "options": PSNR,
+        "dataset": VAL,
         "val": 31.5,
         "iter": 2000,
     }
@@ -100,7 +104,7 @@ def test_best_metrics_survive_resume(tmp_path: Path, monkeypatch: MonkeyPatch) -
         "ssim": {"type": "calculate_ssim", "crop_border": 4},
     }
     resumed = _resume(tmp_path, monkeypatch, resumed_metrics, "resumed", state)
-    resumed._initialize_best_metric_results("val")  # noqa: SLF001
+    resumed._initialize_best_metric_results("val", VAL)  # noqa: SLF001
     best = resumed.best_metric_results["val"]
     # kept: same metric, same direction, same options
     assert _val_iter(best["psnr"]) == {"val": 31.5, "iter": 2000}
@@ -131,18 +135,47 @@ def test_changed_metric_options_start_over(
     resumed = _resume(
         tmp_path, monkeypatch, metrics, "resumed", _load_state(model, 4000)
     )
-    resumed._initialize_best_metric_results("val")  # noqa: SLF001
+    resumed._initialize_best_metric_results("val", VAL)  # noqa: SLF001
     best = resumed.best_metric_results["val"]
     assert _val_iter(best[metric]) == _empty(changed.get("better", "higher"))
     other = "psnr" if metric == "lpips" else "lpips"
     assert best[other]["iter"] != -1
 
 
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {**VAL, "dataroot_gt": ["elsewhere/hr"]},
+        {**VAL, "dataroot_lq": ["elsewhere/lr"]},
+        {**VAL, "num_images": 11},
+    ],
+)
+def test_changed_val_dataset_starts_over(
+    tmp_path: Path, monkeypatch: MonkeyPatch, changed: dict[str, Any]
+) -> None:
+    model = _saved_model(tmp_path, monkeypatch)
+    model._initialize_best_metric_results("other", OTHER)  # noqa: SLF001
+    model._update_best_metric_result("other", "psnr", 28.0, 1000)  # noqa: SLF001
+    model.save_training_state(1, 4000)
+    state = _load_state(model, 4000)
+    assert state["best_metric_results"]["val"]["psnr"]["dataset"] == VAL
+
+    metrics = {"psnr": PSNR, "lpips": LPIPS}
+    resumed = _resume(tmp_path, monkeypatch, metrics, "resumed", state)
+    # same name, other images: every metric of that dataset starts over
+    resumed._initialize_best_metric_results("val", changed)  # noqa: SLF001
+    resumed._initialize_best_metric_results("other", OTHER)  # noqa: SLF001
+    best = resumed.best_metric_results
+    assert _val_iter(best["val"]["psnr"]) == _empty("higher")
+    assert _val_iter(best["val"]["lpips"]) == _empty("lower")
+    assert _val_iter(best["other"]["psnr"]) == {"val": 28.0, "iter": 1000}
+
+
 def test_dropped_metric_and_removed_dataset(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
     model = _saved_model(tmp_path, monkeypatch)
-    model._initialize_best_metric_results("other")  # noqa: SLF001
+    model._initialize_best_metric_results("other", OTHER)  # noqa: SLF001
     model._update_best_metric_result("other", "psnr", 28.0, 1000)  # noqa: SLF001
     model.save_training_state(1, 4000)
 
@@ -150,7 +183,7 @@ def test_dropped_metric_and_removed_dataset(
     resumed = _resume(
         tmp_path, monkeypatch, {"psnr": PSNR}, "resumed", _load_state(model, 4000)
     )
-    resumed._initialize_best_metric_results("val")  # noqa: SLF001
+    resumed._initialize_best_metric_results("val", VAL)  # noqa: SLF001
     assert set(resumed.best_metric_results) == {"val"}
     assert set(resumed.best_metric_results["val"]) == {"psnr"}
     assert _val_iter(resumed.best_metric_results["val"]["psnr"]) == {
@@ -163,7 +196,7 @@ def test_resume_save_resume_keeps_unvalidated_bests(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
     model = _saved_model(tmp_path, monkeypatch)
-    model._initialize_best_metric_results("other")  # noqa: SLF001
+    model._initialize_best_metric_results("other", OTHER)  # noqa: SLF001
     model._update_best_metric_result("other", "psnr", 28.0, 1000)  # noqa: SLF001
     model.save_training_state(1, 4000)
 
@@ -179,13 +212,13 @@ def test_resume_save_resume_keeps_unvalidated_bests(
 
     # after validating only "val", "other" is still carried over unchanged
     third = _resume(tmp_path, monkeypatch, metrics, "third", _load_state(second, 5000))
-    third._initialize_best_metric_results("val")  # noqa: SLF001
+    third._initialize_best_metric_results("val", VAL)  # noqa: SLF001
     third._update_best_metric_result("val", "psnr", 32.0, 6000)  # noqa: SLF001
     third.save_training_state(1, 6000)
 
     fourth = _resume(tmp_path, monkeypatch, metrics, "fourth", _load_state(third, 6000))
-    fourth._initialize_best_metric_results("val")  # noqa: SLF001
-    fourth._initialize_best_metric_results("other")  # noqa: SLF001
+    fourth._initialize_best_metric_results("val", VAL)  # noqa: SLF001
+    fourth._initialize_best_metric_results("other", OTHER)  # noqa: SLF001
     best = fourth.best_metric_results
     assert _val_iter(best["val"]["psnr"]) == {"val": 32.0, "iter": 6000}
     assert best["val"]["lpips"]["val"] == pytest.approx(0.12)
@@ -202,5 +235,5 @@ def test_old_states_without_best_metrics_still_resume(
     state = _load_state(model, 1000)
     assert "best_metric_results" not in state
     model.resume_training(state)
-    model._initialize_best_metric_results("val")  # noqa: SLF001
+    model._initialize_best_metric_results("val", VAL)  # noqa: SLF001
     assert model.best_metric_results["val"]["psnr"]["iter"] == -1

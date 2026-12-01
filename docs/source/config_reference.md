@@ -570,7 +570,11 @@
   Whether to run metrics calculations during validation.
 
   Type: bool
+### metrics
 
+  Metrics to calculate during validation, keyed by name. Each validation dataset's best value and iteration for each metric are saved in the training state. On resume, a best value is kept only if the metric's options and the dataset's dataroots and image count are unchanged. Options are compared as written, without defaults filled in, so writing out a default (such as `test_y_channel: false`) also starts that metric's best over.
+
+  Type: dict
 
 ## Logging options (`logger`)
 
