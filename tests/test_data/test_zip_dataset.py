@@ -1073,6 +1073,14 @@ def test_mismatched_content_wrappers_do_not_pair(tmp_path: Path) -> None:
         ("a", "disc_1x_hr", "b", "disc_2x_hr"),
         # a resampling token not right after a role or scale is content
         ("a", "nearest_town_hr", "b", "town_lr"),
+        # a degradation word followed by content is content
+        ("a", "hr_wild_animals", "b", "lr_animals"),
+        ("a", "lr_wild_animals", "b", "hr_animals"),
+        # a role word before the content is part of the name
+        ("a", "target_practice", "b", "practice"),
+        ("a", "target_practice", "b", ""),
+        # scales are compared across an extra folder too
+        ("a", "HR_x2", "b", "LR/x4"),
         # REDS and BasicSR sub-image layouts are not handled
         ("a", "train_sharp", "b", "train_sharp_bicubic/X4"),
         ("a", "DIV2K_train_HR_sub", "b", "DIV2K_train_LR_bicubic/X4_sub"),
@@ -1115,6 +1123,8 @@ def test_content_wrappers_are_never_stripped(
         # an extra scale folder, or a resampling filter after the role
         ("HR", "LR/x4"),
         ("HR", "LR_bicubic"),
+        ("HR", "LR_bicubic_x4"),
+        ("HR_x4", "LR/x4"),
         ("DIV2K_train_HR", "DIV2K_train_LR_bicubic/X4"),
         ("data-HR", "data.lr x2"),
         # the other DIV2K and Flickr2K tracks
@@ -1201,6 +1211,8 @@ def test_wrapper_hint_lists_only_real_role_names(tmp_path: Path) -> None:
     assert "role names are hr, lr, gt, lq" in message
     assert "x2, x4" not in message
     assert "HR/ vs LR/x4/" in message
+    assert "(hr/ vs x4/)" in message
+    assert "only stripped as an extra folder" not in message
 
 
 def test_no_wrapper_hint_when_stripping_would_not_help(tmp_path: Path) -> None:
@@ -1266,34 +1278,111 @@ def test_filename_tmpl_rejected_wrapper_raises_with_hint(tmp_path: Path) -> None
     assert "were not stripped" in str(excinfo.value)
 
 
-def test_filename_tmpl_missing_files(tmp_path: Path) -> None:
-    # a zip where some GT files have no LR match raises
-    gt = _write_store_zip(
-        tmp_path / "gt.zip",
-        {f"{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(3)},
+def _tmpl_side(
+    tmp_path: Path, name: str, as_zip: bool, files: dict[str, bytes]
+) -> Path:
+    if as_zip:
+        return _write_store_zip(tmp_path / f"{name}.zip", files)
+    folder = tmp_path / name
+    for rel, data in files.items():
+        (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+        (folder / rel).write_bytes(data)
+    return folder
+
+
+_ZIP_SIDES = pytest.mark.parametrize(
+    ("gt_zip", "lq_zip"),
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["folders", "gt_zip", "lq_zip", "both_zip"],
+)
+
+
+@_ZIP_SIDES
+def test_filename_tmpl_ignores_non_image_files(
+    tmp_path: Path, gt_zip: bool, lq_zip: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    gt_files = {f"{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(1, 4)}
+    gt_files["Thumbs.db"] = b"thumbnail cache"
+    gt_files["readme.txt"] = b"notes"
+    gt = _tmpl_side(tmp_path, "gt", gt_zip, gt_files)
+    lq_files = {f"{i:04d}x4.png": _encode_png(8, 8, seed=i) for i in range(1, 4)}
+    lq_files["Thumbs.db"] = b"thumbnail cache"
+    lq = _tmpl_side(tmp_path, "lq", lq_zip, lq_files)
+    assert _pair_names(_tmpl_ds(gt, lq, "{}x4")) == [
+        (f"{i:04d}.png", f"{i:04d}x4.png") for i in range(1, 4)
+    ]
+    assert "Skipping" not in caplog.text
+
+
+@_ZIP_SIDES
+def test_filename_tmpl_skips_unpaired_gt_with_one_warning(
+    tmp_path: Path, gt_zip: bool, lq_zip: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    gt = _tmpl_side(
+        tmp_path,
+        "gt",
+        gt_zip,
+        {f"{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(4)},
     )
-    lq = _write_store_zip(
-        tmp_path / "lq.zip",
+    lq = _tmpl_side(
+        tmp_path,
+        "lq",
+        lq_zip,
         {f"{i:04d}x4.png": _encode_png(8, 8, seed=i) for i in range(2)},
     )
-    with pytest.raises(ValueError, match="1 files are missing") as excinfo:
-        _tmpl_ds(gt, lq, "{}x4")
-    assert "0002x4" in str(excinfo.value)
+    assert _pair_names(_tmpl_ds(gt, lq, "{}x4")) == [
+        ("0000.png", "0000x4.png"),
+        ("0001.png", "0001x4.png"),
+    ]
+    warnings = [r.getMessage() for r in caplog.records if "Skipping" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "Skipping 2 of 4 gt files" in warnings[0]
+    assert "0002x4, 0003x4" in warnings[0]
 
-    # plain folders keep skipping GT files without an LR match
-    hr = tmp_path / "hr"
-    lr = tmp_path / "lr"
-    hr.mkdir()
-    lr.mkdir()
-    for i in range(3):
-        (hr / f"{i:04d}.png").write_bytes(_encode_png(32, 32, seed=i))
-    for i in range(2):
-        (lr / f"{i:04d}x4.png").write_bytes(_encode_png(8, 8, seed=i))
-    assert len(_tmpl_ds(hr, lr, "{}x4")) == 2
 
-    # but not when nothing pairs
+@_ZIP_SIDES
+def test_filename_tmpl_raises_when_nothing_pairs(
+    tmp_path: Path, gt_zip: bool, lq_zip: bool
+) -> None:
+    gt = _tmpl_side(
+        tmp_path,
+        "gt",
+        gt_zip,
+        {f"{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(3)},
+    )
+    lq = _tmpl_side(
+        tmp_path,
+        "lq",
+        lq_zip,
+        {f"{i:04d}x4.png": _encode_png(8, 8, seed=i) for i in range(3)},
+    )
     with pytest.raises(ValueError, match="3 files are missing"):
-        _tmpl_ds(hr, lr, "{}x2")
+        _tmpl_ds(gt, lq, "{}x2")
+
+
+@pytest.mark.parametrize("tmpl", ["{}", "{}x4"])
+def test_stray_root_image_is_named_in_the_error(tmp_path: Path, tmpl: str) -> None:
+    # cover.jpg at the LQ zip root keeps LR/x4/ from being detected as a wrapper
+    gt = _write_store_zip(
+        tmp_path / "gt.zip",
+        {f"HR/{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(2)},
+    )
+    suffix = "" if tmpl == "{}" else "x4"
+    lq_files = {
+        f"LR/x4/{i:04d}{suffix}.png": _encode_png(8, 8, seed=i) for i in range(2)
+    }
+    lq_files["cover.jpg"] = _encode_png(8, 8, seed=9)
+    lq = _write_store_zip(tmp_path / "lq.zip", lq_files)
+    with pytest.raises(ValueError, match="files are missing") as excinfo:
+        _tmpl_ds(gt, lq, tmpl)
+    message = str(excinfo.value)
+    assert "1 image file(s) at the top level (cover.jpg)" in message
+    assert "'LR/x4/'" in message
+
+    # without the cover image, the same zips pair
+    del lq_files["cover.jpg"]
+    lq = _write_store_zip(tmp_path / "lq_clean.zip", lq_files)
+    assert len(_tmpl_ds(gt, lq, tmpl)) == 2
 
 
 def test_no_wrapper_hint_when_wrappers_match(tmp_path: Path) -> None:

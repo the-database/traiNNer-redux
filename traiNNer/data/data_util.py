@@ -7,6 +7,7 @@ import numpy as np
 
 from traiNNer.utils import get_root_logger, scandir
 from traiNNer.utils.zip_util import (
+    is_image_name,
     is_zip_archive,
     list_zip_members,
     make_zip_path,
@@ -77,6 +78,9 @@ def select_wrapper_prefixes(
         if candidate_score > best_score:
             best, best_score = candidate, candidate_score
 
+    stray_hint = _stray_root_images_hint(
+        names, roots, is_zip, options, score, best_score
+    )
     if best != ("", ""):
         get_root_logger().warning(
             "Stripped wrapper folder(s) to pair %s with %s: %r from %s, %r from %s.",
@@ -87,16 +91,16 @@ def select_wrapper_prefixes(
             best[1],
             roots[1],
         )
-        return best, ""
+        return best, stray_hint
     full = (options[0][-1], options[1][-1])
     if (full[0] or full[1]) and role_wrappers_match(*full):
         # the whole wrappers could be stripped; the files themselves do not pair
-        return best, ""
+        return best, stray_hint
     # only hint when stripping the blocked wrappers would pair more files
     if not any(
         score(a, b) > best_score for a in options[0] for b in options[1] if a or b
     ):
-        return best, ""
+        return best, stray_hint
     blocked = [
         f"'{side_options[-1]}' in {root}"
         for side_options, root in zip(options, roots, strict=True)
@@ -109,12 +113,54 @@ def select_wrapper_prefixes(
         "automatically when the two sides' folder names differ only in their "
         "HR/LR role (hr/ vs lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, "
         "DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/; role names are hr, lr, "
-        "gt, lq, hq, input, target, ...). A scale folder such as x4/ is only "
-        "stripped as an extra folder on one side (HR/ vs LR/x4/). A dataroot "
-        "cannot point to a folder inside a zip, so re-create the archive without "
-        "the wrapper folder, or with the wrapper folder named after its role "
-        "(hr/, lr/)."
-    )
+        "gt, lq, hq, input, target, ...). A scale folder such as x4/ can stand "
+        "for the LR folder (hr/ vs x4/) or be one extra folder on one side "
+        "(HR/ vs LR/x4/). A dataroot cannot point to a folder inside a zip, so "
+        "re-create the archive without the wrapper folder, or with the wrapper "
+        "folder named after its role (hr/, lr/)."
+    ) + stray_hint
+
+
+def _stray_root_images_hint(
+    names: tuple[list[str], list[str]],
+    roots: tuple[str, str],
+    is_zip: tuple[bool, bool],
+    options: list[list[str]],
+    score: Callable[[str, str], tuple[bool, int]],
+    best_score: tuple[bool, int],
+) -> str:
+    """Explain image files at a zip's root that kept its wrapper from being found.
+
+    Wrapper folders are only detected when every image is inside them, so a
+    ``cover.jpg`` next to ``LR/x4/`` turns detection off. Returns a hint when
+    stripping the wrapper of the other files would pair more files.
+    """
+    notes = []
+    for side in (0, 1):
+        if not is_zip[side] or len(options[side]) > 1:
+            continue
+        stray = sorted(n for n in names[side] if "/" not in n and is_image_name(n))
+        nested = wrapper_prefixes(n for n in names[side] if "/" in n)
+        if not stray or not nested:
+            continue
+
+        def ordered(own: str, other: str, side: int = side) -> tuple[str, str]:
+            return (own, other) if side == 0 else (other, own)
+
+        if any(
+            role_wrappers_match(*ordered(own, other))
+            and score(*ordered(own, other)) > best_score
+            for own in nested
+            for other in options[1 - side]
+        ):
+            notes.append(
+                f"\n{roots[side]} has {len(stray)} image file(s) at the top level "
+                f"({', '.join(stray[:3])}), so its wrapper folder '{nested[-1]}' "
+                "was not stripped. Wrapper folders are only detected when every "
+                "image in the zip is inside them, so remove the top-level images "
+                "from the archive."
+            )
+    return "".join(notes)
 
 
 def _templated_stem(stem: str, filename_tmpl: str) -> str:
@@ -379,7 +425,7 @@ def paired_paths_from_folder(
         is_in_zip,
         is_gt_zip,
         input_names,
-        gt_names,
+        gt_scan,
     ) in zip(
         input_folders,
         gt_folders,
@@ -397,6 +443,11 @@ def paired_paths_from_folder(
                 gt_key,
                 gt_folder,
             )
+
+        gt_names = gt_scan
+        if filename_tmpl != "{}":
+            # non-image files such as Thumbs.db or readme.txt never pair
+            gt_names = [name for name in gt_scan if is_image_name(name)]
 
         def stem_map(names: list[str], prefix: str) -> dict[str, str]:
             return {
@@ -459,18 +510,31 @@ def paired_paths_from_folder(
             gt_items = sorted(
                 strip_wrapper(gt_names, gt_prefix), key=lambda item: item[1]
             )
-            missing_from_input = {
-                _templated_stem(osp.splitext(gt_rel)[0], filename_tmpl)
-                for gt_rel, _ in gt_items
-            } - input_stem_to_name.keys()
-            # Plain folders keep skipping GT files without an LR match, as
-            # before; zips (new) and datasets where nothing pairs raise.
-            if (
-                is_in_zip
-                or is_gt_zip
-                or len(missing_from_input) == len(gt_stem_to_name)
-            ):
-                check_missing_paths(missing_from_input, input_key, input_folder, hint)
+            unpaired = sorted(
+                stem
+                for stem in (
+                    _templated_stem(osp.splitext(gt_rel)[0], filename_tmpl)
+                    for gt_rel, _ in gt_items
+                )
+                if stem not in input_stem_to_name
+            )
+            if unpaired:
+                # Raise when nothing pairs or when stripping a wrapper would
+                # pair more; otherwise skip the GT files without an LR match.
+                if hint or len(unpaired) == len(gt_items):
+                    check_missing_paths(set(unpaired), input_key, input_folder, hint)
+                get_root_logger().warning(
+                    "Skipping %d of %d %s files that have no matching %s file in %s "
+                    "(filename_tmpl %r). The first few missing %s files are: %s",
+                    len(unpaired),
+                    len(gt_items),
+                    gt_key,
+                    input_key,
+                    input_folder,
+                    filename_tmpl,
+                    input_key,
+                    ", ".join(unpaired[:5]),
+                )
 
             for gt_rel, gt_name in gt_items:
                 input_stem = _templated_stem(osp.splitext(gt_rel)[0], filename_tmpl)

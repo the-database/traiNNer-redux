@@ -183,6 +183,11 @@ def split_zip_path(virtual_path: str) -> tuple[str, str] | None:
     return None
 
 
+def is_image_name(name: str) -> bool:
+    """Return True if ``name`` has an image file extension."""
+    return name.lower().endswith(_MEDIA_EXTS)
+
+
 def wrapper_prefixes(names: Iterable[str]) -> list[str]:
     """Return the wrapper folders shared by every member, outermost first.
 
@@ -190,7 +195,7 @@ def wrapper_prefixes(names: Iterable[str]) -> list[str]:
     ``['ds/', 'ds/hr/']``. Non-image files at the archive root (``readme.txt``,
     ``Thumbs.db``) do not prevent a wrapper from being detected.
     """
-    content = [n for n in names if "/" in n or n.lower().endswith(_MEDIA_EXTS)]
+    content = [n for n in names if "/" in n or is_image_name(n)]
     if not content:
         return []
     # compare whole folder names, so hr/ and hr2/ share no wrapper
@@ -226,21 +231,54 @@ def _is_role_or_scale_token(token: str) -> bool:
     return token in _ROLE_TOKENS or _is_scale_token(token)
 
 
-def _content_tokens(tokens: list[str]) -> list[str]:
-    """Return the tokens that name content rather than a role.
+def _is_role_like_token(token: str) -> bool:
+    return _is_role_or_scale_token(token) or token in _ROLE_QUALIFIER_TOKENS
 
-    Role and scale tokens are dropped, and so are resampling tokens that follow
-    one (``LR_bicubic``, ``LR_x4_bicubic``); ``nearest_town`` keeps ``nearest``.
+
+def _content_mask(tokens: list[str]) -> list[bool]:
+    """Mark the tokens that name content rather than a role.
+
+    Role and scale tokens are not content, and neither are resampling tokens
+    that follow one and are followed only by role, scale or resampling tokens
+    (``LR_bicubic``, ``LR_x4_bicubic``, ``LR_bicubic_x4``). ``nearest_town``
+    keeps ``nearest`` and ``hr_wild_animals`` keeps ``wild`` as content.
     """
-    content: list[str] = []
+    mask: list[bool] = []
     after_role = False
-    for t in tokens:
-        if _is_role_or_scale_token(t) or (after_role and t in _ROLE_QUALIFIER_TOKENS):
+    for i, t in enumerate(tokens):
+        if _is_role_or_scale_token(t):
             after_role = True
+            mask.append(False)
+        elif (
+            after_role
+            and t in _ROLE_QUALIFIER_TOKENS
+            and all(_is_role_like_token(u) for u in tokens[i + 1 :])
+        ):
+            mask.append(False)
         else:
-            content.append(t)
             after_role = False
-    return content
+            mask.append(True)
+    return mask
+
+
+def _content_tokens(tokens: list[str]) -> list[str]:
+    """Return the tokens that name content rather than a role."""
+    return [
+        t
+        for t, is_content in zip(tokens, _content_mask(tokens), strict=True)
+        if is_content
+    ]
+
+
+def _roles_trail(tokens: list[str]) -> bool:
+    """Return True if no role, scale or resampling token comes before content.
+
+    ``frames_lr``, ``nomos8k_lr_x4`` and ``set_hr`` qualify; ``target_practice``
+    and ``hr_frames`` do not.
+    """
+    mask = _content_mask(tokens)
+    first_role = mask.index(False) if False in mask else len(mask)
+    return not any(mask[first_role:])
 
 
 def _scale_factors(tokens: list[str]) -> set[int]:
@@ -264,14 +302,23 @@ def _role_folders_match(a: str, b: str) -> bool:
     have a scale token, the scales must be equal. ``train_HR``/``train_LR``,
     ``HR``/``LR_bicubic``, ``hr``/``x4`` and ``frames``/``frames_lr`` match;
     ``movieA_x264``/``movieB_x264``, ``take-3x``/``take-2x``, ``frames``/``frames_x4``
-    and ``take_x1_hr``/``take_x2_lr`` do not.
+    ``take_x1_hr``/``take_x2_lr`` and ``practice``/``target_practice`` do not.
+    A folder without role or scale tokens only matches one whose role tokens
+    come after its content (``frames_lr``, not ``lr_frames``).
     """
     ta, tb = _folder_tokens(a), _folder_tokens(b)
     if ta == tb:
         return True
-    if _content_tokens(ta) != _content_tokens(tb):
+    ca, cb = _content_tokens(ta), _content_tokens(tb)
+    if ca != cb:
         return False
     if not any(t in _ROLE_TOKENS for t in ta + tb):
+        return False
+    # a plain folder only matches one whose role tokens are a suffix, so
+    # frames/ matches frames_lr/ but practice/ does not match target_practice/
+    if (len(ca) == len(ta) and not _roles_trail(tb)) or (
+        len(cb) == len(tb) and not _roles_trail(ta)
+    ):
         return False
     sa, sb = _scale_factors(ta), _scale_factors(tb)
     return not (sa and sb and sa != sb)
@@ -283,8 +330,9 @@ def _is_extra_role_folder(longer: list[str], i: int) -> bool:
     It must contain a role token (``hr``, ``set_hr``) or consist of role, scale
     and resampling tokens only (``x4``); ``take-3x`` does not qualify. If it
     also names content (``set_hr``), that content must match a folder next to
-    it, unless it is the only folder: ``ds/ds_hr/`` qualifies, ``ep01_lr/ep02_lr/``
-    does not.
+    it, unless it is the only folder, and the role tokens must come after the
+    content: ``ds/ds_hr/`` and ``set_hr/`` qualify, ``ep01_lr/ep02_lr/`` and
+    ``target_practice/`` do not.
     """
     tokens = _folder_tokens(longer[i])
     content = _content_tokens(tokens)
@@ -292,7 +340,12 @@ def _is_extra_role_folder(longer: list[str], i: int) -> bool:
         content or not is_role_folder(longer[i])
     ):
         return False
-    if not content or len(longer) == 1:
+    if not content:
+        return True
+    # set_hr/ may be stripped, target_practice/ names content
+    if not _roles_trail(tokens):
+        return False
+    if len(longer) == 1:
         return True
     neighbours = longer[max(i - 1, 0) : i] + longer[i + 1 : i + 2]
     return any(_content_tokens(_folder_tokens(n)) == content for n in neighbours)
@@ -316,12 +369,19 @@ def role_wrappers_match(prefix_a: str, prefix_b: str) -> bool:
       scale folder (``ds/hr/`` vs ``ds/``, ``set_hr/`` vs no wrapper, ``HR/`` vs
       ``LR/x4/``; see :func:`_is_extra_role_folder`).
 
+    If both paths contain scale tokens, their scales must be equal.
+
     Anything else, such as ``ds1/hr/`` vs ``ds2/lr/``, ``scene1/`` vs ``scene2/``
     or ``movieA_x264/`` vs ``movieB_x264/``, may name different content and is
     never stripped.
     """
     a = [p for p in prefix_a.split("/") if p]
     b = [p for p in prefix_b.split("/") if p]
+    # scale tokens are compared across folders too, so HR_x2/ vs LR/x4/ fails
+    scales_a = set().union(*(_scale_factors(_folder_tokens(p)) for p in a))
+    scales_b = set().union(*(_scale_factors(_folder_tokens(p)) for p in b))
+    if scales_a and scales_b and scales_a != scales_b:
+        return False
     if len(a) == len(b):
         return _same_depth_wrappers_match(a, b)
     if abs(len(a) - len(b)) != 1:
