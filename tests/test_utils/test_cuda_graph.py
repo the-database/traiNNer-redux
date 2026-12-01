@@ -151,7 +151,9 @@ def test_auto_matches_eager_whichever_it_keeps(
     within STEPS)."""
     eager_params, eager_losses, _ = train(False, accum, amp)
     # min_speedup 0 always keeps the graph; a huge one always keeps eager
-    trial = AutoTrial(steps=2, min_speedup=0.0 if keep_graph else 1e9, period=accum)
+    trial = AutoTrial(
+        steps=2, min_speedup=0.0 if keep_graph else 1e9, period=accum, max_windows=1
+    )
     hooks: list[str] = []
     params, losses, runner = train(True, accum, amp, auto=trial, hooks=hooks)
     assert runner is not None

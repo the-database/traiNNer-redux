@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import gc
 import statistics
-import time
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Hashable
@@ -34,6 +33,10 @@ T = TypeVar("T")
 
 # group settings the recorded optimizer step bakes in, besides lr
 _FIXED_HPARAMS = ("betas", "momentum", "weight_decay", "eps")
+_HPARAMS_CHANGED = (
+    "an optimizer setting other than lr changed (e.g. a scheduler that cycles "
+    "momentum), and the recorded step can't follow it"
+)
 
 
 def supports_cuda_graph(optimizer: Optimizer) -> str | None:
@@ -76,95 +79,172 @@ def _clear_capture_error() -> None:
             continue
 
 
+# a timed step: seconds, or the CUDA events around it (read at the decision)
+_Sample = float | tuple[torch.cuda.Event, torch.cuda.Event]
+
+
+def _timing_event() -> torch.cuda.Event:
+    event = torch.cuda.Event(enable_timing=True)
+    event.record()
+    return event
+
+
+def _seconds(sample: _Sample) -> float:
+    if isinstance(sample, tuple):
+        return sample[0].elapsed_time(sample[1]) / 1e3
+    return float(sample)
+
+
+def _distributed() -> bool:
+    return dist.is_available() and dist.is_initialized()
+
+
 class AutoTrial:
     """For ``use_cuda_graph: auto``: time eager steps, then graph replays, and keep the
     graph only if replay is clearly faster.
 
-    Each timed step is timed on its own, with the GPU synchronized before and after,
-    so nothing around it (data loading, EMA, logging, checkpoint saves, validation)
-    is counted, and the median of ``steps`` of them is used, so one slow step can't
-    decide. Every step key (accumulating or applying the gradient) is timed after its
-    own warmup, and the per-update time weights each key by how often it's called.
-    Recording isn't timed.
+    Each timed step is timed on the GPU, with CUDA events recorded before and after
+    it. Eager steps keep launching ahead of the GPU as they do in training, and
+    nothing between steps (data loading, EMA, logging, checkpoint saves, validation)
+    is counted. Steps are timed in windows of ``steps`` timings of each step key
+    (accumulating or applying the gradient), and a window's time is the per-update
+    sum of each key's median, weighted by how often the key is called, so one slow
+    step can't decide. The GPU is synchronized only between windows, to read them.
+
+    The GPU takes a while to reach its full clock after the idle startup, so each
+    mode is timed until two windows in a row agree within ``tolerance`` (or after
+    ``max_windows``), and the last window counts. Under torchrun the windows are
+    averaged over the GPUs, so every rank sees the same numbers and decides the same.
 
     ``period`` is the number of calls per update (``accum_iter``): every key shows up
     within that many calls, so the eager timing doesn't end before all keys were seen.
     """
 
     def __init__(
-        self, steps: int = 10, min_speedup: float = 1.05, period: int = 1
+        self,
+        steps: int = 10,
+        min_speedup: float = 1.05,
+        period: int = 1,
+        tolerance: float = 0.03,
+        max_windows: int = 6,
+        shape_patience: int = 100,
     ) -> None:
         self.steps = steps
         self.min_speedup = min_speedup
         self.period = period
-        # per update, filled in by decide()
+        self.tolerance = tolerance
+        self.max_windows = max_windows
+        # calls in a row with other input shapes before the trial moves to those
+        self.shape_patience = shape_patience
+        # per update, from the last window of each mode, averaged over the GPUs that
+        # measured them; and the number of GPUs whose recording failed
         self.eager_s: float | None = None
         self.replay_s: float | None = None
+        self.failed_ranks = 0
         # the input shapes being trialled: the first ones seen
         self.shapes: Hashable | None = None
-        # per key: calls while the eager steps are timed, and the step times
+        self.other_shape_calls = 0
+        # calls per key while the eager steps are timed
         self.calls: dict[Hashable, int] = defaultdict(int)
-        self.eager: dict[Hashable, list[float]] = defaultdict(list)
-        self.replay: dict[Hashable, list[float]] = defaultdict(list)
+        # the current window's timings per key, and how many windows this mode had
+        self.window: dict[Hashable, list[_Sample]] = defaultdict(list)
+        self.windows = 0
+        self.eager_windows = 0
         self.eager_done = False
+        # this GPU's recording failed, and it votes for eager (under torchrun)
+        self.failed = False
 
     def restart(self) -> None:
         """Start over, e.g. after the step changed (CudaGraphStep.reset)."""
+        self.eager_s = self.replay_s = None
+        self.failed_ranks = 0
         self.shapes = None
+        self.other_shape_calls = 0
         self.calls = defaultdict(int)
-        self.eager = defaultdict(list)
-        self.replay = defaultdict(list)
+        self.window = defaultdict(list)
+        self.windows = self.eager_windows = 0
         self.eager_done = False
+        self.failed = False
 
     def count_call(self, key: Hashable) -> None:
         """Count a call made while eager steps are being timed."""
         self.calls[key] += 1
 
-    def add_eager(self, key: Hashable, seconds: float) -> None:
-        self.eager[key].append(seconds)
+    def wants(self, key: Hashable) -> bool:
+        """Whether a call of ``key`` is timed (after its warmup)."""
+        return key in self.calls and len(self.window[key]) < self.steps
 
-    def eager_complete(self) -> bool:
-        """Every key seen has ``steps`` eager times, after at least a full update."""
+    def add(self, key: Hashable, sample: _Sample) -> None:
+        self.window[key].append(sample)
+
+    def window_complete(self) -> bool:
+        """Every key seen has ``steps`` timings, after at least a full update."""
         return sum(self.calls.values()) >= self.period and all(
-            len(self.eager[k]) >= self.steps for k in self.calls
+            len(self.window[k]) >= self.steps for k in self.calls
         )
 
-    def wants_replay(self, key: Hashable) -> bool:
-        return (
-            self.eager_done and key in self.calls and len(self.replay[key]) < self.steps
-        )
-
-    def add_replay(self, key: Hashable, seconds: float) -> None:
-        self.replay[key].append(seconds)
-
-    def ready(self) -> bool:
-        return self.eager_done and all(
-            len(self.replay[k]) >= self.steps for k in self.calls
-        )
-
-    def per_update(self, times: dict[Hashable, list[float]]) -> float:
+    def per_update(self, times: dict[Hashable, list[_Sample]]) -> float:
         total = sum(self.calls.values())
         return (
-            sum(statistics.median(times[k]) * n for k, n in self.calls.items())
+            sum(
+                statistics.median(_seconds(t) for t in times[k]) * n
+                for k, n in self.calls.items()
+            )
             / total
             * self.period
         )
 
-    def decide(self, all_ranks_mean: Callable[[list[float]], list[float]]) -> bool:
-        """Whether to keep the graph. ``all_ranks_mean`` averages the two times over
-        the GPUs, so that every rank decides the same."""
-        self.eager_s, self.replay_s = all_ranks_mean(
-            [self.per_update(self.eager), self.per_update(self.replay)]
+    def end_window(self, all_ranks_sum: Callable[[list[float]], list[float]]) -> bool:
+        """Close the current window; whether this mode's timing is done.
+        ``all_ranks_sum`` sums over the GPUs, so every rank gets the same answer."""
+        local = (
+            [0.0, 0.0, 1.0] if self.failed else [self.per_update(self.window), 1.0, 0.0]
         )
+        total, measured, failed = all_ranks_sum(local)
+        self.failed_ranks = round(failed)
+        seconds = total / measured if measured else 0.0
+        previous = self.replay_s if self.eager_done else self.eager_s
+        if self.eager_done:
+            self.replay_s = seconds
+        else:
+            self.eager_s = seconds
+        self.windows += 1
+        self.window = defaultdict(list)
+        return (
+            self.failed_ranks > 0
+            or self.windows >= self.max_windows
+            or (
+                previous is not None
+                and abs(seconds - previous) <= self.tolerance * previous
+            )
+        )
+
+    def start_replays(self) -> None:
+        self.eager_done = True
+        self.eager_windows = self.windows
+        self.windows = 0
+
+    def keep(self) -> bool:
+        """Whether to keep the graph, once both modes are timed."""
+        if self.failed_ranks or self.eager_s is None or self.replay_s is None:
+            return False
         return self.eager_s >= self.replay_s * self.min_speedup
 
 
-def _mean_over_ranks(values: list[float]) -> list[float]:
-    if not (dist.is_available() and dist.is_initialized()):
+def _warn_on_any_rank(message: str) -> None:
+    """Only rank 0 logs, so other ranks print their warnings."""
+    if _distributed() and dist.get_rank() != 0:
+        print(f"[rank {dist.get_rank()}] WARNING: {message}", flush=True)
+    else:
+        get_root_logger().warning(message)
+
+
+def _sum_over_ranks(values: list[float]) -> list[float]:
+    if not _distributed():
         return values
     t = torch.tensor(values, dtype=torch.float64, device="cuda")
     dist.all_reduce(t)
-    return (t / dist.get_world_size()).tolist()
+    return t.tolist()
 
 
 @dataclass
@@ -225,6 +305,9 @@ class CudaGraphStep:
         self._inputs: dict[Hashable, dict[str, Tensor]] = {}
         self._calls: dict[Hashable, int] = defaultdict(int)
         self._pool: Any = None
+        # keys this GPU runs eagerly after its recording failed in the auto trial,
+        # with the optimizer settings they'd have been recorded with (_fail_trial)
+        self._stand_ins: dict[Hashable, list[tuple[Any, ...]]] = {}
         # The graphs' memory is released at the start of the call after they're
         # dropped: until then the caller still holds the last replay's outputs.
         self._empty_cache_pending = False
@@ -255,41 +338,56 @@ class CudaGraphStep:
         full_key = (key, shapes)
         trial = self.auto_trial
         if trial is not None:
+            if trial.shapes is not None and shapes != trial.shapes:
+                trial.other_shape_calls += 1
+                if trial.other_shape_calls < trial.shape_patience:
+                    # other shapes wait for the decision
+                    return fn(inputs)
+                get_root_logger().warning(
+                    "CUDA graph (auto): the input shapes the trial started with "
+                    "haven't come back for %d steps, so it starts over with the "
+                    "current ones.",
+                    trial.other_shape_calls,
+                )
+                self.reset()
+            trial.other_shape_calls = 0
             if trial.shapes is None:
                 trial.shapes = shapes
-            if shapes != trial.shapes:
-                # other shapes wait for the decision
-                return fn(inputs)
-            if trial.ready():
-                # Decide before this call replays anything: every rank is at the
-                # same call here, outside any graph.
-                self.auto_trial = None
-                if not self._decide(trial):
-                    return fn(inputs)
-                trial = None
+            if trial.window_complete():
+                # A window ends before this call runs anything: every rank is at
+                # the same call here, outside any graph. Its timing events are read
+                # once the GPU has caught up.
+                torch.cuda.synchronize()
+                if trial.end_window(_sum_over_ranks):
+                    if not trial.eager_done:
+                        trial.start_replays()
+                        if self._apply_graph_setup():
+                            # the step changed, so each key warms up again
+                            for k in trial.calls:
+                                self._calls[k] = 0
+                    else:
+                        self.auto_trial = None
+                        if not self._decide(trial):
+                            return fn(inputs)
+                        trial = None
+            if trial is not None and trial.failed:
+                return self._stand_in(trial, full_key, fn, inputs)
 
         recorded = self._graphs.get(full_key)
         if recorded is not None:
             if self._hparams() != recorded.hparams:
                 recorded = None
-                self._disable(
-                    "an optimizer setting other than lr changed (e.g. a scheduler that "
-                    "cycles momentum), and the recorded step can't follow it"
-                )
+                self._disable(_HPARAMS_CHANGED)
                 return fn(inputs)
-            timed = trial is not None and trial.wants_replay(full_key)
-            start = 0.0
-            if timed:
-                torch.cuda.synchronize()
-                start = time.perf_counter()
+            timed = trial is not None and trial.wants(full_key)
+            start = _timing_event() if timed else None
             for k, v in inputs.items():
                 recorded.inputs[k].copy_(v)
             self._load_lrs()
             recorded.graph.replay()
-            if timed:
+            if start is not None:
                 assert trial is not None
-                torch.cuda.synchronize()
-                trial.add_replay(full_key, time.perf_counter() - start)
+                trial.add(full_key, (start, _timing_event()))
             return recorded.outputs
 
         self._calls[full_key] += 1
@@ -315,19 +413,11 @@ class CudaGraphStep:
         if trial is not None and not trial.eager_done:
             # the eager steps of the trial: each key is timed after its warmup
             trial.count_call(full_key)
-            if self._calls[full_key] <= self.warmup_steps:
+            if self._calls[full_key] <= self.warmup_steps or not trial.wants(full_key):
                 return self._run_eager(static_inputs, fn)
-            torch.cuda.synchronize()
-            start = time.perf_counter()
+            start = _timing_event()
             out = self._run_eager(static_inputs, fn)
-            torch.cuda.synchronize()
-            trial.add_eager(full_key, time.perf_counter() - start)
-            if trial.eager_complete():
-                trial.eager_done = True
-                if self._apply_graph_setup():
-                    # the step changed, so each key warms up again
-                    for k in trial.calls:
-                        self._calls[k] = 0
+            trial.add(full_key, (start, _timing_event()))
             return out
 
         if self._calls[full_key] <= self.warmup_steps:
@@ -336,8 +426,52 @@ class CudaGraphStep:
         try:
             return self._record(full_key, static_inputs, fn)
         except Exception as e:  # noqa: BLE001
-            self._disable(f"recording failed: {str(e).strip().splitlines()[0]}")
+            reason = f"recording failed: {str(e).strip().splitlines()[0]}"
+            if trial is not None and _distributed():
+                self._fail_trial(trial, full_key, reason)
+            else:
+                self._disable(reason)
             return fn(inputs)
+
+    def _fail_trial(self, trial: AutoTrial, key: Hashable, reason: str) -> None:
+        """Under torchrun, this GPU's recording failed during the ``auto`` trial.
+        The other GPUs will all_reduce their times at the decision, so this one
+        can't just drop out: it runs eagerly from here, but stands in for the graphs
+        it would have replayed, to reach the decision at the same call and vote for
+        eager there."""
+        _warn_on_any_rank(
+            f"CUDA graph (auto): {reason}. This GPU runs without the graph until "
+            "the trial ends, and then every GPU does."
+        )
+        trial.failed = True
+        self._stand_ins = {k: g.hparams for k, g in self._graphs.items()}
+        self._stand_ins[key] = self._hparams()
+        self._drop_graphs()
+
+    def _stand_in(
+        self,
+        trial: AutoTrial,
+        key: Hashable,
+        fn: Callable[[dict[str, Tensor]], T],
+        inputs: dict[str, Tensor],
+    ) -> T:
+        """Run the step eagerly, keeping the call counts that a GPU whose recording
+        worked keeps: see _fail_trial."""
+        hparams = self._stand_ins.get(key)
+        if hparams is None:
+            # it would warm up, then record
+            self._calls[key] += 1
+            if (
+                self._calls[key] > self.warmup_steps
+                and len(self._stand_ins) < self.max_graphs
+            ):
+                self._stand_ins[key] = self._hparams()
+        elif hparams != self._hparams():
+            # every GPU drops its graphs at this call
+            self._disable(_HPARAMS_CHANGED)
+        elif trial.wants(key):
+            trial.add(key, 0.0)
+        return fn(inputs)
 
     def _run_eager(
         self, static_inputs: dict[str, Tensor], fn: Callable[[dict[str, Tensor]], T]
@@ -401,12 +535,13 @@ class CudaGraphStep:
             if self._graph_setup:
                 # the eager steps are timed without it
                 self._undo_graph_setup()
+        self._calls.clear()
+        self._stand_ins.clear()
         if not self._graphs and not self._inputs:
             return
         torch.cuda.synchronize()
         self._graphs.clear()
         self._inputs.clear()
-        self._calls.clear()
         self._pool = None
         gc.collect()
         torch.cuda.empty_cache()
@@ -422,30 +557,47 @@ class CudaGraphStep:
         torch.cuda.synchronize()
 
     def _decide(self, trial: AutoTrial) -> bool:
-        keep = trial.decide(_mean_over_ranks)
-        get_root_logger().info(
-            "CUDA graph (auto): %.1f ms per update with replay vs %.1f ms eager "
-            "(medians of %d steps); %s",
-            (trial.replay_s or 0) * 1e3,
-            (trial.eager_s or 0) * 1e3,
-            trial.steps,
-            "keeping the graph."
-            if keep
-            else "the graph isn't faster here, so training continues without it.",
-        )
+        keep = trial.keep()
+        logger = get_root_logger()
+        if trial.failed_ranks:
+            logger.warning(
+                "CUDA graph (auto): recording failed on %d of %d GPUs, so training "
+                "continues without the graph on all of them.",
+                trial.failed_ranks,
+                dist.get_world_size() if _distributed() else 1,
+            )
+        elif trial.eager_s is not None and trial.replay_s is not None:
+            logger.info(
+                "CUDA graph (auto): %.1f ms per update with replay vs %.1f ms eager "
+                "(medians of %d timings of each step, from the last of %d replay "
+                "and %d eager windows); %s",
+                trial.replay_s * 1e3,
+                trial.eager_s * 1e3,
+                trial.steps,
+                trial.windows,
+                trial.eager_windows,
+                "keeping the graph."
+                if keep
+                else f"replay isn't at least {(trial.min_speedup - 1) * 100:.0f}% "
+                "faster, so training continues without the graph.",
+            )
         if not keep:
             self._release()
         return keep
 
     def _disable(self, reason: str) -> None:
-        get_root_logger().warning(
-            "CUDA graph disabled, training continues without it: %s", reason
+        _warn_on_any_rank(
+            f"CUDA graph disabled, training continues without it: {reason}"
         )
         self._release()
 
     def _release(self) -> None:
         self.enabled = False
         self.auto_trial = None
+        self._stand_ins.clear()
+        self._drop_graphs()
+
+    def _drop_graphs(self) -> None:
         self._graphs.clear()
         self._inputs.clear()
         self._pool = None

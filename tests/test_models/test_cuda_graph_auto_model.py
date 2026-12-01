@@ -84,7 +84,9 @@ def test_auto_times_eager_without_triton_and_keeps_the_faster_mode(
     assert _layer_norms(model) == {nn.LayerNorm}
 
     # force the outcome; fewer timed steps
-    trial = AutoTrial(steps=2, min_speedup=0.0 if keep_graph else 1e9, period=ACCUM)
+    trial = AutoTrial(
+        steps=2, min_speedup=0.0 if keep_graph else 1e9, period=ACCUM, max_windows=1
+    )
     step.auto_trial = trial
     seen: list[tuple[bool, set[type]]] = []
     for it in range(1, 15):

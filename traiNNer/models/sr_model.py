@@ -477,18 +477,26 @@ class SRModel(BaseModel):
                     on_graph=self._apply_graph_only_setup,
                     on_eager=self._undo_graph_only_setup,
                 )
-                logger.info(
-                    "CUDA graph enabled: the training step is recorded after %d warmup iterations.",
-                    self.cuda_graph_step.warmup_steps,
-                )
                 if auto:
-                    assert self.cuda_graph_step.auto_trial is not None
+                    trial = self.cuda_graph_step.auto_trial
+                    assert trial is not None
                     logger.info(
-                        "CUDA graph (auto): after warmup, %d eager steps are timed "
-                        "against as many replays, and the faster one is kept.",
-                        self.cuda_graph_step.auto_trial.steps,
+                        "CUDA graph (auto): after %d warmup iterations, eager steps "
+                        "are timed in windows of %d until two in a row agree. Then "
+                        "the training step is recorded, after %d more warmup "
+                        "iterations if LayerNorm layers switch to Triton kernels, and "
+                        "replays are timed the same way. The graph is kept only if "
+                        "replay is at least %.0f%% faster per update.",
+                        self.cuda_graph_step.warmup_steps,
+                        trial.steps,
+                        self.cuda_graph_step.warmup_steps,
+                        (trial.min_speedup - 1) * 100,
                     )
                 else:
+                    logger.info(
+                        "CUDA graph enabled: the training step is recorded after %d warmup iterations.",
+                        self.cuda_graph_step.warmup_steps,
+                    )
                     # with auto, once the eager steps are timed
                     self._apply_graph_only_setup()
                 if self.grad_sync is not None:
