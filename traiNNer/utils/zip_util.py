@@ -116,6 +116,9 @@ _ROLE_TOKENS = frozenset(
         "groundtruth",
     }
 )
+# Role tokens that are also ordinary words; before content they are likely part
+# of the name (``target_practice``), so they only count as a role after it.
+_WORD_ROLE_TOKENS = frozenset({"input", "inputs", "target", "targets", "groundtruth"})
 # Degradation names that may follow an LR role, as in ``LR_bicubic/`` or
 # DIV2K's ``LR_unknown/``, ``LR_mild/``, ``LR_difficult/`` and ``LR_wild/``.
 # They are only ignored right after a role or scale token, so ``nearest_town/``
@@ -270,15 +273,18 @@ def _content_tokens(tokens: list[str]) -> list[str]:
     ]
 
 
-def _roles_trail(tokens: list[str]) -> bool:
-    """Return True if no role, scale or resampling token comes before content.
+def _word_role_leads_content(tokens: list[str]) -> bool:
+    """Return True if a role that is also an ordinary word comes before content.
 
-    ``frames_lr``, ``nomos8k_lr_x4`` and ``set_hr`` qualify; ``target_practice``
-    and ``hr_frames`` do not.
+    ``target_practice`` and ``input_method`` qualify, as ``target`` and
+    ``input`` there are likely part of the name. Abbreviated roles such as
+    ``hr_frames`` and ``lr_frames``, and suffixed roles such as ``frames_lr``
+    and ``set_target``, do not.
     """
     mask = _content_mask(tokens)
-    first_role = mask.index(False) if False in mask else len(mask)
-    return not any(mask[first_role:])
+    return any(
+        t in _WORD_ROLE_TOKENS and any(mask[i + 1 :]) for i, t in enumerate(tokens)
+    )
 
 
 def _scale_factors(tokens: list[str]) -> set[int]:
@@ -303,8 +309,9 @@ def _role_folders_match(a: str, b: str) -> bool:
     ``HR``/``LR_bicubic``, ``hr``/``x4`` and ``frames``/``frames_lr`` match;
     ``movieA_x264``/``movieB_x264``, ``take-3x``/``take-2x``, ``frames``/``frames_x4``
     ``take_x1_hr``/``take_x2_lr`` and ``practice``/``target_practice`` do not.
-    A folder without role or scale tokens only matches one whose role tokens
-    come after its content (``frames_lr``, not ``lr_frames``).
+    A folder without role or scale tokens does not match one where a word-like
+    role comes before the content (``practice`` vs ``target_practice``), but
+    abbreviated roles may come first (``frames`` vs ``lr_frames``).
     """
     ta, tb = _folder_tokens(a), _folder_tokens(b)
     if ta == tb:
@@ -314,10 +321,9 @@ def _role_folders_match(a: str, b: str) -> bool:
         return False
     if not any(t in _ROLE_TOKENS for t in ta + tb):
         return False
-    # a plain folder only matches one whose role tokens are a suffix, so
-    # frames/ matches frames_lr/ but practice/ does not match target_practice/
-    if (len(ca) == len(ta) and not _roles_trail(tb)) or (
-        len(cb) == len(tb) and not _roles_trail(ta)
+    # practice/ does not match target_practice/, but frames/ matches lr_frames/
+    if (len(ca) == len(ta) and _word_role_leads_content(tb)) or (
+        len(cb) == len(tb) and _word_role_leads_content(ta)
     ):
         return False
     sa, sb = _scale_factors(ta), _scale_factors(tb)
@@ -330,9 +336,9 @@ def _is_extra_role_folder(longer: list[str], i: int) -> bool:
     It must contain a role token (``hr``, ``set_hr``) or consist of role, scale
     and resampling tokens only (``x4``); ``take-3x`` does not qualify. If it
     also names content (``set_hr``), that content must match a folder next to
-    it, unless it is the only folder, and the role tokens must come after the
-    content: ``ds/ds_hr/`` and ``set_hr/`` qualify, ``ep01_lr/ep02_lr/`` and
-    ``target_practice/`` do not.
+    it, unless it is the only folder, and no word-like role (``target``,
+    ``input``) may come before the content: ``ds/ds_hr/``, ``set_hr/`` and
+    ``hr_set/`` qualify, ``ep01_lr/ep02_lr/`` and ``target_practice/`` do not.
     """
     tokens = _folder_tokens(longer[i])
     content = _content_tokens(tokens)
@@ -342,8 +348,8 @@ def _is_extra_role_folder(longer: list[str], i: int) -> bool:
         return False
     if not content:
         return True
-    # set_hr/ may be stripped, target_practice/ names content
-    if not _roles_trail(tokens):
+    # set_hr/ and hr_set/ may be stripped, target_practice/ names content
+    if _word_role_leads_content(tokens):
         return False
     if len(longer) == 1:
         return True

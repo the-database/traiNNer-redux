@@ -1120,6 +1120,7 @@ def test_content_wrappers_are_never_stripped(
         ("DIV2K_train_HR", "DIV2K_train_LR"),
         ("mydata_hr", "mydata_lr"),
         ("set_hr", ""),
+        ("hr_set", ""),
         # an extra scale folder, or a resampling filter after the role
         ("HR", "LR/x4"),
         ("HR", "LR_bicubic"),
@@ -1135,6 +1136,11 @@ def test_content_wrappers_are_never_stripped(
         ("Flickr2K_HR", "Flickr2K_LR_unknown/X4"),
         # a plain HR folder next to a suffixed LR one
         ("frames", "frames_lr"),
+        ("frames", "lr_frames"),
+        ("lr_frames", "frames"),
+        ("hr_frames", "frames"),
+        ("frames", "hr_frames"),
+        ("HR_frames", "LR_frames/x4"),
         ("nomos8k", "nomos8k_lr_x4"),
         # an extra role folder that repeats its neighbour's content
         ("ds/ds_hr", "ds"),
