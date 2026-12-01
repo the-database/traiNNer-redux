@@ -653,6 +653,34 @@ def test_failed_index_rebuild_falls_back_to_memory(
     assert "using an in-memory index" in caplog.text
 
 
+def test_interrupted_index_rebuild_keeps_a_readable_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    zp, new = _zip_with_stale_index(tmp_path)
+    handle = get_zip_handle(str(zp))
+    real_load = zip_util._load_index  # noqa: SLF001
+    real_encode = zip_util._encode_index_bytes  # noqa: SLF001
+
+    def locked(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("index cache is locked")
+
+    def interrupted(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(zip_util, "_load_index", locked)
+    monkeypatch.setattr(zip_util, "_encode_index_bytes", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        handle.read_member("m1.png")
+    # nothing claims an in-memory index that was never built
+    assert "using an in-memory index" not in caplog.text
+
+    monkeypatch.setattr(zip_util, "_load_index", real_load)
+    monkeypatch.setattr(zip_util, "_encode_index_bytes", real_encode)
+    assert set(handle.list_members()) == set(new)
+    for n, data in new.items():
+        assert handle.read_member(n) == data
+
+
 def test_failed_index_rebuild_retries_on_next_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1036,6 +1064,18 @@ def test_mismatched_content_wrappers_do_not_pair(tmp_path: Path) -> None:
         # the extra folder on one side is not a role
         ("a", "scene1/hr", "b", ""),
         ("a", "hr", "b", "lr/scene1"),
+        # the extra folder names other content than its neighbour
+        ("a", "ep01_hr", "b", "ep01_lr/ep02_lr"),
+        # scale-only differences need a real role token
+        ("a", "frames", "b", "frames_x4"),
+        # both sides have a scale token, and the scales differ
+        ("a", "take_x1_hr", "b", "take_x2_lr"),
+        ("a", "disc_1x_hr", "b", "disc_2x_hr"),
+        # a resampling token not right after a role or scale is content
+        ("a", "nearest_town_hr", "b", "town_lr"),
+        # REDS and BasicSR sub-image layouts are not handled
+        ("a", "train_sharp", "b", "train_sharp_bicubic/X4"),
+        ("a", "DIV2K_train_HR_sub", "b", "DIV2K_train_LR_bicubic/X4_sub"),
     ],
 )
 def test_content_wrappers_are_never_stripped(
@@ -1077,6 +1117,17 @@ def test_content_wrappers_are_never_stripped(
         ("HR", "LR_bicubic"),
         ("DIV2K_train_HR", "DIV2K_train_LR_bicubic/X4"),
         ("data-HR", "data.lr x2"),
+        # the other DIV2K and Flickr2K tracks
+        ("DIV2K_train_HR", "DIV2K_train_LR_unknown/X4"),
+        ("DIV2K_train_HR", "DIV2K_train_LR_mild"),
+        ("DIV2K_train_HR", "DIV2K_train_LR_difficult"),
+        ("DIV2K_train_HR", "DIV2K_train_LR_wild"),
+        ("Flickr2K_HR", "Flickr2K_LR_unknown/X4"),
+        # a plain HR folder next to a suffixed LR one
+        ("frames", "frames_lr"),
+        ("nomos8k", "nomos8k_lr_x4"),
+        # an extra role folder that repeats its neighbour's content
+        ("ds/ds_hr", "ds"),
     ],
 )
 def test_role_wrappers_are_stripped(tmp_path: Path, gt_dir: str, lq_dir: str) -> None:
@@ -1135,6 +1186,114 @@ def test_wrapper_hint_says_to_rezip(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="re-create the archive"):
         _paired_ds(gt, lq)
+
+
+def test_wrapper_hint_lists_only_real_role_names(tmp_path: Path) -> None:
+    gt = _write_store_zip(
+        tmp_path / "a.zip", {"scene1/0001.png": _encode_png(32, 32, seed=1)}
+    )
+    lq = _write_store_zip(
+        tmp_path / "b.zip", {"scene2/0001.png": _encode_png(16, 16, seed=2)}
+    )
+    with pytest.raises(ValueError, match="were not stripped") as excinfo:
+        _paired_ds(gt, lq)
+    message = str(excinfo.value)
+    assert "role names are hr, lr, gt, lq" in message
+    assert "x2, x4" not in message
+    assert "HR/ vs LR/x4/" in message
+
+
+def test_no_wrapper_hint_when_stripping_would_not_help(tmp_path: Path) -> None:
+    # stripping scene1/ would not pair a.png either, so no hint
+    gt = _write_store_zip(
+        tmp_path / "gt.zip", {"scene1/0000.png": _encode_png(32, 32, seed=1)}
+    )
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "a.png").write_bytes(_encode_png(16, 16, seed=2))
+    with pytest.raises(ValueError, match="files are missing") as excinfo:
+        _paired_ds(gt, plain)
+    assert "not stripped" not in str(excinfo.value)
+
+
+def _tmpl_ds(gt: Path | str, lq: Path | str, tmpl: str) -> PairedImageDataset:
+    return PairedImageDataset(
+        DatasetOptions(
+            name="PairingTmpl",
+            type="PairedImageDataset",
+            dataroot_gt=[str(gt)],
+            dataroot_lq=[str(lq)],
+            filename_tmpl=tmpl,
+            scale=4,
+            gt_size=16,
+            phase="train",
+        )
+    )
+
+
+def _div2k_zips(tmp_path: Path, lq_dir: str) -> tuple[Path, Path]:
+    gt = _write_store_zip(
+        tmp_path / "DIV2K_train_HR.zip",
+        {
+            f"DIV2K_train_HR/{i:04d}.png": _encode_png(32, 32, seed=i)
+            for i in range(1, 3)
+        },
+    )
+    lq = _write_store_zip(
+        tmp_path / "lq.zip",
+        {f"{lq_dir}/{i:04d}x4.png": _encode_png(8, 8, seed=5 + i) for i in range(1, 3)},
+    )
+    return gt, lq
+
+
+@pytest.mark.parametrize(
+    "lq_dir",
+    ["DIV2K_train_LR_bicubic/X4", "DIV2K_train_LR_unknown/X4"],
+)
+def test_div2k_names_pair_through_filename_tmpl(tmp_path: Path, lq_dir: str) -> None:
+    gt, lq = _div2k_zips(tmp_path, lq_dir)
+    assert _pair_names(_tmpl_ds(gt, lq, "{}x4")) == [
+        ("0001.png", "0001x4.png"),
+        ("0002.png", "0002x4.png"),
+    ]
+
+
+def test_filename_tmpl_rejected_wrapper_raises_with_hint(tmp_path: Path) -> None:
+    # train vs valid names different content, so the wrappers are not stripped
+    gt, lq = _div2k_zips(tmp_path, "DIV2K_valid_LR_bicubic/X4")
+    with pytest.raises(ValueError, match="files are missing") as excinfo:
+        _tmpl_ds(gt, lq, "{}x4")
+    assert "were not stripped" in str(excinfo.value)
+
+
+def test_filename_tmpl_missing_files(tmp_path: Path) -> None:
+    # a zip where some GT files have no LR match raises
+    gt = _write_store_zip(
+        tmp_path / "gt.zip",
+        {f"{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(3)},
+    )
+    lq = _write_store_zip(
+        tmp_path / "lq.zip",
+        {f"{i:04d}x4.png": _encode_png(8, 8, seed=i) for i in range(2)},
+    )
+    with pytest.raises(ValueError, match="1 files are missing") as excinfo:
+        _tmpl_ds(gt, lq, "{}x4")
+    assert "0002x4" in str(excinfo.value)
+
+    # plain folders keep skipping GT files without an LR match
+    hr = tmp_path / "hr"
+    lr = tmp_path / "lr"
+    hr.mkdir()
+    lr.mkdir()
+    for i in range(3):
+        (hr / f"{i:04d}.png").write_bytes(_encode_png(32, 32, seed=i))
+    for i in range(2):
+        (lr / f"{i:04d}x4.png").write_bytes(_encode_png(8, 8, seed=i))
+    assert len(_tmpl_ds(hr, lr, "{}x4")) == 2
+
+    # but not when nothing pairs
+    with pytest.raises(ValueError, match="3 files are missing"):
+        _tmpl_ds(hr, lr, "{}x2")
 
 
 def test_no_wrapper_hint_when_wrappers_match(tmp_path: Path) -> None:

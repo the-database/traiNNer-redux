@@ -92,23 +92,29 @@ def select_wrapper_prefixes(
     if (full[0] or full[1]) and role_wrappers_match(*full):
         # the whole wrappers could be stripped; the files themselves do not pair
         return best, ""
+    # only hint when stripping the blocked wrappers would pair more files
+    if not any(
+        score(a, b) > best_score for a in options[0] for b in options[1] if a or b
+    ):
+        return best, ""
     blocked = [
         f"'{side_options[-1]}' in {root}"
         for side_options, root in zip(options, roots, strict=True)
         if len(side_options) > 1
     ]
-    if blocked:
-        return best, (
-            "\nWrapper folder(s) "
-            + ", ".join(blocked)
-            + " were not stripped, because wrapper folders are only stripped "
-            "automatically when the two sides' folder names differ only in their "
-            "HR/LR role (hr/ vs lr/, train_HR/ vs train_LR/, HR/ vs LR/x4/; role "
-            "names are hr, lr, gt, lq, x2, x4, ...). A dataroot cannot point to a "
-            "folder inside a zip, so re-create the archive without the wrapper "
-            "folder, or with the wrapper folder named after its role (hr/, lr/)."
-        )
-    return best, ""
+    return best, (
+        "\nWrapper folder(s) "
+        + ", ".join(blocked)
+        + " were not stripped, because wrapper folders are only stripped "
+        "automatically when the two sides' folder names differ only in their "
+        "HR/LR role (hr/ vs lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, "
+        "DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/; role names are hr, lr, "
+        "gt, lq, hq, input, target, ...). A scale folder such as x4/ is only "
+        "stripped as an extra folder on one side (HR/ vs LR/x4/). A dataroot "
+        "cannot point to a folder inside a zip, so re-create the archive without "
+        "the wrapper folder, or with the wrapper folder named after its role "
+        "(hr/, lr/)."
+    )
 
 
 def _templated_stem(stem: str, filename_tmpl: str) -> str:
@@ -450,9 +456,23 @@ def paired_paths_from_folder(
                     }
                 )
         else:
-            for gt_rel, gt_name in sorted(
+            gt_items = sorted(
                 strip_wrapper(gt_names, gt_prefix), key=lambda item: item[1]
+            )
+            missing_from_input = {
+                _templated_stem(osp.splitext(gt_rel)[0], filename_tmpl)
+                for gt_rel, _ in gt_items
+            } - input_stem_to_name.keys()
+            # Plain folders keep skipping GT files without an LR match, as
+            # before; zips (new) and datasets where nothing pairs raise.
+            if (
+                is_in_zip
+                or is_gt_zip
+                or len(missing_from_input) == len(gt_stem_to_name)
             ):
+                check_missing_paths(missing_from_input, input_key, input_folder, hint)
+
+            for gt_rel, gt_name in gt_items:
                 input_stem = _templated_stem(osp.splitext(gt_rel)[0], filename_tmpl)
 
                 if input_stem in input_stem_to_name:

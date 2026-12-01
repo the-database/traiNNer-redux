@@ -116,10 +116,23 @@ _ROLE_TOKENS = frozenset(
         "groundtruth",
     }
 )
-# Resampling filters that may follow an LR role, as in ``LR_bicubic/``. They
-# never mark a role on their own.
+# Degradation names that may follow an LR role, as in ``LR_bicubic/`` or
+# DIV2K's ``LR_unknown/``, ``LR_mild/``, ``LR_difficult/`` and ``LR_wild/``.
+# They are only ignored right after a role or scale token, so ``nearest_town/``
+# keeps ``nearest`` as content, and they never mark a role on their own.
 _ROLE_QUALIFIER_TOKENS = frozenset(
-    {"bicubic", "bilinear", "lanczos", "nearest", "downsampled", "downscaled"}
+    {
+        "bicubic",
+        "bilinear",
+        "lanczos",
+        "nearest",
+        "downsampled",
+        "downscaled",
+        "unknown",
+        "mild",
+        "difficult",
+        "wild",
+    }
 )
 # x1 to x16 or 1x to 16x, so codec names like x264 are content
 _SCALE_TOKEN_RE = re.compile(r"x(?:[1-9]|1[0-6])|(?:[1-9]|1[0-6])x")
@@ -214,11 +227,24 @@ def _is_role_or_scale_token(token: str) -> bool:
 
 
 def _content_tokens(tokens: list[str]) -> list[str]:
-    return [
-        t
-        for t in tokens
-        if not _is_role_or_scale_token(t) and t not in _ROLE_QUALIFIER_TOKENS
-    ]
+    """Return the tokens that name content rather than a role.
+
+    Role and scale tokens are dropped, and so are resampling tokens that follow
+    one (``LR_bicubic``, ``LR_x4_bicubic``); ``nearest_town`` keeps ``nearest``.
+    """
+    content: list[str] = []
+    after_role = False
+    for t in tokens:
+        if _is_role_or_scale_token(t) or (after_role and t in _ROLE_QUALIFIER_TOKENS):
+            after_role = True
+        else:
+            content.append(t)
+            after_role = False
+    return content
+
+
+def _scale_factors(tokens: list[str]) -> set[int]:
+    return {int(t.strip("x")) for t in tokens if _is_scale_token(t)}
 
 
 def is_role_folder(name: str) -> bool:
@@ -234,31 +260,42 @@ def _role_folders_match(a: str, b: str) -> bool:
     """Return True if folders ``a`` and ``b`` name the same content.
 
     They match when their tokens are equal, or when they differ only in role,
-    scale and resampling tokens, both have a role or scale token, and at least
-    one has a role token: ``train_HR``/``train_LR``, ``HR``/``LR_bicubic`` and
-    ``hr``/``x4`` match, ``movieA_x264``/``movieB_x264`` and ``take-3x``/``take-2x``
-    do not.
+    scale and resampling tokens and at least one has a real role token. If both
+    have a scale token, the scales must be equal. ``train_HR``/``train_LR``,
+    ``HR``/``LR_bicubic``, ``hr``/``x4`` and ``frames``/``frames_lr`` match;
+    ``movieA_x264``/``movieB_x264``, ``take-3x``/``take-2x``, ``frames``/``frames_x4``
+    and ``take_x1_hr``/``take_x2_lr`` do not.
     """
     ta, tb = _folder_tokens(a), _folder_tokens(b)
     if ta == tb:
         return True
     if _content_tokens(ta) != _content_tokens(tb):
         return False
-    if not (is_role_folder(a) and is_role_folder(b)):
+    if not any(t in _ROLE_TOKENS for t in ta + tb):
         return False
-    return any(t in _ROLE_TOKENS for t in ta + tb)
+    sa, sb = _scale_factors(ta), _scale_factors(tb)
+    return not (sa and sb and sa != sb)
 
 
-def _is_extra_role_folder(name: str) -> bool:
-    """Return True if ``name`` may be stripped from one side only.
+def _is_extra_role_folder(longer: list[str], i: int) -> bool:
+    """Return True if folder ``longer[i]`` may be stripped from one side only.
 
     It must contain a role token (``hr``, ``set_hr``) or consist of role, scale
-    and resampling tokens only (``x4``); ``take-3x`` does not qualify.
+    and resampling tokens only (``x4``); ``take-3x`` does not qualify. If it
+    also names content (``set_hr``), that content must match a folder next to
+    it, unless it is the only folder: ``ds/ds_hr/`` qualifies, ``ep01_lr/ep02_lr/``
+    does not.
     """
-    tokens = _folder_tokens(name)
-    return any(t in _ROLE_TOKENS for t in tokens) or (
-        is_role_folder(name) and not _content_tokens(tokens)
-    )
+    tokens = _folder_tokens(longer[i])
+    content = _content_tokens(tokens)
+    if not any(t in _ROLE_TOKENS for t in tokens) and (
+        content or not is_role_folder(longer[i])
+    ):
+        return False
+    if not content or len(longer) == 1:
+        return True
+    neighbours = longer[max(i - 1, 0) : i] + longer[i + 1 : i + 2]
+    return any(_content_tokens(_folder_tokens(n)) == content for n in neighbours)
 
 
 def _same_depth_wrappers_match(a: list[str], b: list[str]) -> bool:
@@ -273,10 +310,11 @@ def role_wrappers_match(prefix_a: str, prefix_b: str) -> bool:
 
     - one folder at the same depth may differ in its HR/LR role tokens
       (``hr/`` vs ``lr/``, ``train_HR/`` vs ``train_LR/``, ``HR/`` vs
-      ``LR_bicubic/``; see :func:`_role_folders_match`), and
+      ``LR_bicubic/``, ``frames/`` vs ``frames_lr/``; see
+      :func:`_role_folders_match`), and
     - one side may have one extra folder that contains a role token or is a
       scale folder (``ds/hr/`` vs ``ds/``, ``set_hr/`` vs no wrapper, ``HR/`` vs
-      ``LR/x4/``).
+      ``LR/x4/``; see :func:`_is_extra_role_folder`).
 
     Anything else, such as ``ds1/hr/`` vs ``ds2/lr/``, ``scene1/`` vs ``scene2/``
     or ``movieA_x264/`` vs ``movieB_x264/``, may name different content and is
@@ -290,7 +328,7 @@ def role_wrappers_match(prefix_a: str, prefix_b: str) -> bool:
         return False
     longer, shorter = (a, b) if len(a) > len(b) else (b, a)
     return any(
-        _is_extra_role_folder(longer[i])
+        _is_extra_role_folder(longer, i)
         and _same_depth_wrappers_match(longer[:i] + longer[i + 1 :], shorter)
         for i in range(len(longer))
     )
@@ -833,15 +871,17 @@ class _ZipArchiveHandle:
                 try:
                     index, _ = _load_index(self.zip_path, force_rebuild=True)
                 except OSError as exc:
+                    data = _encode_index_bytes(self.zip_path)
+                    index = _ZipIndex(data, _index_count(data) or 0)
                     _LOGGER.warning(
                         "Could not rebuild the shared ZIP index for '%s' (%s); "
                         "using an in-memory index instead.",
                         self.zip_path,
                         exc,
                     )
-                    data = _encode_index_bytes(self.zip_path)
-                    index = _ZipIndex(data, _index_count(data) or 0)
-            except Exception:
+            except BaseException:
+                # also on KeyboardInterrupt, so _index never stays on the
+                # closed mapping
                 if stale_copy is not None:
                     self._index = _ZipIndex(stale_copy, stale.count)
                 raise
