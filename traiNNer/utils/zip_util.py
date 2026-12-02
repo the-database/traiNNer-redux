@@ -401,6 +401,15 @@ def role_wrappers_match(prefix_a: str, prefix_b: str) -> bool:
     )
 
 
+def _vips_in_zip_error(zip_path: str, member: str) -> ValueError:
+    return ValueError(
+        f"Zip archive '{zip_path}' contains the libvips .v file '{member}'. .v "
+        "files can only be read from a folder, not from inside a zip. Keep a .v "
+        "dataset in folders, where each crop reads only its own pixels, or zip "
+        "the original images instead."
+    )
+
+
 def _compressed_error(zip_path: str, member: str, compress_type: int) -> ValueError:
     return ValueError(
         f"Zip archive '{zip_path}' contains compressed entry '{member}' "
@@ -986,6 +995,10 @@ class _ZipArchiveHandle:
             name_bytes, _header_offset, _file_size, compress_type = index.entry_at(idx)
             name = name_bytes.decode("utf-8")
             lower_name = name.lower()
+            if lower_name.endswith(".v") and (
+                lower_suffix is None or lower_name.endswith(lower_suffix)
+            ):
+                raise _vips_in_zip_error(self.zip_path, name)
 
             if lower_suffix is not None:
                 if not lower_name.endswith(lower_suffix):

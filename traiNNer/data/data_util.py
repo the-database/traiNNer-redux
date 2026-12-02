@@ -147,20 +147,76 @@ def _stray_root_images_hint(
         def ordered(own: str, other: str, side: int = side) -> tuple[str, str]:
             return (own, other) if side == 0 else (other, own)
 
+        # pair counts only: pairing every file of a small subfolder isn't
+        # better than pairing more of the top-level files
         if any(
             role_wrappers_match(*ordered(own, other))
-            and score(*ordered(own, other)) > best_score
+            and score(*ordered(own, other))[1] > best_score[1]
             for own in nested
             for other in options[1 - side]
         ):
             notes.append(
                 f"\n{roots[side]} has {len(stray)} image file(s) at the top level "
-                f"({', '.join(stray[:3])}), so its wrapper folder '{nested[-1]}' "
-                "was not stripped. Wrapper folders are only detected when every "
+                f"({', '.join(stray[:3])}), so '{nested[-1]}' wasn't detected as a "
+                "wrapper folder. Wrapper folders are only detected when every "
                 "image in the zip is inside them, so remove the top-level images "
                 "from the archive."
             )
     return "".join(notes)
+
+
+# Files often found next to images that aren't worth a warning when skipped
+_QUIET_NON_IMAGE_NAMES = ("thumbs.db", "desktop.ini")
+_QUIET_NON_IMAGE_EXTS = (
+    ".txt",
+    ".md",
+    ".json",
+    ".csv",
+    ".yml",
+    ".yaml",
+    ".xml",
+    ".ini",
+    ".db",
+    ".log",
+)
+
+
+def _image_names(names: list[str], folder: str, filename_tmpl: str) -> list[str]:
+    """The image files among ``names``, for pairing.
+
+    Raises when none of them is an image, rather than leaving the dataset empty.
+    Warns about skipped files that might be images in a format that isn't read,
+    such as ``.dds`` or files without an extension.
+    """
+    images = [name for name in names if is_image_name(name)]
+    if names and not images:
+        raise ValueError(
+            f"None of the {len(names)} files in {folder} has a known image "
+            f"extension, so none can be paired"
+            + (
+                f" through filename_tmpl '{filename_tmpl}'"
+                if filename_tmpl != "{}"
+                else ""
+            )
+            + f". The first few are: {', '.join(sorted(names)[:5])}"
+        )
+    if len(images) < len(names):
+        unknown = sorted(
+            name
+            for name in names
+            if not is_image_name(name)
+            and posixpath.basename(name).lower() not in _QUIET_NON_IMAGE_NAMES
+            and not posixpath.basename(name).startswith(".")
+            and not name.lower().endswith(_QUIET_NON_IMAGE_EXTS)
+        )
+        if unknown:
+            get_root_logger().warning(
+                "Skipping %d file(s) in %s without a known image extension: %s",
+                len(unknown),
+                folder,
+                ", ".join(unknown[:5]) + (", ..." if len(unknown) > 5 else ""),
+            )
+    return images
 
 
 def _templated_stem(stem: str, filename_tmpl: str) -> str:
@@ -424,7 +480,7 @@ def paired_paths_from_folder(
         gt_folder,
         is_in_zip,
         is_gt_zip,
-        input_names,
+        input_scan,
         gt_scan,
     ) in zip(
         input_folders,
@@ -444,24 +500,33 @@ def paired_paths_from_folder(
                 gt_folder,
             )
 
-        gt_names = gt_scan
-        if filename_tmpl != "{}":
-            # non-image files such as Thumbs.db or readme.txt never pair
-            gt_names = [name for name in gt_scan if is_image_name(name)]
-            if gt_scan and not gt_names:
-                # an image format the filter doesn't know would otherwise leave
-                # the dataset silently empty
-                raise ValueError(
-                    f"None of the {len(gt_scan)} files in {gt_folder} has a known "
-                    f"image extension, so none can pair through filename_tmpl "
-                    f"'{filename_tmpl}'. The first few are: "
-                    f"{', '.join(sorted(gt_scan)[:5])}"
-                )
+        # Non-image files such as Thumbs.db or readme.txt never pair. With "{}"
+        # both sides must match one to one, so both are filtered; with a template
+        # only GT files are looked up, and unmatched LR files are ignored anyway.
+        gt_names = _image_names(gt_scan, gt_folder, filename_tmpl)
+        input_names = (
+            _image_names(input_scan, input_folder, filename_tmpl)
+            if filename_tmpl == "{}"
+            else input_scan
+        )
 
-        def stem_map(names: list[str], prefix: str) -> dict[str, str]:
-            return {
-                osp.splitext(rel)[0]: raw for rel, raw in strip_wrapper(names, prefix)
-            }
+        # Scoring tries many wrapper combinations, and each side has only a few
+        # wrappers, so build each side's map once per wrapper. On a 200k-file zip
+        # a rejected deep wrapper otherwise takes several seconds per pairing.
+        stem_maps: dict[tuple[int, str], dict[str, str]] = {}
+
+        def stem_map(
+            names: list[str],
+            prefix: str,
+            stem_maps: dict[tuple[int, str], dict[str, str]] = stem_maps,
+        ) -> dict[str, str]:
+            key = (id(names), prefix)
+            if key not in stem_maps:
+                stem_maps[key] = {
+                    osp.splitext(rel)[0]: raw
+                    for rel, raw in strip_wrapper(names, prefix)
+                }
+            return stem_maps[key]
 
         def score(
             in_prefix: str,
