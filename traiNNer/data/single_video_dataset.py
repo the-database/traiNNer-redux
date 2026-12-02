@@ -1,5 +1,6 @@
 # https://github.com/Demetter/TSCUNet_Trainer/blob/main/Train_TSCUNet.py
 import os
+import posixpath
 
 import torch
 
@@ -10,6 +11,13 @@ from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
+from traiNNer.utils.zip_util import (
+    is_zip_archive,
+    list_zip_members,
+    make_zip_path,
+)
+
+_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".v")
 
 
 @DATASET_REGISTRY.register()
@@ -33,14 +41,34 @@ class SingleVideoDataset(BaseDataset):
         logger = get_root_logger()
 
         for _i, lq_path in enumerate(self.dataroot_lq):
-            for f in sorted(os.listdir(lq_path)):
-                if f.lower().endswith((".png", ".jpg", ".jpeg", ".v")):
-                    show_prefix = f.split("_")[0]
+            if is_zip_archive(lq_path):
+                files = list_zip_members(lq_path, suffix=_VIDEO_IMAGE_EXTS)
+                for f in files:
+                    # scene keys are per dataroot, so a wrapper folder shared by
+                    # every member does not change the grouping
+                    rel_dir = posixpath.dirname(f)
+                    prefix = posixpath.basename(f).split("_")[0]
+                    show_prefix = f"{rel_dir}/{prefix}" if rel_dir else prefix
+                    scene_key = f"{lq_path}_{show_prefix}"
+                    lr_path = make_zip_path(lq_path, f)
+
+                    if scene_key not in self.frames:
+                        self.frames[scene_key] = []
+                    self.frames[scene_key].append(lr_path)
+            else:
+                files = sorted(
+                    f
+                    for f in os.listdir(lq_path)
+                    if f.lower().endswith(_VIDEO_IMAGE_EXTS)
+                )
+                for f in files:
+                    show_prefix = os.path.basename(f).split("_")[0]
+                    scene_key = f"{lq_path}_{show_prefix}"
                     lr_path = os.path.join(lq_path, f)
 
-                    if show_prefix not in self.frames:
-                        self.frames[show_prefix] = []
-                    self.frames[show_prefix].append(lr_path)
+                    if scene_key not in self.frames:
+                        self.frames[scene_key] = []
+                    self.frames[scene_key].append(lr_path)
 
         logger.info(
             "Found %d valid frames across %d scenes.",

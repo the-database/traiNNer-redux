@@ -1,10 +1,12 @@
 # https://github.com/Demetter/TSCUNet_Trainer/blob/main/Train_TSCUNet.py
 import os
+import posixpath
 import random
 
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
+from traiNNer.data.data_util import select_wrapper_prefixes, strip_wrapper
 from traiNNer.data.transforms import (
     augment_np,
     augment_np_pair,
@@ -18,6 +20,34 @@ from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
+from traiNNer.utils.zip_util import (
+    is_zip_archive,
+    list_zip_members,
+    make_zip_path,
+)
+
+_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".v")
+
+
+def _list_video_files(root: str, is_zip: bool) -> list[str]:
+    if is_zip:
+        return list_zip_members(root, suffix=_VIDEO_IMAGE_EXTS)
+    return sorted(f for f in os.listdir(root) if f.lower().endswith(_VIDEO_IMAGE_EXTS))
+
+
+def _join_video_path(root: str, member: str, is_zip: bool) -> str:
+    if is_zip:
+        return make_zip_path(root, member)
+    return os.path.join(root, member)
+
+
+def _video_pair_score(
+    lr_files: list[str], hr_files: list[str], lr_prefix: str, hr_prefix: str
+) -> tuple[bool, int]:
+    lr_rels = {rel for rel, _ in strip_wrapper(lr_files, lr_prefix)}
+    hr_rels = {rel for rel, _ in strip_wrapper(hr_files, hr_prefix)}
+    matched = len(lr_rels & hr_rels)
+    return matched == len(lr_rels), matched
 
 
 @DATASET_REGISTRY.register()
@@ -53,55 +83,74 @@ class PairedVideoDataset(BaseDataset):
 
         for i, lq_path in enumerate(self.dataroot_lq):
             gt_path = self.dataroot_gt[i]
+            lq_is_zip = is_zip_archive(lq_path)
+            gt_is_zip = is_zip_archive(gt_path)
 
-            lr_files = sorted(
-                f
-                for f in os.listdir(lq_path)
-                if f.lower().endswith((".png", ".jpg", ".jpeg", ".v"))
-            )
+            lr_files = _list_video_files(lq_path, lq_is_zip)
 
             if not lr_files:
                 continue
 
-            hr_files = {
-                f
-                for f in os.listdir(gt_path)
-                if f.lower().endswith((".png", ".jpg", ".jpeg", ".v"))
-            }
+            hr_files = _list_video_files(gt_path, gt_is_zip)
+            (lr_prefix, hr_prefix), hint = select_wrapper_prefixes(
+                (lr_files, hr_files),
+                (lq_path, gt_path),
+                (lq_is_zip, gt_is_zip),
+                lambda lp, hp, lr=lr_files, hr=hr_files: _video_pair_score(
+                    lr, hr, lp, hp
+                ),
+            )
+            lr_pairs = strip_wrapper(lr_files, lr_prefix)
+            hr_rel_to_raw = dict(strip_wrapper(hr_files, hr_prefix))
+            if not any(rel in hr_rel_to_raw for rel, _ in lr_pairs):
+                logger.warning(
+                    "No LR frames in %s have a matching HR frame in %s.%s",
+                    lq_path,
+                    gt_path,
+                    hint,
+                )
 
-            scenes: dict[str, list[str]] = {}
-            for f in lr_files:
-                scene_prefix = f.split("_")[0]
+            scenes: dict[str, list[tuple[str, str]]] = {}
+            for rel, raw in lr_pairs:
+                rel_dir = posixpath.dirname(rel)
+                prefix = posixpath.basename(rel).split("_")[0]
+                scene_prefix = f"{rel_dir}/{prefix}" if rel_dir else prefix
                 if scene_prefix not in scenes:
                     scenes[scene_prefix] = []
-                scenes[scene_prefix].append(f)
+                scenes[scene_prefix].append((rel, raw))
 
-            for scene_prefix, scene_files in scenes.items():
+            for scene_prefix, scene_entries in scenes.items():
                 full_scene_key = f"{lq_path}_{scene_prefix}"
 
                 if full_scene_key not in self.frames:
                     self.frames[full_scene_key] = [
                         (
-                            os.path.join(lq_path, f),
-                            os.path.join(gt_path, f) if f in hr_files else None,
+                            _join_video_path(lq_path, raw, lq_is_zip),
+                            _join_video_path(gt_path, hr_rel_to_raw[rel], gt_is_zip)
+                            if rel in hr_rel_to_raw
+                            else None,
                         )
-                        for f in scene_files
+                        for rel, raw in scene_entries
                     ]
 
-                n_frames = len(scene_files)
+                n_frames = len(scene_entries)
                 n_clips = n_frames - self.clip_size + 1
                 scene_clips = 0
 
                 for start_idx in range(max(n_clips, 0)):
                     middle_idx = start_idx + self.clip_size // 2
-                    middle_filename = scene_files[middle_idx]
+                    middle_rel, _ = scene_entries[middle_idx]
 
-                    if middle_filename in hr_files:
+                    if middle_rel in hr_rel_to_raw:
                         lr_paths = [
-                            os.path.join(lq_path, scene_files[start_idx + j])
+                            _join_video_path(
+                                lq_path, scene_entries[start_idx + j][1], lq_is_zip
+                            )
                             for j in range(self.clip_size)
                         ]
-                        hr_path = os.path.join(gt_path, middle_filename)
+                        hr_path = _join_video_path(
+                            gt_path, hr_rel_to_raw[middle_rel], gt_is_zip
+                        )
                         self.clips.append((lr_paths, hr_path))
 
                         self.index_mapping.append((full_scene_key, start_idx))

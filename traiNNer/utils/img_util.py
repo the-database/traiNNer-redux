@@ -10,6 +10,12 @@ import torch
 from cv2.typing import MatLike
 from torch import Tensor
 
+from traiNNer.utils.zip_util import (
+    has_cached_or_existing_zip,
+    read_zip_member,
+    split_zip_path,
+)
+
 
 def img2batchedtensor(
     img: np.ndarray,
@@ -329,8 +335,7 @@ def imfrombytes(content: bytes, flag: str = "color", float32: bool = False) -> M
     return img
 
 
-def vipsimfrompath(path: str) -> pyvips.Image:
-    img = pyvips.Image.new_from_file(path, access="sequential", fail=True)
+def _vips_to_srgb(img: object) -> pyvips.Image:
     assert isinstance(img, pyvips.Image)
     # Only invoke LittleCMS when an ICC profile is embedded or the image is not
     # already 8/16-bit sRGB/grayscale; avoids per-pixel lcms2 work on plain sRGB
@@ -353,6 +358,19 @@ def vipsimfrompath(path: str) -> pyvips.Image:
         img = img.icc_transform("srgb", depth=depth)  # type: ignore
         assert isinstance(img, pyvips.Image)
     return img
+
+
+def vipsimfrombuffer(buf: bytes) -> pyvips.Image:
+    img = pyvips.Image.new_from_buffer(buf, "", access="sequential", fail=True)
+    return _vips_to_srgb(img)
+
+
+def vipsimfrompath(path: str) -> pyvips.Image:
+    split = split_zip_path(path)
+    if split is not None and has_cached_or_existing_zip(split[0]):
+        return vipsimfrombuffer(read_zip_member(*split))
+    img = pyvips.Image.new_from_file(path, access="sequential", fail=True)
+    return _vips_to_srgb(img)
 
 
 def imwrite(

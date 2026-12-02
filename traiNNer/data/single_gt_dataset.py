@@ -4,8 +4,9 @@ import os.path as osp
 import pyvips
 
 from traiNNer.data.base_dataset import BaseDataset
+from traiNNer.data.data_util import paths_from_folder
 from traiNNer.data.transforms import augment_np, single_random_crop_vips
-from traiNNer.utils import FileClient, img2tensor, scandir
+from traiNNer.utils import FileClient, img2tensor
 from traiNNer.utils.img_util import img2rgb, vipsimfrompath
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
@@ -67,9 +68,7 @@ class SingleGtDataset(BaseDataset):
         else:
             self.paths = []
             for folder in self.gt_folders:
-                self.paths.extend(
-                    sorted(scandir(folder, recursive=True, full_path=True))
-                )
+                self.paths.extend(paths_from_folder(folder))
 
     def __getitem__(self, index: int) -> DataFeed:
         if self.file_client is None:
