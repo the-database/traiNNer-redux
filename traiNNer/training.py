@@ -393,7 +393,11 @@ def train_pipeline(root_path: str) -> None:
             disk_crop(train_loader.dataset, train_dataset_opt.gt_size),
             train_dataset_opt.num_worker_per_gpu,
             train_dataset_opt.decoded_cache_mib
-            if isinstance(train_loader.dataset, PairedImageDataset)
+            # RealESRGANPairedDataset reads through a PairedImageDataset too
+            if isinstance(
+                getattr(train_loader.dataset, "paired_dataset", train_loader.dataset),
+                PairedImageDataset,
+            )
             else None,
         ),
     )
@@ -432,12 +436,23 @@ def train_pipeline(root_path: str) -> None:
     stop_requested = False
     interrupted = False
 
+    # "loop" or "final" while a validation runs, for the Ctrl+C message
+    validating: str | None = None
+
     def request_stop(signum: int, frame: FrameType | None) -> None:
         nonlocal stop_requested
         if not stop_requested:
             stop_requested = True
-            if opt.dist:
+            if validating == "final":
+                logger.info(
+                    "Finishing the final validation, then saving its best metrics."
+                )
+            elif opt.dist:
                 logger.info("Stopping together at the next log or checkpoint boundary.")
+            elif validating == "loop":
+                logger.info(
+                    "Finishing the current validation, then saving and stopping."
+                )
             else:
                 logger.info("Finishing the current optimizer update before saving.")
 
@@ -456,18 +471,24 @@ def train_pipeline(root_path: str) -> None:
                 f"A checkpoint write failed on another rank at update {step}."
             )
 
-    def validate(step: int) -> None:
+    def validate(step: int, when: str = "loop") -> None:
+        nonlocal validating
         if opt.val is not None:
-            # one metric network build per validation pass, shared by all val datasets
-            with metric_net_cache():
-                for val_loader in val_loaders:
-                    model.validation(
-                        val_loader,
-                        step,
-                        tb_logger,
-                        opt.val.save_img,
-                        len(val_loaders) > 1,
-                    )
+            validating = when
+            try:
+                # one metric network build per validation pass, shared by all val
+                # datasets
+                with metric_net_cache():
+                    for val_loader in val_loaders:
+                        model.validation(
+                            val_loader,
+                            step,
+                            tb_logger,
+                            opt.val.save_img,
+                            len(val_loaders) > 1,
+                        )
+            finally:
+                validating = None
 
     previous_handler = signal.signal(signal.SIGINT, request_stop)
     logger.info("Start training from epoch: %d, iter: %d.", epoch, current_iter)
@@ -556,10 +577,20 @@ def train_pipeline(root_path: str) -> None:
         if not interrupted:
             save(-1)
             if val_loaders and last_validated != current_iter:
-                validate(current_iter)
+                validate(current_iter, "final")
                 # the last state is already on disk; write it again with this
-                # validation's best
-                save(current_iter, state_only=True)
+                # validation's best. If that fails, the finished run and its
+                # checkpoint are still fine; only this best is missing from it.
+                try:
+                    save(current_iter, state_only=True)
+                except Exception:
+                    logger.warning(
+                        "Couldn't write the best metrics from the final validation "
+                        "into %d.state. The weights and the rest of that state were "
+                        "already saved.",
+                        current_iter,
+                        exc_info=True,
+                    )
     except Exception:
         if can_recover and not opt.dist:
             try:

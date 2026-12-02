@@ -330,9 +330,6 @@ def test_non_square_window_the_discriminator_rejects_fails_at_setup(
 def test_new_feature_losses_are_cropped(
     tmp_path: Path, monkeypatch: MonkeyPatch, loss_type: str, label: str
 ) -> None:
-    # perceptualanimeloss calls .cuda() on its extractor; build it on the CPU
-    monkeypatch.setattr(nn.Module, "cuda", lambda self, *_a, **_k: self)
-
     def one_feature_loss(cfg: dict[str, Any]) -> None:
         cfg["train"]["losses"] = [
             {"type": "l1loss", "loss_weight": 1.0},

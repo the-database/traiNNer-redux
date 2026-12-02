@@ -1,6 +1,9 @@
 """A checkpoint saved on a validation update holds that validation's best metrics."""
 
+import logging
+import signal
 import sys
+from collections.abc import Iterator
 from os import path as osp
 from pathlib import Path
 from typing import Any
@@ -11,31 +14,13 @@ import yaml
 from pytest import MonkeyPatch
 from traiNNer.models.base_model import BaseModel
 from traiNNer.utils.config import Config
+from traiNNer.utils.logger import get_root_logger
 
 ROOT = osp.abspath(osp.join(__file__, osp.pardir, osp.pardir, osp.pardir))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="training needs CUDA")
-@pytest.mark.parametrize(
-    ("total_iter", "save_freq", "validations", "saves"),
-    [
-        # save and validate every 2
-        (4, 2, [2, 4], [2, 4]),
-        # total 7, validate every 2, save every 3: 6 does both, and 7 is the
-        # final save followed by the final validation
-        (7, 3, [2, 4, 6, 7], [3, 6, 7]),
-    ],
-)
-def test_state_holds_best_from_validation_at_same_update(
-    tmp_path: Path,
-    monkeypatch: MonkeyPatch,
-    total_iter: int,
-    save_freq: int,
-    validations: list[int],
-    saves: list[int],
-) -> None:
-    from traiNNer.training import train_pipeline
-
+def _config(total_iter: int, save_freq: int) -> dict[str, Any]:
+    """SPAN fidelity on the sample data, validating every 2 updates."""
     with open(osp.join(ROOT, "options/_templates/train/SPAN/SPAN_fidelity.yml")) as f:
         cfg = yaml.safe_load(f)
     cfg["name"] = "best_at_save"
@@ -59,6 +44,60 @@ def test_state_holds_best_from_validation_at_same_update(
     cfg["logger"].update(
         print_freq=2, save_checkpoint_freq=save_freq, use_tb_logger=False
     )
+    return cfg
+
+
+@pytest.fixture
+def caplog(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    """caplog that also sees the traiNNer logger, which doesn't propagate."""
+    logger = get_root_logger()
+    logger.addHandler(caplog.handler)
+    caplog.handler.setLevel(logging.INFO)
+    yield caplog
+    logger.removeHandler(caplog.handler)
+
+
+def _train(tmp_path: Path, monkeypatch: MonkeyPatch, cfg: dict[str, Any]) -> Path:
+    """Run train_pipeline on cfg; returns the training_states folder."""
+    from traiNNer.training import train_pipeline
+
+    cfg_path = tmp_path / "best_at_save.yml"
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setattr(sys, "argv", ["", "-opt", str(cfg_path)])
+    monkeypatch.setattr(Config, "_config", None)
+    monkeypatch.setattr(Config, "_args", None)
+    train_pipeline(str(tmp_path))
+    return tmp_path / "experiments" / "best_at_save" / "training_states"
+
+
+def _best(states: Path, n: int) -> tuple[int, float]:
+    state = torch.load(states / f"{n}.state", map_location="cpu", weights_only=True)
+    entry = state["best_metric_results"]["Val Dataset"]["psnr"]
+    return entry["iter"], entry["val"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="training needs CUDA")
+@pytest.mark.parametrize(
+    ("total_iter", "save_freq", "validations", "saves"),
+    [
+        # save and validate every 2
+        (4, 2, [2, 4], [2, 4]),
+        # total 7, validate every 2, save every 3: 6 does both, and 7 is the
+        # final save followed by the final validation
+        (7, 3, [2, 4, 6, 7], [3, 6, 7]),
+    ],
+)
+def test_state_holds_best_from_validation_at_same_update(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    total_iter: int,
+    save_freq: int,
+    validations: list[int],
+    saves: list[int],
+) -> None:
+    from traiNNer.training import train_pipeline
+
+    cfg = _config(total_iter, save_freq)
     cfg_path = tmp_path / "best_at_save.yml"
     cfg_path.write_text(yaml.safe_dump(cfg))
     experiment = tmp_path / "experiments" / "best_at_save"
@@ -101,3 +140,72 @@ def test_state_holds_best_from_validation_at_same_update(
         )
         assert (entry["iter"], entry["val"]) == (best_iter, best_val)
         assert entry["dataset"]["num_images"] == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="training needs CUDA")
+@pytest.mark.parametrize(
+    ("stop_at", "message", "states_left"),
+    [
+        # validation at 4, which doesn't save: it finishes, then 4 is saved
+        (4, "Finishing the current validation, then saving and stopping.", [3, 4]),
+        # the final validation at 7: it finishes, and 7.state gets its best
+        (7, "Finishing the final validation, then saving its best metrics.", [3, 6, 7]),
+    ],
+)
+def test_ctrl_c_during_a_validation(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stop_at: int,
+    message: str,
+    states_left: list[int],
+) -> None:
+    reported: list[tuple[int, float]] = []
+    update_best = BaseModel._update_best_metric_result  # noqa: SLF001
+
+    def record(
+        self: BaseModel, dataset: str, metric: str, val: Any, current_iter: int
+    ) -> None:
+        if current_iter == stop_at:
+            # what Ctrl+C does: call the handler training installed for SIGINT
+            handler = signal.getsignal(signal.SIGINT)
+            assert callable(handler)
+            handler(signal.SIGINT, None)
+        reported.append((current_iter, float(val)))
+        update_best(self, dataset, metric, val, current_iter)
+
+    monkeypatch.setattr(BaseModel, "_update_best_metric_result", record)
+    states = _train(tmp_path, monkeypatch, _config(7, 3))
+
+    assert message in caplog.messages
+    assert [it for it, _ in reported] == ([2, 4] if stop_at == 4 else [2, 4, 6, 7])
+    assert sorted(int(p.stem) for p in states.glob("*.state")) == states_left
+    best = max(reported, key=lambda r: (r[1], r[0]))
+    assert _best(states, stop_at) == best
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="training needs CUDA")
+def test_failed_final_rewrite_only_warns(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    save_state = BaseModel.save_training_state
+    writes: list[int] = []
+
+    def save_training_state(self: BaseModel, epoch: int, current_iter: int) -> None:
+        writes.append(current_iter)
+        # the second write of 7.state is the rewrite after the final validation
+        if writes.count(7) == 2:
+            raise OSError("disk full")
+        save_state(self, epoch, current_iter)
+
+    monkeypatch.setattr(BaseModel, "save_training_state", save_training_state)
+    # finishes without raising
+    states = _train(tmp_path, monkeypatch, _config(7, 3))
+
+    assert writes.count(7) == 2
+    assert any(
+        "Couldn't write the best metrics from the final validation into 7.state" in m
+        for m in caplog.messages
+    )
+    # 7.state is the one written before the final validation, best from 6
+    assert _best(states, 7)[0] == 6

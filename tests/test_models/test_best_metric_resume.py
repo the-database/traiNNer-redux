@@ -2,6 +2,7 @@
 
 import logging
 import sys
+from collections.abc import Iterator
 from os import path as osp
 from pathlib import Path
 from typing import Any
@@ -12,8 +13,19 @@ import yaml
 from pytest import LogCaptureFixture, MonkeyPatch
 from traiNNer.models.sr_model import SRModel
 from traiNNer.utils.config import Config
+from traiNNer.utils.logger import get_root_logger
 
 ROOT = osp.abspath(osp.join(__file__, osp.pardir, osp.pardir, osp.pardir))
+
+
+@pytest.fixture
+def caplog(caplog: LogCaptureFixture) -> Iterator[LogCaptureFixture]:
+    """caplog that also sees the traiNNer logger, which doesn't propagate to the
+    root logger once it's set up, so the result doesn't depend on test order."""
+    logger = get_root_logger()
+    logger.addHandler(caplog.handler)
+    yield caplog
+    logger.removeHandler(caplog.handler)
 
 
 def _model(
@@ -83,7 +95,9 @@ def _saved_model(tmp_path: Path, monkeypatch: MonkeyPatch) -> SRModel:
     return model
 
 
-def test_best_metrics_survive_resume(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+def test_best_metrics_survive_resume(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
     model = _saved_model(tmp_path, monkeypatch)
     # stored as plain floats, not (GPU) tensors
     assert type(model.best_metric_results["val"]["psnr"]["val"]) is float
@@ -105,7 +119,13 @@ def test_best_metrics_survive_resume(tmp_path: Path, monkeypatch: MonkeyPatch) -
         "ssim": {"type": "calculate_ssim", "crop_border": 4},
     }
     resumed = _resume(tmp_path, monkeypatch, resumed_metrics, "resumed", state)
-    resumed._initialize_best_metric_results("val", VAL)  # noqa: SLF001
+    with caplog.at_level(logging.INFO, logger="traiNNer"):
+        resumed._initialize_best_metric_results("val", VAL)  # noqa: SLF001
+    resets = [m for m in caplog.messages if "Starting the best" in m]
+    # the direction change is named as such, and the old value is rounded
+    assert len(resets) == 1
+    assert "best lpips on val over: its direction" in resets[0]
+    assert "(0.1200 @ 3000 iter)" in resets[0]
     best = resumed.best_metric_results["val"]
     # kept: same metric, same direction, same options
     assert _val_iter(best["psnr"]) == {"val": 31.5, "iter": 2000}
