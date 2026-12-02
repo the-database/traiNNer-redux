@@ -1510,6 +1510,75 @@ def test_an_unfamiliar_extension_still_pairs(
 
 
 @_ZIP_SIDES
+@pytest.mark.parametrize(
+    ("tmpl", "gt_extra", "lq_extra"),
+    [
+        # a photo tool's .xmp next to each HR image: not a second HR image
+        ("{}x4", True, False),
+        # next to each LR image: doesn't take the LR image's stem
+        ("{}x4", False, True),
+        # with "{}", on one side or both
+        ("{}", True, False),
+        ("{}", True, True),
+    ],
+)
+def test_a_file_next_to_an_image_with_the_same_stem_doesnt_pair(
+    tmp_path: Path,
+    gt_zip: bool,
+    lq_zip: bool,
+    tmpl: str,
+    gt_extra: bool,
+    lq_extra: bool,
+) -> None:
+    suffix = "" if tmpl == "{}" else "x4"
+    gt_files: dict[str, bytes] = {}
+    lq_files: dict[str, bytes] = {}
+    for i in range(1, 4):
+        gt_files[f"{i:04d}.png"] = _encode_png(32, 32, seed=i)
+        lq_files[f"{i:04d}{suffix}.png"] = _encode_png(8, 8, seed=i)
+        if gt_extra:
+            gt_files[f"{i:04d}.xmp"] = b"<x:xmpmeta/>"
+        if lq_extra:
+            lq_files[f"{i:04d}{suffix}.xmp"] = b"<x:xmpmeta/>"
+    gt = _tmpl_side(tmp_path, "gt", gt_zip, gt_files)
+    lq = _tmpl_side(tmp_path, "lq", lq_zip, lq_files)
+    assert _pair_names(_tmpl_ds(gt, lq, tmpl)) == [
+        (f"{i:04d}.png", f"{i:04d}{suffix}.png") for i in range(1, 4)
+    ]
+
+
+def test_sidecars_in_a_subfolder_are_left_out(tmp_path: Path) -> None:
+    # folder scans on Windows give sub\README, which must still count as one
+    gt_files = {f"sub/{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(1, 3)}
+    gt_files["sub/README"] = b"notes"
+    gt_files["sub/LICENSE"] = b"license"
+    lq_files = {f"sub/{i:04d}.png": _encode_png(8, 8, seed=i) for i in range(1, 3)}
+    gt = _tmpl_side(tmp_path, "gt", False, gt_files)
+    lq = _tmpl_side(tmp_path, "lq", False, lq_files)
+    assert len(_tmpl_ds(gt, lq, "{}")) == 2
+
+
+def test_a_dataset_without_familiar_extensions_pairs_with_a_warning(
+    tmp_path: Path, app_log: pytest.LogCaptureFixture
+) -> None:
+    gt = _tmpl_side(
+        tmp_path,
+        "gt",
+        False,
+        {f"{i:04d}.dat": _encode_png(32, 32, seed=i) for i in range(1, 3)},
+    )
+    lq = _tmpl_side(
+        tmp_path,
+        "lq",
+        False,
+        {f"{i:04d}x4.dat": _encode_png(8, 8, seed=i) for i in range(1, 3)},
+    )
+    assert len(_tmpl_ds(gt, lq, "{}x4")) == 2
+    warnings = [m for m in app_log.messages if "familiar image extension" in m]
+    assert len(warnings) == 2  # one per side
+
+
+@_ZIP_SIDES
 def test_a_caption_next_to_each_lr_image_is_not_paired(
     tmp_path: Path, gt_zip: bool, lq_zip: bool
 ) -> None:

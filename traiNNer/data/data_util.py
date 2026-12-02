@@ -184,7 +184,8 @@ _SIDECAR_EXTS = (
 
 
 def _is_sidecar(name: str) -> bool:
-    base = posixpath.basename(name).lower()
+    # folder scans on Windows use backslashes
+    base = posixpath.basename(name.replace("\\", "/")).lower()
     return (
         base in _SIDECAR_NAMES or base.startswith(".") or base.endswith(_SIDECAR_EXTS)
     )
@@ -477,6 +478,16 @@ def paired_paths_from_folder(
         # stem (0001x4.txt next to 0001x4.png).
         gt_names = [name for name in gt_scan if not _is_sidecar(name)]
         input_names = [name for name in input_scan if not _is_sidecar(name)]
+        for names, folder in ((gt_names, gt_folder), (input_names, input_folder)):
+            if names and not any(is_image_name(name) for name in names):
+                get_root_logger().warning(
+                    "None of the %d files in %s has a familiar image extension "
+                    "(%s). They're paired anyway, since images are read by their "
+                    "content, but a file that isn't an image fails when it's read.",
+                    len(names),
+                    folder,
+                    ", ".join(sorted(names)[:3]) + (", ..." if len(names) > 3 else ""),
+                )
 
         # Scoring tries many wrapper combinations, and each side has only a few
         # wrappers, so build each side's map once per wrapper. On a 200k-file zip
@@ -490,10 +501,15 @@ def paired_paths_from_folder(
         ) -> dict[str, str]:
             key = (id(names), prefix)
             if key not in stem_maps:
-                stem_maps[key] = {
-                    osp.splitext(rel)[0]: raw
-                    for rel, raw in strip_wrapper(names, prefix)
-                }
+                mapping: dict[str, str] = {}
+                for rel, raw in strip_wrapper(names, prefix):
+                    stem = osp.splitext(rel)[0]
+                    # when an image shares its stem with another file, such as
+                    # 0001.png and 0001.xmp, the image is the one that pairs
+                    held = mapping.get(stem)
+                    if held is None or (is_image_name(raw) and not is_image_name(held)):
+                        mapping[stem] = raw
+                stem_maps[key] = mapping
             return stem_maps[key]
 
         templated: dict[str, list[str]] = {}
@@ -564,8 +580,15 @@ def paired_paths_from_folder(
                     }
                 )
         else:
+            # one GT file per stem, so a file next to an image isn't paired too
+            gt_kept = set(gt_stem_to_name.values())
             gt_items = sorted(
-                strip_wrapper(gt_names, gt_prefix), key=lambda item: item[1]
+                (
+                    item
+                    for item in strip_wrapper(gt_names, gt_prefix)
+                    if item[1] in gt_kept
+                ),
+                key=lambda item: item[1],
             )
             unpaired = sorted(
                 stem
