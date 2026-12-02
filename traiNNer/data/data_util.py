@@ -505,9 +505,10 @@ def paired_paths_from_folder(
                 for rel, raw in strip_wrapper(names, prefix):
                     stem = osp.splitext(rel)[0]
                     # when an image shares its stem with another file, such as
-                    # 0001.png and 0001.xmp, the image is the one that pairs
+                    # 0001.png and 0001.xmp, the image is the one that pairs;
+                    # otherwise the later name wins, as before
                     held = mapping.get(stem)
-                    if held is None or (is_image_name(raw) and not is_image_name(held)):
+                    if held is None or is_image_name(raw) or not is_image_name(held):
                         mapping[stem] = raw
                 stem_maps[key] = mapping
             return stem_maps[key]
@@ -580,13 +581,14 @@ def paired_paths_from_folder(
                     }
                 )
         else:
-            # one GT file per stem, so a file next to an image isn't paired too
-            gt_kept = set(gt_stem_to_name.values())
+            # a non-image file that shares its stem with an image, such as
+            # 0001.xmp next to 0001.png, isn't paired as a second GT file
             gt_items = sorted(
                 (
-                    item
-                    for item in strip_wrapper(gt_names, gt_prefix)
-                    if item[1] in gt_kept
+                    (rel, raw)
+                    for rel, raw in strip_wrapper(gt_names, gt_prefix)
+                    if is_image_name(raw)
+                    or not is_image_name(gt_stem_to_name[osp.splitext(rel)[0]])
                 ),
                 key=lambda item: item[1],
             )

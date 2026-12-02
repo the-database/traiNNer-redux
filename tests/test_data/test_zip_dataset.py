@@ -1547,6 +1547,23 @@ def test_a_file_next_to_an_image_with_the_same_stem_doesnt_pair(
     ]
 
 
+def test_two_images_with_one_stem_pair_as_before(tmp_path: Path) -> None:
+    # unchanged: with a template both images pair with the one LR image, and
+    # with "{}" the later name pairs
+    gt_files = {"0001.jpg": _encode_png(32, 32, seed=1)}
+    gt_files["0001.png"] = _encode_png(32, 32, seed=2)
+    gt = _tmpl_side(tmp_path, "gt", False, gt_files)
+    lq = _tmpl_side(tmp_path, "lq", False, {"0001x4.png": _encode_png(8, 8, seed=1)})
+    assert _pair_names(_tmpl_ds(gt, lq, "{}x4")) == [
+        ("0001.jpg", "0001x4.png"),
+        ("0001.png", "0001x4.png"),
+    ]
+    lq_plain = _tmpl_side(
+        tmp_path, "lq_plain", False, {"0001.png": _encode_png(8, 8, seed=1)}
+    )
+    assert _pair_names(_tmpl_ds(gt, lq_plain, "{}")) == [("0001.png", "0001.png")]
+
+
 def test_sidecars_in_a_subfolder_are_left_out(tmp_path: Path) -> None:
     # folder scans on Windows give sub\README, which must still count as one
     gt_files = {f"sub/{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(1, 3)}
