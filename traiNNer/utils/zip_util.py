@@ -96,7 +96,13 @@ _MEDIA_EXTS = (
     ".qoi",
     ".svg",
     ".v",  # libvips native format, from scripts/convert_to_vips.py
+    ".vips",  # the same format under its other name
+    ".apng",
+    ".mpo",
+    ".hif",
 )
+# libvips' native format, read from a file only
+_VIPS_EXTS = (".v", ".vips")
 
 # Tokens that name the HR/LR role of a wrapper folder rather than its content,
 # e.g. ``hr/`` or ``train_LR/``. Folder names are split into tokens on ``-``,
@@ -403,10 +409,10 @@ def role_wrappers_match(prefix_a: str, prefix_b: str) -> bool:
 
 def _vips_in_zip_error(zip_path: str, member: str) -> ValueError:
     return ValueError(
-        f"Zip archive '{zip_path}' contains the libvips .v file '{member}'. .v "
-        "files can only be read from a folder, not from inside a zip. Keep a .v "
-        "dataset in folders, where each crop reads only its own pixels, or zip "
-        "the original images instead."
+        f"Zip archive '{zip_path}' contains '{member}', a file in libvips' .v "
+        "format. That format can only be read from a folder, not from inside a "
+        "zip. Keep a .v dataset in folders, where each crop reads only its own "
+        "pixels, or zip the original images instead."
     )
 
 
@@ -995,7 +1001,7 @@ class _ZipArchiveHandle:
             name_bytes, _header_offset, _file_size, compress_type = index.entry_at(idx)
             name = name_bytes.decode("utf-8")
             lower_name = name.lower()
-            if lower_name.endswith(".v") and (
+            if lower_name.endswith(_VIPS_EXTS) and (
                 lower_suffix is None or lower_name.endswith(lower_suffix)
             ):
                 raise _vips_in_zip_error(self.zip_path, name)

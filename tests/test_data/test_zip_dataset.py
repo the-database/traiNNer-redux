@@ -1447,14 +1447,30 @@ def test_vips_files_in_a_zip_are_rejected_at_startup(
             for i in range(1, 4)
         },
     )
-    with pytest.raises(ValueError, match=r"contains the libvips \.v file"):
+    with pytest.raises(ValueError, match=r"a file in libvips' \.v format"):
         _tmpl_ds(gt, lq, tmpl)
+
+
+def test_dot_vips_files_pair_in_folders_and_are_rejected_in_zips(
+    tmp_path: Path,
+) -> None:
+    # .vips is the same libvips format under its other name
+    gt_files = {f"{i:04d}.vips": _vips_bytes(tmp_path, 64, 64, i) for i in range(3)}
+    lq_files = {
+        f"{i:04d}.vips": _vips_bytes(tmp_path, 16, 16, 10 + i) for i in range(3)
+    }
+    gt = _tmpl_side(tmp_path, "gt", False, gt_files)
+    lq = _tmpl_side(tmp_path, "lq", False, lq_files)
+    assert len(_tmpl_ds(gt, lq, "{}")) == 3
+    lq_zip = _tmpl_side(tmp_path, "lq_zip", True, lq_files)
+    with pytest.raises(ValueError, match=r"a file in libvips' \.v format"):
+        _tmpl_ds(gt, lq_zip, "{}")
 
 
 def test_vips_files_in_a_video_zip_are_rejected(tmp_path: Path) -> None:
     frames = {f"scene1_{i:04d}.v": _vips_bytes(tmp_path, 16, 16, i) for i in range(3)}
     lr_zip = _write_store_zip(tmp_path / "vid_lr.zip", frames)
-    with pytest.raises(ValueError, match=r"contains the libvips \.v file"):
+    with pytest.raises(ValueError, match=r"a file in libvips' \.v format"):
         SingleVideoDataset(
             DatasetOptions(
                 name="VipsVideoZip",
@@ -1469,29 +1485,50 @@ def test_vips_files_in_a_video_zip_are_rejected(tmp_path: Path) -> None:
 
 @_ZIP_SIDES
 @pytest.mark.parametrize("tmpl", ["{}", "{}x4"])
-def test_files_in_an_unknown_format_are_skipped_with_a_warning(
-    tmp_path: Path,
-    gt_zip: bool,
-    lq_zip: bool,
-    tmpl: str,
-    app_log: pytest.LogCaptureFixture,
+def test_an_unfamiliar_extension_still_pairs(
+    tmp_path: Path, gt_zip: bool, lq_zip: bool, tmpl: str
 ) -> None:
+    # the loader reads images by their content, so a PNG named .dat pairs and
+    # loads as before; only sidecar files such as Thumbs.db are left out
     suffix = "" if tmpl == "{}" else "x4"
     gt_files = {f"{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(1, 3)}
-    gt_files["0003.dds"] = b"dds"
+    gt_files["0003.dat"] = _encode_png(32, 32, seed=3)
     gt_files["Thumbs.db"] = b"thumbnail cache"
     lq_files = {f"{i:04d}{suffix}.png": _encode_png(8, 8, seed=i) for i in range(1, 3)}
-    lq_files[f"0003{suffix}.dds"] = b"dds"
+    lq_files[f"0003{suffix}.dat"] = _encode_png(8, 8, seed=3)
     gt = _tmpl_side(tmp_path, "gt", gt_zip, gt_files)
     lq = _tmpl_side(tmp_path, "lq", lq_zip, lq_files)
-    assert _pair_names(_tmpl_ds(gt, lq, tmpl)) == [
-        (f"{i:04d}.png", f"{i:04d}{suffix}.png") for i in range(1, 3)
+    ds = _tmpl_ds(gt, lq, tmpl)
+    assert _pair_names(ds) == [
+        ("0001.png", f"0001{suffix}.png"),
+        ("0002.png", f"0002{suffix}.png"),
+        ("0003.dat", f"0003{suffix}.dat"),
     ]
-    skipped = [m for m in app_log.messages if "without a known image" in m]
-    # the .dds files are named; Thumbs.db isn't worth a warning
-    assert skipped
-    assert all("Thumbs.db" not in m for m in skipped)
-    assert any("Skipping 1 file(s)" in m and "0003.dds" in m for m in skipped)
+    sample = ds[2]
+    assert "gt" in sample
+    assert tuple(sample["gt"].shape) == (3, 16, 16)
+
+
+@_ZIP_SIDES
+def test_a_caption_next_to_each_lr_image_is_not_paired(
+    tmp_path: Path, gt_zip: bool, lq_zip: bool
+) -> None:
+    # 0001x4.txt sorts after 0001x4.png and used to take its stem
+    gt = _tmpl_side(
+        tmp_path,
+        "gt",
+        gt_zip,
+        {f"{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(1, 3)},
+    )
+    lq_files: dict[str, bytes] = {}
+    for i in range(1, 3):
+        lq_files[f"{i:04d}x4.png"] = _encode_png(8, 8, seed=i)
+        lq_files[f"{i:04d}x4.txt"] = b"a caption"
+        lq_files[f"{i:04d}x4.yaml"] = b"tags: []"
+    lq = _tmpl_side(tmp_path, "lq", lq_zip, lq_files)
+    assert _pair_names(_tmpl_ds(gt, lq, "{}x4")) == [
+        (f"{i:04d}.png", f"{i:04d}x4.png") for i in range(1, 3)
+    ]
 
 
 @_ZIP_SIDES
@@ -1508,20 +1545,6 @@ def test_plain_names_ignore_non_image_files_on_either_side(
     assert _pair_names(_tmpl_ds(gt, lq, "{}")) == [
         (f"{i:04d}.png", f"{i:04d}.png") for i in range(1, 4)
     ]
-
-
-@_ZIP_SIDES
-def test_filename_tmpl_raises_when_no_gt_file_is_a_known_image(
-    tmp_path: Path, gt_zip: bool, lq_zip: bool
-) -> None:
-    gt = _tmpl_side(
-        tmp_path, "gt", gt_zip, {f"{i:04d}.xyz": b"data" for i in range(1, 4)}
-    )
-    lq = _tmpl_side(
-        tmp_path, "lq", lq_zip, {f"{i:04d}x4.xyz": b"data" for i in range(1, 4)}
-    )
-    with pytest.raises(ValueError, match="known image extension"):
-        _tmpl_ds(gt, lq, "{}x4")
 
 
 @pytest.mark.parametrize("tmpl", ["{}", "{}x4"])
@@ -1565,6 +1588,21 @@ def test_stray_hint_counts_pairs_not_completeness(
         (f"{i:04d}.png", f"{i:04d}x4.png") for i in (1, 2, 3)
     ]
     assert any("Skipping 3 of 6 gt files" in m for m in app_log.messages)
+
+
+def test_stray_hint_when_stripping_pairs_every_file(tmp_path: Path) -> None:
+    # cover.jpg keeps hr/ from being a wrapper; stripping it pairs the same three
+    # files, but leaves nothing unpaired, so the hint still applies
+    gt_files = {f"hr/{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(1, 4)}
+    gt_files["cover.jpg"] = _encode_png(32, 32, seed=9)
+    gt = _write_store_zip(tmp_path / "gt.zip", gt_files)
+    lq = _write_store_zip(
+        tmp_path / "lq.zip",
+        {f"hr/{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(1, 4)},
+    )
+    with pytest.raises(ValueError, match="files are missing") as excinfo:
+        _tmpl_ds(gt, lq, "{}")
+    assert "'hr/' wasn't detected as a wrapper folder" in str(excinfo.value)
 
 
 def test_no_wrapper_hint_when_wrappers_match(tmp_path: Path) -> None:

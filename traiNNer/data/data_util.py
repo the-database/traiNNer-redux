@@ -147,11 +147,11 @@ def _stray_root_images_hint(
         def ordered(own: str, other: str, side: int = side) -> tuple[str, str]:
             return (own, other) if side == 0 else (other, own)
 
-        # pair counts only: pairing every file of a small subfolder isn't
+        # pair counts first: pairing every file of a small subfolder isn't
         # better than pairing more of the top-level files
         if any(
             role_wrappers_match(*ordered(own, other))
-            and score(*ordered(own, other))[1] > best_score[1]
+            and score(*ordered(own, other))[::-1] > best_score[::-1]
             for own in nested
             for other in options[1 - side]
         ):
@@ -165,9 +165,11 @@ def _stray_root_images_hint(
     return "".join(notes)
 
 
-# Files often found next to images that aren't worth a warning when skipped
-_QUIET_NON_IMAGE_NAMES = ("thumbs.db", "desktop.ini")
-_QUIET_NON_IMAGE_EXTS = (
+# Files that sit next to images but are never images. They are left out before
+# pairing. Everything else is kept: the loader reads images by their content,
+# not their extension, so a file isn't dropped just for an unfamiliar extension.
+_SIDECAR_NAMES = ("thumbs.db", "desktop.ini", "license", "readme", "copying")
+_SIDECAR_EXTS = (
     ".txt",
     ".md",
     ".json",
@@ -181,42 +183,11 @@ _QUIET_NON_IMAGE_EXTS = (
 )
 
 
-def _image_names(names: list[str], folder: str, filename_tmpl: str) -> list[str]:
-    """The image files among ``names``, for pairing.
-
-    Raises when none of them is an image, rather than leaving the dataset empty.
-    Warns about skipped files that might be images in a format that isn't read,
-    such as ``.dds`` or files without an extension.
-    """
-    images = [name for name in names if is_image_name(name)]
-    if names and not images:
-        raise ValueError(
-            f"None of the {len(names)} files in {folder} has a known image "
-            f"extension, so none can be paired"
-            + (
-                f" through filename_tmpl '{filename_tmpl}'"
-                if filename_tmpl != "{}"
-                else ""
-            )
-            + f". The first few are: {', '.join(sorted(names)[:5])}"
-        )
-    if len(images) < len(names):
-        unknown = sorted(
-            name
-            for name in names
-            if not is_image_name(name)
-            and posixpath.basename(name).lower() not in _QUIET_NON_IMAGE_NAMES
-            and not posixpath.basename(name).startswith(".")
-            and not name.lower().endswith(_QUIET_NON_IMAGE_EXTS)
-        )
-        if unknown:
-            get_root_logger().warning(
-                "Skipping %d file(s) in %s without a known image extension: %s",
-                len(unknown),
-                folder,
-                ", ".join(unknown[:5]) + (", ..." if len(unknown) > 5 else ""),
-            )
-    return images
+def _is_sidecar(name: str) -> bool:
+    base = posixpath.basename(name).lower()
+    return (
+        base in _SIDECAR_NAMES or base.startswith(".") or base.endswith(_SIDECAR_EXTS)
+    )
 
 
 def _templated_stem(stem: str, filename_tmpl: str) -> str:
@@ -500,15 +471,12 @@ def paired_paths_from_folder(
                 gt_folder,
             )
 
-        # Non-image files such as Thumbs.db or readme.txt never pair. With "{}"
-        # both sides must match one to one, so both are filtered; with a template
-        # only GT files are looked up, and unmatched LR files are ignored anyway.
-        gt_names = _image_names(gt_scan, gt_folder, filename_tmpl)
-        input_names = (
-            _image_names(input_scan, input_folder, filename_tmpl)
-            if filename_tmpl == "{}"
-            else input_scan
-        )
+        # Sidecar files such as Thumbs.db or a caption next to each image never
+        # pair. Leave them out on both sides: with "{}" a sidecar on one side would
+        # count as a missing file, and with a template one could take an image's
+        # stem (0001x4.txt next to 0001x4.png).
+        gt_names = [name for name in gt_scan if not _is_sidecar(name)]
+        input_names = [name for name in input_scan if not _is_sidecar(name)]
 
         # Scoring tries many wrapper combinations, and each side has only a few
         # wrappers, so build each side's map once per wrapper. On a 200k-file zip
@@ -528,6 +496,21 @@ def paired_paths_from_folder(
                 }
             return stem_maps[key]
 
+        templated: dict[str, list[str]] = {}
+
+        def templated_stems(
+            names: list[str],
+            prefix: str,
+            templated: dict[str, list[str]] = templated,
+        ) -> list[str]:
+            """The LR stems the GT files under ``prefix`` look for, built once."""
+            if prefix not in templated:
+                templated[prefix] = [
+                    _templated_stem(stem, filename_tmpl)
+                    for stem in stem_map(names, prefix)
+                ]
+            return templated[prefix]
+
         def score(
             in_prefix: str,
             gt_prefix: str,
@@ -540,7 +523,7 @@ def paired_paths_from_folder(
                 matched = len(in_map.keys() & gt_map.keys())
                 return matched == len(in_map) == len(gt_map), matched
             matched = sum(
-                _templated_stem(stem, filename_tmpl) in in_map for stem in gt_map
+                stem in in_map for stem in templated_stems(gt_names, gt_prefix)
             )
             return matched == len(gt_map), matched
 
