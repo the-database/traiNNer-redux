@@ -24,6 +24,7 @@ from traiNNer.data.data_sampler import EnlargedSampler
 from traiNNer.data.paired_image_dataset import PairedImageDataset
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
 from traiNNer.data.prefetch_dataloader import CPUPrefetcher, CUDAPrefetcher
+from traiNNer.metrics.net_cache import metric_net_cache
 from traiNNer.models import build_model
 from traiNNer.utils import (
     MessageLogger,
@@ -38,6 +39,8 @@ from traiNNer.utils import (
     scandir,
 )
 from traiNNer.utils.config import Config
+from traiNNer.utils.config_lint import lint_training_config
+from traiNNer.utils.data_wait import DataWaitMeter, describe_loader, disk_crop
 from traiNNer.utils.dist_util import any_rank
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import (
@@ -167,6 +170,8 @@ def create_train_val_dataloader(
                     len(train_set),
                     train_set.label,
                 )
+            for warning in lint_training_config(opt, total_iters):
+                logger.warning(warning, extra={"markup": False})
         elif phase.split("_")[0] == "val":
             if val_enabled:
                 val_set = build_dataset(dataset_opt)
@@ -378,7 +383,22 @@ def train_pipeline(root_path: str) -> None:
         start_epoch = 0
         current_iter = 0
 
-    msg_logger = MessageLogger(opt, current_iter, tb_logger)
+    train_dataset_opt = opt.datasets["train"]
+    msg_logger = MessageLogger(
+        opt,
+        current_iter,
+        tb_logger,
+        loader_setup=describe_loader(
+            train_loader.dataset,
+            disk_crop(train_loader.dataset, train_dataset_opt.gt_size),
+            train_dataset_opt.num_worker_per_gpu,
+            train_dataset_opt.decoded_cache_mib
+            if isinstance(train_loader.dataset, PairedImageDataset)
+            else None,
+        ),
+    )
+    data_wait = DataWaitMeter()
+    paused = DataWaitMeter()  # saves and validation, left out of the data wait share
     train_opt = opt.datasets["train"]
     if train_opt.prefetch_mode == "cuda":
         if not train_opt.pin_memory:
@@ -421,9 +441,12 @@ def train_pipeline(root_path: str) -> None:
             else:
                 logger.info("Finishing the current optimizer update before saving.")
 
-    def save(step: int) -> None:
+    def save(step: int, state_only: bool = False) -> None:
         try:
-            model.save(epoch if step != -1 else -1, step)
+            if state_only:
+                model.save_training_state(epoch, step)
+            else:
+                model.save(epoch if step != -1 else -1, step)
         except Exception:
             if opt.dist:
                 any_rank(True)
@@ -435,10 +458,16 @@ def train_pipeline(root_path: str) -> None:
 
     def validate(step: int) -> None:
         if opt.val is not None:
-            for val_loader in val_loaders:
-                model.validation(
-                    val_loader, step, tb_logger, opt.val.save_img, len(val_loaders) > 1
-                )
+            # one metric network build per validation pass, shared by all val datasets
+            with metric_net_cache():
+                for val_loader in val_loaders:
+                    model.validation(
+                        val_loader,
+                        step,
+                        tb_logger,
+                        opt.val.save_img,
+                        len(val_loaders) > 1,
+                    )
 
     previous_handler = signal.signal(signal.SIGINT, request_stop)
     logger.info("Start training from epoch: %d, iter: %d.", epoch, current_iter)
@@ -451,7 +480,8 @@ def train_pipeline(root_path: str) -> None:
                 model.set_current_iter(update)
                 next_epoch, consumed = epoch, model.samples_in_epoch
                 for microbatch in range(1, model.accum_iters + 1):
-                    next_epoch, consumed, train_data = next(batches)
+                    with data_wait:
+                        next_epoch, consumed, train_data = next(batches)
                     # A forward can mutate buffers even before the optimizer step.
                     can_recover = False
                     model.feed_data(train_data)
@@ -483,6 +513,8 @@ def train_pipeline(root_path: str) -> None:
                         "iter": update,
                         "lrs": model.get_current_learning_rate(),
                         "samples_per_update": samples_per_update,
+                        "data_wait_s": data_wait.take(),
+                        "paused_s": paused.take(),
                         **model.get_current_log(),
                     }
                     model.reset_current_log()
@@ -498,7 +530,8 @@ def train_pipeline(root_path: str) -> None:
                         free_space_gb_str(),
                     )
                     can_recover = False
-                    save(update)
+                    with paused:
+                        save(update)
                     last_saved = update
                 if interrupted:
                     break
@@ -508,8 +541,14 @@ def train_pipeline(root_path: str) -> None:
                     and opt.val.val_freq
                     and update % opt.val.val_freq == 0
                 ):
-                    validate(update)
+                    with paused:
+                        validate(update)
                     last_validated = update
+                    if last_saved == update:
+                        # N.state and the weights were on disk before this
+                        # validation started; write N.state again so it holds
+                        # this validation's best.
+                        save(update, state_only=True)
 
         if current_iter != last_saved:
             can_recover = False
@@ -518,6 +557,9 @@ def train_pipeline(root_path: str) -> None:
             save(-1)
             if val_loaders and last_validated != current_iter:
                 validate(current_iter)
+                # the last state is already on disk; write it again with this
+                # validation's best
+                save(current_iter, state_only=True)
     except Exception:
         if can_recover and not opt.dist:
             try:

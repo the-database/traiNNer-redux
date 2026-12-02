@@ -34,7 +34,7 @@ class SingleVideoDataset(BaseDataset):
 
         for _i, lq_path in enumerate(self.dataroot_lq):
             for f in sorted(os.listdir(lq_path)):
-                if f.lower().endswith((".png", ".jpg", ".jpeg")):
+                if f.lower().endswith((".png", ".jpg", ".jpeg", ".v")):
                     show_prefix = f.split("_")[0]
                     lr_path = os.path.join(lq_path, f)
 

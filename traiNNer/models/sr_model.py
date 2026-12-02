@@ -28,10 +28,15 @@ from traiNNer.archs.dis2_arch import DIS2
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.degradations import resize_pt
 from traiNNer.losses import build_loss
+from traiNNer.losses.adists_loss import ADISTSLoss
 from traiNNer.losses.basic_loss import HSLuvLoss
+from traiNNer.losses.contextual_loss import ContextualLoss
+from traiNNer.losses.dists_loss import DISTSLoss
+from traiNNer.losses.line_distiller_loss import LineDistillerLoss
+from traiNNer.losses.perceptual_anime_loss import PerceptualAnimeLoss
 from traiNNer.losses.perceptual_loss import PerceptualLoss
 from traiNNer.metrics import calculate_metric
-from traiNNer.models.base_model import BaseModel
+from traiNNer.models.base_model import BaseModel, val_dataset_identity
 from traiNNer.utils import get_root_logger, imwrite, tensor2img
 from traiNNer.utils.amp_util import (
     grad_scaler_scale,
@@ -39,6 +44,7 @@ from traiNNer.utils.amp_util import (
     make_grad_scaler,
     update_grad_scaler,
 )
+from traiNNer.utils.aux_crop import apply_window, aux_window, window_hw
 from traiNNer.utils.color_util import pixelformat2rgb_pt, rgb2pixelformat_pt
 from traiNNer.utils.cuda_graph import AutoTrial, CudaGraphStep, supports_cuda_graph
 from traiNNer.utils.eco import compute_alpha, eco_synthesize
@@ -52,6 +58,17 @@ from traiNNer.utils.types import DataFeed
 # elementwise work to matter (perceptual 43 -> 19 ms, HSLuv 11 -> 3 ms on the SPAN
 # GAN template), with gradients as close to float64 as eager.
 COMPILED_BY_DEFAULT = (PerceptualLoss, HSLuvLoss)
+# Losses that see the aux_crop_size window (besides the GAN loss): (output, target)
+# losses through a feature network that accepts any multiple-of-16 size. AESOPLoss
+# isn't one: its autoencoder needs sides divisible by the scale (32 isn't by 3).
+AUX_CROP_LOSSES = (
+    PerceptualLoss,
+    DISTSLoss,
+    ADISTSLoss,
+    ContextualLoss,
+    PerceptualAnimeLoss,
+    LineDistillerLoss,
+)
 
 # Logged once per update, on the microbatch that applies the gradients
 UPDATE_LOG_KEYS = frozenset({"grad_norm_g", "scale_g", "grad_norm_d", "scale_d"})
@@ -271,6 +288,8 @@ class SRModel(BaseModel):
                     self.net_d = self.model_to_device(self.net_d)
 
             self.losses = {}
+            # labels of the losses that see the aux_crop_size window
+            self._aux_crop_labels: set[str] = set()
 
             self.ema_decay = 0
             self.net_g_ema: EMA | None = None
@@ -311,6 +330,7 @@ class SRModel(BaseModel):
         self.accum_iters = self.opt.datasets["train"].accum_iter
 
         self.adaptive_d = train_opt.adaptive_d
+        self.aux_crop_size = train_opt.aux_crop_size
         self.reuse_d_fake_forward = train_opt.reuse_d_fake_forward
         self.adaptive_d_ema_decay = train_opt.adaptive_d_ema_decay
         self.adaptive_d_threshold = train_opt.adaptive_d_threshold
@@ -411,6 +431,9 @@ class SRModel(BaseModel):
                     memory_format=self.memory_format,
                     non_blocking=True,
                 )  # pyright: ignore[reportCallIssue] # https://github.com/pytorch/pytorch/issues/131765
+                # decided before compiling, which wraps the module
+                if isinstance(self.losses[label], AUX_CROP_LOSSES):
+                    self._aux_crop_labels.add(label)
 
                 if self.use_compile:
                     logger.info(
@@ -447,6 +470,8 @@ class SRModel(BaseModel):
                 logger.warning(
                     "Discriminator optimizer (optim_d) is defined but GAN loss is disabled. Discriminator optimizer will have no effect."
                 )
+
+        self.setup_aux_crop()
 
         # setup batch augmentations
         self.setup_batchaug()
@@ -518,6 +543,101 @@ class SRModel(BaseModel):
 
         # logging features
         # self._setup_feature_hooks()
+
+    def setup_aux_crop(self) -> None:
+        """Log what aux_crop_size crops, turn it off where it would do nothing, and
+        check that the discriminator accepts the window."""
+        size = self.aux_crop_size
+        if size <= 0:
+            return
+        logger = get_root_logger()
+        crops_gan = self.net_d is not None and "l_g_gan" in self.losses
+        cropped = sorted(self._aux_crop_labels)
+        if crops_gan:
+            cropped.append("l_g_gan and the discriminator")
+        verb = "see" if crops_gan or len(cropped) > 1 else "sees"
+        if not crops_gan and len(cropped) > 1:
+            cropped[-2:] = [f"{cropped[-2]} and {cropped[-1]}"]
+        if not cropped:
+            logger.warning(
+                "aux_crop_size is %d but has no effect: there's no GAN loss and none "
+                "of the losses it crops (%s).",
+                size,
+                ", ".join(cls.__name__ for cls in AUX_CROP_LOSSES),
+            )
+            # no window, so no random draws per step
+            self.aux_crop_size = 0
+            return
+
+        gt_size = self.opt.datasets["train"].gt_size
+        if isinstance(gt_size, int):
+            h = w = gt_size
+        elif gt_size is not None:
+            w, h = gt_size  # [width, height]
+        else:
+            h = w = None
+        if h is not None and w is not None and size >= h and size >= w:
+            logger.warning(
+                "aux_crop_size %d has no effect: it isn't smaller than the %dx%d HR "
+                "patch, so every loss sees the whole patch.",
+                size,
+                w,
+                h,
+            )
+            self.aux_crop_size = 0
+            return
+
+        win_h, win_w = (
+            window_hw(size, h, w) if h is not None and w is not None else (size, size)
+        )
+        logger.info(
+            "aux_crop_size %d: %s %s one random %dx%d (width x height) window of the "
+            "HR patch per iteration, the same for every sample in the batch. The other "
+            "losses see the whole patch.",
+            size,
+            ", ".join(cropped),
+            verb,
+            win_w,
+            win_h,
+        )
+        if crops_gan:
+            self._check_d_accepts(win_h, win_w)
+
+    def _check_d_accepts(self, h: int, w: int) -> None:
+        """Run the discriminator once on an h x w input, so a window size it
+        doesn't accept fails at startup, not at the first iteration."""
+        assert self.net_d is not None and self.opt.network_d is not None
+        net_d = self.get_bare_model(self.net_d)
+        was_training = net_d.training
+        x = torch.zeros(1, self._d_in_channels(net_d), h, w, device=self.device)
+        x = x.contiguous(memory_format=self.memory_format)
+        # eval: spectral norm skips its power iteration and batch norm keeps its
+        # running stats, so the check leaves D's state as it was
+        net_d.eval()
+        try:
+            with torch.no_grad():
+                net_d(x)
+        except torch.OutOfMemoryError:
+            raise  # not a sign that D rejects the size
+        except (RuntimeError, AssertionError, ValueError) as e:
+            raise ValueError(
+                f"aux_crop_size {self.aux_crop_size}: the discriminator "
+                f"({self.opt.network_d['type']}) fails on the {w}x{h} (width x "
+                f"height) window: {e}. Choose an aux_crop_size it accepts, or set it "
+                "to 0."
+            ) from e
+        finally:
+            net_d.train(was_training)
+
+    def _d_in_channels(self, net_d: nn.Module) -> int:
+        """The discriminator's input channels: its first conv's, or else 3, since
+        paired training data has 3 channels even with color: y. A first conv that
+        reports 0 (a LazyConv2d before its first forward) takes any count, so it
+        also gets 3."""
+        for module in net_d.modules():
+            if isinstance(module, nn.Conv2d):
+                return module.in_channels if module.in_channels > 0 else 3
+        return 3
 
     def release_cuda_graphs(self) -> None:
         if self.cuda_graph_step is not None:
@@ -913,6 +1033,9 @@ class SRModel(BaseModel):
             lq_rgb, self.opt.input_pixel_format
         )  # lq: input_pixel_format
 
+        # one random window per step for the aux losses and both D terms (aux_crop.py)
+        window = aux_window(self.aux_crop_size, gt)
+
         with torch.autocast(
             device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp
         ):
@@ -950,11 +1073,13 @@ class SRModel(BaseModel):
                     if label == "l_g_gan":
                         assert self.net_d is not None
                         if reuse_fake:
+                            # full size, so the gradient handed back to output in
+                            # the backward below has output's shape
                             d_fake_in = output.detach().requires_grad_(True)
-                            d_fake_pred = self.net_d(d_fake_in)
+                            d_fake_pred = self.net_d(apply_window(d_fake_in, window))
                             fake_g_pred = d_fake_pred
                         else:
-                            fake_g_pred = self.net_d(output)
+                            fake_g_pred = self.net_d(apply_window(output, window))
                         l_g_loss = loss(fake_g_pred, True, is_disc=False)
 
                         if self.adaptive_d:
@@ -984,6 +1109,10 @@ class SRModel(BaseModel):
                                 self.opt.output_pixel_format,
                             )
                         l_g_loss = loss(output, output_ema, target)
+                    elif label in self._aux_crop_labels:
+                        l_g_loss = loss(
+                            apply_window(output, window), apply_window(target, window)
+                        )
                     else:
                         l_g_loss = loss(output, target)
 
@@ -1121,7 +1250,9 @@ class SRModel(BaseModel):
                 # fidelity losses; D must see the pre-ECO real HR to stay
                 # anchored to the true distribution. real_hr is None when
                 # ECO is off, falling back to gt (normal behavior).
-                real_d_pred = self.net_d(real_hr if real_hr is not None else gt)
+                real_d_pred = self.net_d(
+                    apply_window(real_hr if real_hr is not None else gt, window)
+                )
                 l_d_real = cri_gan(real_d_pred, True, is_disc=True)
                 loss_dict["l_d_real"] = l_d_real
                 loss_dict["out_d_real"] = torch.mean(real_d_pred.detach())
@@ -1130,7 +1261,7 @@ class SRModel(BaseModel):
                 fake_d_pred = (
                     d_fake_pred
                     if d_fake_pred is not None
-                    else self.net_d(output.detach())
+                    else self.net_d(apply_window(output.detach(), window))
                 )
                 l_d_fake = cri_gan(fake_d_pred, False, is_disc=True)
                 loss_dict["l_d_fake"] = l_d_fake
@@ -1357,7 +1488,10 @@ class SRModel(BaseModel):
                     self.opt.val.metrics.keys(), 0
                 )
             # initialize the best metric results for each dataset_name (supporting multiple validation datasets)
-            self._initialize_best_metric_results(dataset_name)
+            self._initialize_best_metric_results(
+                dataset_name,
+                val_dataset_identity(dataloader.dataset.opt, len(dataloader.dataset)),
+            )
         # zero self.metric_results
         if self.with_metrics:
             self.metric_results = dict.fromkeys(self.metric_results, 0)

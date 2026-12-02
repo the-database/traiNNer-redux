@@ -108,10 +108,13 @@ class PairedImageDataset(BaseDataset):
 
         image = vipsimfrompath(path)
         limit = self.opt.decoded_cache_mib * 2**20
+        # A .v file is memory-mapped, so a crop reads only its own pixels. Copying
+        # the whole image into the cache would read more on every miss.
         if (
             limit
             and self.opt.phase == "train"
             and self.io_backend_opt["type"] == "disk"
+            and not path.lower().endswith(".v")
         ):
             size = (
                 int(image.width)

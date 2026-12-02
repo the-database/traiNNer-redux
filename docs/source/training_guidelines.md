@@ -10,6 +10,40 @@ For paired disk images, `datasets.train.decoded_cache_mib` retains color-convert
 
 The maintainer tested 2,000 image pairs with a decoded footprint of 1,594 MiB, eight workers and batch 16. With caching off, the loader delivered about 52 batches/s. At 64 MiB per worker it fell to 41.8, and at 256 MiB it delivered 38–44. Budgets of 1,024 and 2,048 MiB reached about 72 batches/s. On a larger shuffled corpus, start with caching off and compare on the real data before reserving the RAM. [Maintainer's cache measurements](https://github.com/the-database/traiNNer-redux/pull/339#pullrequestreview-6012332521)
 
+### Is the data loader the limit?
+
+The performance part of each log line includes `data wait`. This is the share of the logging interval the training loop spent waiting for the next batch, and TensorBoard records it as `performance/data_wait`. Time spent saving checkpoints and validating is left out of the interval that `data wait` is measured against. `it/s` and `samples/s` on the same line still include that time, so an interval with validation in it shows a lower `it/s` than training alone runs at. Near 0% means the GPU sets the pace. A high value means the GPU waits for images, and GPU-side settings such as `use_cuda_graph` or `fused_training` can't help until loading gets faster. If the wait reads 20% or more in three intervals after the first one, with no healthy interval between them, training logs one warning with suggestions. An interval with a save or validation in it often reads low, because the loader refills its queue during the pause, so it takes two such healthy intervals in a row to start the count again.
+
+With multiple GPUs (DDP), only the first GPU's process reports `data wait`. If another process's loader is the slow one, the first process waits for it inside the gradient sync on the GPU instead, so its `data wait` stays low while `it/s` drops.
+
+To make loading faster:
+
+- **Pre-tile large images.** Each sample decodes a whole image to take one crop, so a 2040×1400 image costs far more than the 256×256 crop it provides. `scripts/data_preparation/extract_subimages.py` cuts images into tiles once.
+- **Change the dataset format** (see the next section).
+- **Add loader workers** (`datasets.train.num_worker_per_gpu`) if the CPU has free cores. At startup, training warns if the workers on this machine outnumber its usable CPU cores. With DDP it counts this machine's processes from `LOCAL_WORLD_SIZE`, which `torchrun` sets. Without it, it assumes one machine with no more processes than visible GPUs, which can undercount when each process sees only its own GPU, so the warning may not show.
+
+### Choosing a dataset format
+
+Loose PNG files are the default and are fine when the GPU sets the pace. When decoding limits the loader, libvips `.v` files trade disk space for loading speed.
+
+| | Loose PNG | libvips `.v` files |
+|---|---|---|
+| **Loader time per paired sample, 512px tiles** | 2.2 ms | 0.4 ms |
+| **Loader time per paired sample, 2040×1356 images** | 11 ms | 0.4 ms |
+| **Disk space** | Compressed | Raw pixels: 1.1–2.7× PNG on photos, more on flat art such as anime |
+| **Opens in image viewers** | Yes | No |
+
+The timings are the median of single-threaded `PairedImageDataset` calls on one CPU (Ryzen 9 9950X3D), with a warm page cache and a 256px HR crop at 4x. Other CPUs give different times, but a similar ratio. For comparison, `decoded_cache_mib` large enough to hold the dataset took 0.25 ms per sample on both sizes, at the cost of that RAM in every worker.
+
+**`.v` files.** They hold uncompressed pixels that libvips memory-maps, so reading a crop skips decoding entirely, and a large image costs no more than a small one. All loader workers share one copy in the OS page cache instead of keeping a cache each. Convert each folder with `python scripts/data_preparation/convert_to_vips.py <input folder> <output folder>`, then point `dataroot_gt`/`dataroot_lq` at the new folders. The script applies ICC profiles the same way training does, so the loader gets the same pixels. It keeps subfolders and file names, so HR and LR folders still pair, and it stops with an error if two images would become the same `.v` file (such as `a.png` and `a.jpg`). Files it can't read are skipped and listed at the end. Before converting, consider these trade-offs:
+
+- **Disk space:** a `.v` file is the size of the raw pixels, 3 bytes per pixel for 8-bit RGB and 6 for 16-bit.
+- **Cold disks are unmeasured.** The speed above assumes the files are in the OS page cache or on a fast SSD. On a slow disk with a dataset larger than RAM, reading uncompressed pixels can cost more than decoding a smaller PNG.
+- **Keep the originals.** Common image viewers can't open `.v`, so treat the `.v` folders as a working copy.
+- **Converting again:** the script skips images whose `.v` file already exists, so an interrupted run picks up where it stopped. After the source images change, convert both HR and LR again with `--overwrite`.
+- **No decoded cache:** `decoded_cache_mib` skips `.v` files, since a crop already reads only its own pixels and caching would copy the whole image on every miss. You can set it to 0 for a `.v` dataset.
+- **Where `.v` works:** datasets that scan folders (paired, single and OTF image datasets, and the video datasets) pick up `.v` files. A `meta_info` file lists file names with their extensions, so change them to `.v` (for example `0001.png` to `0001.v`) or the names won't match.
+
 This excerpt shows the settings for the eight-block, 64-feature SPANF3 model in an existing 2x paired-image training config.
 
 ```yaml

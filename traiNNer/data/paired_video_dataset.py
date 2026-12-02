@@ -57,7 +57,7 @@ class PairedVideoDataset(BaseDataset):
             lr_files = sorted(
                 f
                 for f in os.listdir(lq_path)
-                if f.lower().endswith((".png", ".jpg", ".jpeg"))
+                if f.lower().endswith((".png", ".jpg", ".jpeg", ".v"))
             )
 
             if not lr_files:
@@ -66,7 +66,7 @@ class PairedVideoDataset(BaseDataset):
             hr_files = {
                 f
                 for f in os.listdir(gt_path)
-                if f.lower().endswith((".png", ".jpg", ".jpeg"))
+                if f.lower().endswith((".png", ".jpg", ".jpeg", ".v"))
             }
 
             scenes: dict[str, list[str]] = {}

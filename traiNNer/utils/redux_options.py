@@ -27,7 +27,7 @@ class DatasetOptions(StrictStruct):
         int,
         Meta(
             ge=0,
-            description="MiB per data-loader worker for decoded PairedImageDataset images. Random crops and augmentation run on every visit. Zero disables the cache.",
+            description="MiB per data-loader worker for decoded PairedImageDataset images. Random crops and augmentation run on every visit. Zero disables the cache. libvips .v files are never cached, since they are memory-mapped and a crop reads only its own pixels.",
         ),
     ] = 0
 
@@ -263,6 +263,14 @@ class TrainOptions(StrictStruct):
     ] = False
     adaptive_d_ema_decay: float = 0.999
     adaptive_d_threshold: float = 1.02
+    aux_crop_size: Annotated[
+        int,
+        Meta(
+            ge=0,
+            multiple_of=16,
+            description="Experimental. When above 0, the feature losses (perceptualloss, distsloss, adistsloss, contextualloss, perceptualanimeloss, linedistillerloss) and the GAN loss, for both the generator and the discriminator, see one random aux_crop_size x aux_crop_size window of the HR patches per iteration instead of the whole patches. The window is drawn once per batch, so every sample in it uses the same position. Pixel, SSIM and color losses, and aesoploss, still see the whole patch. For light generators, those losses and the discriminator are most of a GAN step, so a smaller window makes the step much cheaper, at the cost of noisier gradients for those terms. Since the window position is uniform, pixels near the patch borders are inside it less often than central ones and get less gradient from those losses. In one test at equal training time (aux_crop_size 128 on a 256 HR patch), image corners came out slightly but measurably worse, and centres slightly better. With adaptive_d, the pauses follow the EMA of l_g_gan computed on the window, which is noisier than on the whole patch. It changes training, so compare quality at equal training time before relying on it. On a patch side no larger than aux_crop_size, the window uses the whole side, so the window can be rectangular. The discriminator must accept the window size: it's checked with one discriminator forward at startup. Must be a multiple of 16, and smaller than the HR patch to have any effect. Only SR models (not the autoencoder model) support it. 0 turns it off.",
+        ),
+    ] = 0
     reuse_d_fake_forward: Annotated[
         bool,
         Meta(
@@ -418,7 +426,12 @@ class ValOptions(StrictStruct):
     metrics_enabled: Annotated[
         bool, Meta(description="Whether to run metrics calculations during validation.")
     ] = False
-    metrics: dict[str, Any] | None = None
+    metrics: Annotated[
+        dict[str, Any] | None,
+        Meta(
+            description="Metrics to calculate during validation, keyed by name. Each validation dataset's best value and iteration for each metric are saved in the training state. On resume, a best value is kept only if the metric's options and the dataset's dataroots and image count are unchanged. Options and dataroots are compared as written. Defaults aren't filled in, so writing out a default (such as `test_y_channel: false`) also starts that metric's best over. Paths aren't normalized, so a trailing slash, backslashes for slashes, a different drive-letter case or a reordered dataroot list also starts that dataset's bests over."
+        ),
+    ] = None
     pbar: bool = True
 
 
