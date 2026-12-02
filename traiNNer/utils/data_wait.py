@@ -148,8 +148,11 @@ def disk_crop(
     # dataset modules import traiNNer.utils, which imports this module
     names = {cls.__name__ for cls in type(dataset).__mro__}
     crop = gt_size or 0
-    # RealESRGANDataset pads its crop by 32 before degrading it
-    if "RealESRGANDataset" in names and isinstance(crop, int):
+    # RealESRGANDataset pads its crop by 32 before degrading it, and
+    # RealESRGANPairedDataset reads each GT through one as well as its paired crop
+    if names & {"RealESRGANDataset", "RealESRGANPairedDataset"} and isinstance(
+        crop, int
+    ):
         crop += 32
     return crop
 

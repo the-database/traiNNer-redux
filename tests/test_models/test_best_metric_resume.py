@@ -2,7 +2,6 @@
 
 import logging
 import sys
-from collections.abc import Iterator
 from os import path as osp
 from pathlib import Path
 from typing import Any
@@ -19,13 +18,11 @@ ROOT = osp.abspath(osp.join(__file__, osp.pardir, osp.pardir, osp.pardir))
 
 
 @pytest.fixture
-def caplog(caplog: LogCaptureFixture) -> Iterator[LogCaptureFixture]:
-    """caplog that also sees the traiNNer logger, which doesn't propagate to the
-    root logger once it's set up, so the result doesn't depend on test order."""
-    logger = get_root_logger()
-    logger.addHandler(caplog.handler)
-    yield caplog
-    logger.removeHandler(caplog.handler)
+def caplog(caplog: LogCaptureFixture, monkeypatch: MonkeyPatch) -> LogCaptureFixture:
+    """caplog that also sees the traiNNer logger. That logger doesn't propagate
+    once it's set up, so without this the result depends on test order."""
+    monkeypatch.setattr(get_root_logger(), "propagate", True)
+    return caplog
 
 
 def _model(
@@ -209,6 +206,30 @@ def test_changed_val_dataset_starts_over(
     assert len(resets) == 2
     assert "best lpips on val over: its dataset changed" in resets[0]
     assert "best psnr on val over: its dataset changed" in resets[1]
+
+
+def test_reset_line_names_every_reason(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    model = _saved_model(tmp_path, monkeypatch)
+    model.save_training_state(1, 4000)
+    # lpips: other options and the other direction; psnr: other options
+    metrics = {
+        "psnr": {"type": "calculate_psnr", "crop_border": 2},
+        "lpips": {"type": "calculate_dists", "better": "higher"},
+    }
+    resumed = _resume(
+        tmp_path, monkeypatch, metrics, "resumed", _load_state(model, 4000)
+    )
+    with caplog.at_level(logging.INFO, logger="traiNNer"):
+        # and the val dataset has other images
+        resumed._initialize_best_metric_results("val", {**VAL, "num_images": 11})  # noqa: SLF001
+    resets = sorted(m for m in caplog.messages if "Starting the best" in m)
+    assert len(resets) == 2
+    assert "lpips on val over: its direction, options and dataset changed" in resets[0]
+    assert "(0.1200 @ 3000 iter)" in resets[0]
+    assert "psnr on val over: its options and dataset changed" in resets[1]
+    assert "(31.5000 @ 2000 iter)" in resets[1]
 
 
 def test_dropped_metric_and_removed_dataset(

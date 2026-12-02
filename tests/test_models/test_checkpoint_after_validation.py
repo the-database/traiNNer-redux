@@ -1,9 +1,7 @@
 """A checkpoint saved on a validation update holds that validation's best metrics."""
 
-import logging
 import signal
 import sys
-from collections.abc import Iterator
 from os import path as osp
 from pathlib import Path
 from typing import Any
@@ -48,13 +46,13 @@ def _config(total_iter: int, save_freq: int) -> dict[str, Any]:
 
 
 @pytest.fixture
-def caplog(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
-    """caplog that also sees the traiNNer logger, which doesn't propagate."""
-    logger = get_root_logger()
-    logger.addHandler(caplog.handler)
-    caplog.handler.setLevel(logging.INFO)
-    yield caplog
-    logger.removeHandler(caplog.handler)
+def caplog(
+    caplog: pytest.LogCaptureFixture, monkeypatch: MonkeyPatch
+) -> pytest.LogCaptureFixture:
+    """caplog that also sees the traiNNer logger. That logger doesn't propagate
+    once it's set up, so without this the result depends on test order."""
+    monkeypatch.setattr(get_root_logger(), "propagate", True)
+    return caplog
 
 
 def _train(tmp_path: Path, monkeypatch: MonkeyPatch, cfg: dict[str, Any]) -> Path:
@@ -167,10 +165,7 @@ def test_ctrl_c_during_a_validation(
         self: BaseModel, dataset: str, metric: str, val: Any, current_iter: int
     ) -> None:
         if current_iter == stop_at:
-            # what Ctrl+C does: call the handler training installed for SIGINT
-            handler = signal.getsignal(signal.SIGINT)
-            assert callable(handler)
-            handler(signal.SIGINT, None)
+            _ctrl_c()
         reported.append((current_iter, float(val)))
         update_best(self, dataset, metric, val, current_iter)
 
@@ -198,7 +193,17 @@ def test_failed_final_rewrite_only_warns(
             raise OSError("disk full")
         save_state(self, epoch, current_iter)
 
+    reported: list[tuple[int, float]] = []
+    update_best = BaseModel._update_best_metric_result  # noqa: SLF001
+
+    def record(
+        self: BaseModel, dataset: str, metric: str, val: Any, current_iter: int
+    ) -> None:
+        reported.append((current_iter, float(val)))
+        update_best(self, dataset, metric, val, current_iter)
+
     monkeypatch.setattr(BaseModel, "save_training_state", save_training_state)
+    monkeypatch.setattr(BaseModel, "_update_best_metric_result", record)
     # finishes without raising
     states = _train(tmp_path, monkeypatch, _config(7, 3))
 
@@ -207,5 +212,92 @@ def test_failed_final_rewrite_only_warns(
         "Couldn't write the best metrics from the final validation into 7.state" in m
         for m in caplog.messages
     )
-    # 7.state is the one written before the final validation, best from 6
-    assert _best(states, 7)[0] == 6
+    # 7.state is the one written before the final validation: the best up to 6
+    assert [it for it, _ in reported] == [2, 4, 6, 7]
+    before_final = max(
+        ((it, v) for it, v in reported if it <= 6), key=lambda r: (r[1], r[0])
+    )
+    assert _best(states, 7) == before_final
+
+
+def _ctrl_c() -> None:
+    """What Ctrl+C does: call the handler training installed for SIGINT."""
+    handler = signal.getsignal(signal.SIGINT)
+    assert callable(handler)
+    handler(signal.SIGINT, None)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="training needs CUDA")
+@pytest.mark.parametrize(
+    ("save_at", "validations", "states_left"),
+    [
+        # 3 saves and doesn't validate
+        (3, [2], [3]),
+        # 6 saves and validates: the validation is skipped
+        (6, [2, 4], [3, 6]),
+    ],
+)
+def test_ctrl_c_during_a_save(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    save_at: int,
+    validations: list[int],
+    states_left: list[int],
+) -> None:
+    save_state = BaseModel.save_training_state
+    reported: list[int] = []
+    update_best = BaseModel._update_best_metric_result  # noqa: SLF001
+
+    def save_training_state(self: BaseModel, epoch: int, current_iter: int) -> None:
+        save_state(self, epoch, current_iter)
+        if current_iter == save_at:
+            _ctrl_c()
+
+    def record(
+        self: BaseModel, dataset: str, metric: str, val: Any, current_iter: int
+    ) -> None:
+        reported.append(current_iter)
+        update_best(self, dataset, metric, val, current_iter)
+
+    monkeypatch.setattr(BaseModel, "save_training_state", save_training_state)
+    monkeypatch.setattr(BaseModel, "_update_best_metric_result", record)
+    states = _train(tmp_path, monkeypatch, _config(7, 3))
+
+    assert "Finishing the current save, then stopping." in caplog.messages
+    assert reported == validations
+    assert sorted(int(p.stem) for p in states.glob("*.state")) == states_left
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="training needs CUDA")
+def test_ctrl_c_once_training_is_finishing(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from traiNNer.models.sr_model import SRModel
+
+    save = SRModel.save
+    reported: list[tuple[int, float]] = []
+    update_best = BaseModel._update_best_metric_result  # noqa: SLF001
+
+    def save_latest(self: SRModel, epoch: int, current_iter: int) -> None:
+        save(self, epoch, current_iter)
+        if current_iter == -1:  # the "latest" weights, written after the loop
+            _ctrl_c()
+
+    def record(
+        self: BaseModel, dataset: str, metric: str, val: Any, current_iter: int
+    ) -> None:
+        reported.append((current_iter, float(val)))
+        update_best(self, dataset, metric, val, current_iter)
+
+    monkeypatch.setattr(SRModel, "save", save_latest)
+    monkeypatch.setattr(BaseModel, "_update_best_metric_result", record)
+    states = _train(tmp_path, monkeypatch, _config(7, 3))
+
+    assert (
+        "Training is already finishing; its last saves and validation will complete."
+        in caplog.messages
+    )
+    # the final validation still runs, and 7.state gets its best
+    assert [it for it, _ in reported] == [2, 4, 6, 7]
+    assert _best(states, 7) == max(reported, key=lambda r: (r[1], r[0]))

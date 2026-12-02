@@ -144,6 +144,7 @@ def test_describe_loader_reads_video_datasets(tmp_path: Path) -> None:
 def test_disk_crop_matches_what_each_dataset_reads() -> None:
     from traiNNer.data.paired_image_dataset import PairedImageDataset
     from traiNNer.data.realesrgan_dataset import RealESRGANDataset
+    from traiNNer.data.realesrgan_paired_dataset import RealESRGANPairedDataset
 
     # instances without __init__: only the type matters
     paired = object.__new__(PairedImageDataset)
@@ -151,6 +152,7 @@ def test_disk_crop_matches_what_each_dataset_reads() -> None:
     assert disk_crop(paired, (128, 96)) == (128, 96)
     assert disk_crop(paired, None) == 0
     assert disk_crop(object.__new__(RealESRGANDataset), 256) == 288
+    assert disk_crop(object.__new__(RealESRGANPairedDataset), 256) == 288
 
 
 def test_describe_loader_looks_inside_realesrgan_paired(tmp_path: Path) -> None:

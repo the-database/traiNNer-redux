@@ -806,8 +806,11 @@ def test_a_failed_rank_keeps_the_dropped_graphs_hparams(
             before_call=before_call,
         )
 
-    failed, failed_votes, _ = run(True, [[20.0, 1.0, 0.0]])
+    # spare votes, so a rank that wrongly keeps timing replays doesn't run out
+    failed, failed_votes, _ = run(True, [[20.0, 1.0, 0.0], [3.0, 1.0, 0.0]] * 2)
     assert (11, "failed") in failed
+    # the stand-in sees the old setting on the accumulating key at call 12
+    assert (12, "disabled") in failed
     ok, _, ok_step = run(None, failed_votes)
     assert _same_calls(failed, ok) == [(10, "all_reduce"), (12, "disabled")]
     assert ok_step.auto_trial is None
