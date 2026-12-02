@@ -22,7 +22,6 @@ def _config(total_iter: int, save_freq: int) -> dict[str, Any]:
     with open(osp.join(ROOT, "options/_templates/train/SPAN/SPAN_fidelity.yml")) as f:
         cfg = yaml.safe_load(f)
     cfg["name"] = "best_at_save"
-    cfg["manual_seed"] = 0
     cfg["use_amp"] = False
     for dataset in cfg["datasets"].values():
         for key in ("dataroot_gt", "dataroot_lq"):
@@ -229,12 +228,14 @@ def _ctrl_c() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="training needs CUDA")
 @pytest.mark.parametrize(
-    ("save_at", "validations", "states_left"),
+    ("save_at", "write", "validations", "states_left"),
     [
         # 3 saves and doesn't validate
-        (3, [2], [3]),
+        (3, 1, [2], [3]),
         # 6 saves and validates: the validation is skipped
-        (6, [2, 4], [3, 6]),
+        (6, 1, [2, 4], [3, 6]),
+        # the rewrite of 6.state after the validation at 6
+        (6, 2, [2, 4, 6], [3, 6]),
     ],
 )
 def test_ctrl_c_during_a_save(
@@ -242,16 +243,19 @@ def test_ctrl_c_during_a_save(
     monkeypatch: MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     save_at: int,
+    write: int,
     validations: list[int],
     states_left: list[int],
 ) -> None:
     save_state = BaseModel.save_training_state
+    writes: list[int] = []
     reported: list[int] = []
     update_best = BaseModel._update_best_metric_result  # noqa: SLF001
 
     def save_training_state(self: BaseModel, epoch: int, current_iter: int) -> None:
         save_state(self, epoch, current_iter)
-        if current_iter == save_at:
+        writes.append(current_iter)
+        if current_iter == save_at and writes.count(save_at) == write:
             _ctrl_c()
 
     def record(
@@ -267,6 +271,8 @@ def test_ctrl_c_during_a_save(
     assert "Finishing the current save, then stopping." in caplog.messages
     assert reported == validations
     assert sorted(int(p.stem) for p in states.glob("*.state")) == states_left
+    # 6.state is written again only when its validation ran
+    assert writes.count(save_at) == write
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="training needs CUDA")

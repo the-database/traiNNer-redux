@@ -436,7 +436,8 @@ def train_pipeline(root_path: str) -> None:
     interrupted = False
 
     # what runs outside an optimizer update, for the Ctrl+C message: "save" or
-    # "validation" during training, "finishing" or "final validation" after it
+    # "validation" during training; after it, "stopping" once a Ctrl+C ended the
+    # loop, otherwise "finishing" or "final validation"
     doing: str | None = None
 
     def request_stop(signum: int, frame: FrameType | None) -> None:
@@ -447,6 +448,8 @@ def train_pipeline(root_path: str) -> None:
                 logger.info(
                     "Finishing the final validation, then saving its best metrics."
                 )
+            elif doing == "stopping":
+                logger.info("Training is already stopping.")
             elif doing == "finishing":
                 logger.info(
                     "Training is already finishing; its last saves and validation "
@@ -568,7 +571,9 @@ def train_pipeline(root_path: str) -> None:
                         doing = None
                     last_saved = update
                 if interrupted or (stop_requested and not opt.dist):
-                    # a Ctrl+C during the save stops here, without validating
+                    # a Ctrl+C that came after this update, during its log line
+                    # or save, also stops here without validating; the update is
+                    # saved above or after the loop
                     interrupted = True
                     break
                 if (
@@ -584,9 +589,13 @@ def train_pipeline(root_path: str) -> None:
                         # N.state and the weights were on disk before this
                         # validation started; write N.state again so it holds
                         # this validation's best.
-                        save(update, state_only=True)
+                        doing = "save"
+                        try:
+                            save(update, state_only=True)
+                        finally:
+                            doing = None
 
-        doing = "finishing"
+        doing = "stopping" if interrupted else "finishing"
         if current_iter != last_saved:
             can_recover = False
             save(current_iter)
