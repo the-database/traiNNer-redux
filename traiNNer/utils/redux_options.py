@@ -27,7 +27,7 @@ class DatasetOptions(StrictStruct):
         int,
         Meta(
             ge=0,
-            description="MiB per data-loader worker for decoded PairedImageDataset images. Random crops and augmentation run on every visit. Zero disables the cache.",
+            description="MiB per data-loader worker for decoded PairedImageDataset images. Random crops and augmentation run on every visit. Zero disables the cache. libvips .v files are never cached, since they are memory-mapped and a crop reads only its own pixels.",
         ),
     ] = 0
 

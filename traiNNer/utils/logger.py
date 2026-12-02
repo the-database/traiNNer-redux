@@ -12,6 +12,11 @@ from rich.logging import RichHandler
 from rich.markup import escape
 from torch.utils.tensorboard.writer import SummaryWriter
 
+from traiNNer.utils.data_wait import (
+    LoaderSetup,
+    StarvationWarning,
+    starvation_message,
+)
 from traiNNer.utils.dist_util import get_dist_info, master_only
 from traiNNer.utils.misc import free_space_gb_str
 from traiNNer.utils.redux_options import ReduxOptions
@@ -76,6 +81,7 @@ class MessageLogger:
         opt: ReduxOptions,
         start_iter: int = 1,
         tb_logger: SummaryWriter | None = None,
+        loader_setup: LoaderSetup | None = None,
     ) -> None:
         assert opt.logger is not None
         assert opt.train is not None
@@ -91,6 +97,14 @@ class MessageLogger:
         self.last_time = time.monotonic()
         self.last_iter = start_iter
         self.logger = get_root_logger()
+        # data loader waiting (see traiNNer/utils/data_wait.py)
+        if loader_setup is None:
+            train_set = opt.datasets.get("train")
+            loader_setup = LoaderSetup(
+                workers=train_set.num_worker_per_gpu if train_set else None
+            )
+        self.loader_setup = loader_setup
+        self.starvation = StarvationWarning()
 
     @master_only
     def __call__(self, log_vars: dict[str, Any]) -> None:
@@ -102,6 +116,8 @@ class MessageLogger:
                 iter (int): Current iteration.
                 lrs (list): List of learning rates.
                 samples_per_update (int): Global effective batch size.
+                data_wait_s (float): Seconds spent waiting for the data loader.
+                paused_s (float): Seconds spent saving and validating.
         """
         # epoch, current iteration, and learning rates
         epoch = log_vars.pop("epoch")
@@ -116,10 +132,22 @@ class MessageLogger:
         if "samples_per_update" in log_vars:
             torch.cuda.current_stream().synchronize()
             now = time.monotonic()
-            rate = (current_iter - self.last_iter) / (now - self.last_time)
+            window = now - self.last_time
+            rate = (current_iter - self.last_iter) / window
             samples_per_sec = rate * log_vars.pop("samples_per_update")
+            data_wait = log_vars.pop("data_wait_s", None)
+            # Saves and validation since the last log: the loader refills its queue
+            # meanwhile, so they're left out of the share's denominator.
+            paused = log_vars.pop("paused_s", 0.0)
+            data_share = (
+                None
+                if data_wait is None
+                else min(data_wait / max(window - paused, 1e-9), 1.0)
+            )
             self.last_time, self.last_iter = now, current_iter
+            warmup = False
             if self.start_time is None:
+                warmup = True
                 self.start_time, self.start_iter = now, current_iter
                 eta_str = "warming up" if current_iter < self.max_iters else "0:00:00"
             else:
@@ -128,7 +156,19 @@ class MessageLogger:
                 )
                 eta_sec = time_sec_avg * (self.max_iters - current_iter)
                 eta_str = str(dt.timedelta(seconds=int(eta_sec)))
-            message += f"[performance: {rate:.3f} it/s, {samples_per_sec:.1f} samples/s] [eta: {eta_str}] "
+            data_str = "" if data_share is None else f", data wait: {data_share:.0%}"
+            message += f"[performance: {rate:.3f} it/s, {samples_per_sec:.1f} samples/s{data_str}] [eta: {eta_str}] "
+            if data_share is not None:
+                if self.tb_logger is not None:
+                    self.tb_logger.add_scalar(
+                        "performance/data_wait", data_share, current_iter
+                    )
+                # the first window includes worker startup and warmup
+                if not warmup and self.starvation.update(data_share, paused > 0):
+                    self.logger.warning(
+                        starvation_message(data_share, self.loader_setup),
+                        extra={"markup": False},
+                    )
 
         # peak VRAM
         message += (
