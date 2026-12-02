@@ -109,6 +109,7 @@ def resnet50(
             state = torch.hub.load_state_dict_from_url(
                 "https://github.com/RF5/danbooru-pretrained/releases/download/v0.1/resnet50-13306192.pth",
                 progress=progress,
+                map_location="cpu",
             )
             old_keys = list(state)
             for old_key in old_keys:
@@ -251,7 +252,8 @@ class PerceptualAnimeLoss(nn.Module):
         self.layer_weights = layer_weights
         self.layer_labels = layer_weights.keys()
         self.verbose_logging = verbose_logging
-        self.resnet50 = ResNet50Extractor(model, list(self.layer_labels)).cuda()
+        # the model moves every loss to its device
+        self.resnet50 = ResNet50Extractor(model, list(self.layer_labels))
 
         if criterion == "l1":
             self.criterion = torch.nn.L1Loss()

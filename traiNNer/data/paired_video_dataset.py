@@ -26,7 +26,7 @@ from traiNNer.utils.zip_util import (
     make_zip_path,
 )
 
-_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg")
+_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".v")
 
 
 def _list_video_files(root: str, is_zip: bool) -> list[str]:

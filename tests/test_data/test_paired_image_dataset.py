@@ -211,6 +211,43 @@ def test_decoded_cache_preserves_random_crops_and_worker_budget() -> None:
     assert worker[0]["lq"].shape == (3, 16, 32)
 
 
+def test_decoded_cache_skips_v_files(tmp_path: Path) -> None:
+    # a .v crop reads only its own pixels; caching would copy the whole image
+    roots = {}
+    for side in ("hr", "lr"):
+        dst = tmp_path / side
+        dst.mkdir()
+        for png in sorted(Path(f"datasets/train/dataset1/{side}").glob("*.png")):
+            img: Any = vipsimfrompath(str(png))
+            img.vipssave(str(dst / f"{png.stem}.v"))
+        roots[side] = [str(dst)]
+    opt = DatasetOptions(
+        name="v",
+        type="PairedImageDataset",
+        dataroot_gt=roots["hr"],
+        dataroot_lq=roots["lr"],
+        scale=4,
+        gt_size=64,
+        phase="train",
+        decoded_cache_mib=256,
+    )
+    dataset = PairedImageDataset(opt)
+    reference = PairedImageDataset(msgspec.structs.replace(opt, decoded_cache_mib=0))
+    previous = random.getstate()
+    try:
+        for seed in range(3):
+            random.seed(seed)
+            expected = reference[0]
+            random.seed(seed)
+            actual = dataset[0]
+            assert "gt" in actual and "gt" in expected
+            torch.testing.assert_close(actual["gt"], expected["gt"], atol=0, rtol=0)
+    finally:
+        random.setstate(previous)
+    assert not dataset._decoded  # noqa: SLF001
+    assert dataset._decoded_bytes == 0  # noqa: SLF001
+
+
 def test_corrupt_cached_image_names_its_file(tmp_path: Path) -> None:
     dataset = PairedImageDataset(
         DatasetOptions(
