@@ -252,7 +252,8 @@ class PerceptualAnimeLoss(nn.Module):
         self.layer_weights = layer_weights
         self.layer_labels = layer_weights.keys()
         self.verbose_logging = verbose_logging
-        self.resnet50 = ResNet50Extractor(model, list(self.layer_labels)).cuda()
+        # the model moves every loss to its device
+        self.resnet50 = ResNet50Extractor(model, list(self.layer_labels))
 
         if criterion == "l1":
             self.criterion = torch.nn.L1Loss()

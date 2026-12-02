@@ -12,8 +12,17 @@ import yaml
 from pytest import LogCaptureFixture, MonkeyPatch
 from traiNNer.models.sr_model import SRModel
 from traiNNer.utils.config import Config
+from traiNNer.utils.logger import get_root_logger
 
 ROOT = osp.abspath(osp.join(__file__, osp.pardir, osp.pardir, osp.pardir))
+
+
+@pytest.fixture
+def caplog(caplog: LogCaptureFixture, monkeypatch: MonkeyPatch) -> LogCaptureFixture:
+    """caplog that also sees the traiNNer logger. That logger doesn't propagate
+    once it's set up, so without this the result depends on test order."""
+    monkeypatch.setattr(get_root_logger(), "propagate", True)
+    return caplog
 
 
 def _model(
@@ -83,7 +92,9 @@ def _saved_model(tmp_path: Path, monkeypatch: MonkeyPatch) -> SRModel:
     return model
 
 
-def test_best_metrics_survive_resume(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+def test_best_metrics_survive_resume(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
     model = _saved_model(tmp_path, monkeypatch)
     # stored as plain floats, not (GPU) tensors
     assert type(model.best_metric_results["val"]["psnr"]["val"]) is float
@@ -105,7 +116,13 @@ def test_best_metrics_survive_resume(tmp_path: Path, monkeypatch: MonkeyPatch) -
         "ssim": {"type": "calculate_ssim", "crop_border": 4},
     }
     resumed = _resume(tmp_path, monkeypatch, resumed_metrics, "resumed", state)
-    resumed._initialize_best_metric_results("val", VAL)  # noqa: SLF001
+    with caplog.at_level(logging.INFO, logger="traiNNer"):
+        resumed._initialize_best_metric_results("val", VAL)  # noqa: SLF001
+    resets = [m for m in caplog.messages if "Starting the best" in m]
+    # the direction change is named as such, and the old value is rounded
+    assert len(resets) == 1
+    assert "best lpips on val over: its direction" in resets[0]
+    assert "(0.1200 @ 3000 iter)" in resets[0]
     best = resumed.best_metric_results["val"]
     # kept: same metric, same direction, same options
     assert _val_iter(best["psnr"]) == {"val": 31.5, "iter": 2000}
@@ -189,6 +206,30 @@ def test_changed_val_dataset_starts_over(
     assert len(resets) == 2
     assert "best lpips on val over: its dataset changed" in resets[0]
     assert "best psnr on val over: its dataset changed" in resets[1]
+
+
+def test_reset_line_names_every_reason(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    model = _saved_model(tmp_path, monkeypatch)
+    model.save_training_state(1, 4000)
+    # lpips: other options and the other direction; psnr: other options
+    metrics = {
+        "psnr": {"type": "calculate_psnr", "crop_border": 2},
+        "lpips": {"type": "calculate_dists", "better": "higher"},
+    }
+    resumed = _resume(
+        tmp_path, monkeypatch, metrics, "resumed", _load_state(model, 4000)
+    )
+    with caplog.at_level(logging.INFO, logger="traiNNer"):
+        # and the val dataset has other images
+        resumed._initialize_best_metric_results("val", {**VAL, "num_images": 11})  # noqa: SLF001
+    resets = sorted(m for m in caplog.messages if "Starting the best" in m)
+    assert len(resets) == 2
+    assert "lpips on val over: its direction, options and dataset changed" in resets[0]
+    assert "(0.1200 @ 3000 iter)" in resets[0]
+    assert "psnr on val over: its options and dataset changed" in resets[1]
+    assert "(31.5000 @ 2000 iter)" in resets[1]
 
 
 def test_dropped_metric_and_removed_dataset(

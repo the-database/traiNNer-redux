@@ -96,6 +96,10 @@ class LoaderSetup:
 
 def _dataset_entries(dataset: Any) -> Sequence[Any]:
     """The dataset's list of samples, in whichever form the dataset keeps it."""
+    # RealESRGANPairedDataset keeps its samples in the PairedImageDataset inside it
+    inner = getattr(dataset, "paired_dataset", None)
+    if inner is not None:
+        return _dataset_entries(inner)
     paths = getattr(dataset, "paths", None)
     if paths:
         return paths
@@ -138,36 +142,29 @@ def _image_paths(dataset: Any, limit: int) -> list[str]:
 
 def disk_crop(
     dataset: Any, gt_size: int | tuple[int, int] | None
-) -> int | tuple[int, int] | None:
-    """The size each training sample reads from one image on disk.
-
-    None when the dataset reads whole images: ``SingleVideoDataset`` takes no crop,
-    so every decoded pixel is used and the tiling hint doesn't apply.
-    """
+) -> int | tuple[int, int]:
+    """The size each training sample reads from one image on disk."""
     # matched by class name (subclasses included) rather than imported: the
     # dataset modules import traiNNer.utils, which imports this module
     names = {cls.__name__ for cls in type(dataset).__mro__}
-    if "SingleVideoDataset" in names:
-        return None
     crop = gt_size or 0
-    # RealESRGANDataset pads its crop by 32 before degrading it
-    if "RealESRGANDataset" in names and isinstance(crop, int):
+    # RealESRGANDataset pads its crop by 32 before degrading it, and
+    # RealESRGANPairedDataset reads each GT through one as well as its paired crop
+    if names & {"RealESRGANDataset", "RealESRGANPairedDataset"} and isinstance(
+        crop, int
+    ):
         crop += 32
     return crop
 
 
-def hr_size_hint(
-    paths: Sequence[str], crop: int | tuple[int, int] | None
-) -> str | None:
+def hr_size_hint(paths: Sequence[str], crop: int | tuple[int, int]) -> str | None:
     """A remedy hint when the training images are much larger than the crop.
 
     ``crop`` is the size read from each image on disk, as an int (square) or
-    (width, height), or None when the dataset reads whole images. Reads only the image headers. Each sample decodes a whole image
+    (width, height). Reads only the image headers. Each sample decodes a whole image
     to take one crop, so a large image-to-crop ratio makes decoding the loader's
     main cost. Never raises: files libvips can't read are left out.
     """
-    if crop is None:
-        return None
     try:
         import pyvips
 
@@ -201,7 +198,7 @@ def hr_size_hint(
 
 def describe_loader(
     dataset: Any,
-    crop: int | tuple[int, int] | None,
+    crop: int | tuple[int, int],
     workers: int | None,
     decoded_cache_mib: int | None,
     limit: int = 16,

@@ -285,7 +285,7 @@ class BaseModel:
             changed = [
                 reason
                 for reason, same in (
-                    ("better", saved.get("better") == better),
+                    ("direction", saved.get("better") == better),
                     ("options", saved.get("options") == options),
                     ("dataset", saved.get("dataset") == dataset),
                 )
@@ -294,11 +294,13 @@ class BaseModel:
             if changed:
                 get_root_logger().info(
                     "Starting the best %s on %s over: its %s changed since the "
-                    "saved best (%s @ %s iter).",
+                    "saved best (%.4f @ %s iter).",
                     metric,
                     dataset_name,
-                    " and ".join(changed),
-                    saved.get("val"),
+                    ", ".join(changed[:-1]) + " and " + changed[-1]
+                    if len(changed) > 1
+                    else changed[0],
+                    float(saved["val"]),
                     saved.get("iter"),
                 )
             else:

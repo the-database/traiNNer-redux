@@ -127,9 +127,8 @@ def test_describe_loader_reads_video_datasets(tmp_path: Path) -> None:
     hint = describe_loader(paired, 128, 4, None).size_hint
     assert hint is not None
     assert "1024x768" in hint
-    # SingleVideoDataset: scene -> frame paths, read whole (no crop), so no hint
+    # SingleVideoDataset: scene -> frame paths
     single = SimpleNamespace(frames={"s": big})
-    assert describe_loader(single, None, 4, None).size_hint is None
     assert describe_loader(single, 128, 4, None).size_hint is not None
     # converted frames are recognised as .v
     v_clips = []
@@ -145,7 +144,7 @@ def test_describe_loader_reads_video_datasets(tmp_path: Path) -> None:
 def test_disk_crop_matches_what_each_dataset_reads() -> None:
     from traiNNer.data.paired_image_dataset import PairedImageDataset
     from traiNNer.data.realesrgan_dataset import RealESRGANDataset
-    from traiNNer.data.single_video_dataset import SingleVideoDataset
+    from traiNNer.data.realesrgan_paired_dataset import RealESRGANPairedDataset
 
     # instances without __init__: only the type matters
     paired = object.__new__(PairedImageDataset)
@@ -153,8 +152,26 @@ def test_disk_crop_matches_what_each_dataset_reads() -> None:
     assert disk_crop(paired, (128, 96)) == (128, 96)
     assert disk_crop(paired, None) == 0
     assert disk_crop(object.__new__(RealESRGANDataset), 256) == 288
-    # SingleVideoDataset uses whole LR frames, so there's no crop to compare with
-    assert disk_crop(object.__new__(SingleVideoDataset), 128) is None
+    assert disk_crop(object.__new__(RealESRGANPairedDataset), 256) == 288
+
+
+def test_describe_loader_looks_inside_realesrgan_paired(tmp_path: Path) -> None:
+    # RealESRGANPairedDataset keeps its paths in its inner PairedImageDataset
+    big = [{"gt_path": str(_png(tmp_path / f"b{i}.png", 1024, 1024))} for i in range(3)]
+    wrapper = SimpleNamespace(
+        paired_dataset=SimpleNamespace(paths=big), otf_dataset=SimpleNamespace()
+    )
+    hint = describe_loader(wrapper, 128, 4, 256).size_hint
+    assert hint is not None
+    assert "1024x1024" in hint
+    # once converted, it's recognised as .v and not told to convert again
+    v_paths = []
+    for i, entry in enumerate(big):
+        img: Any = vipsimfrompath(entry["gt_path"])
+        img.vipssave(str(tmp_path / f"b{i}.v"))
+        v_paths.append({"gt_path": str(tmp_path / f"b{i}.v")})
+    wrapper.paired_dataset.paths = v_paths
+    assert describe_loader(wrapper, 128, 4, 256).vips
 
 
 def test_describe_loader_sizes_only_the_decoded_images(tmp_path: Path) -> None:

@@ -776,3 +776,68 @@ def test_every_key_is_timed_the_same_number_of_times(
     assert sorted(timed) == sorted(
         [(done, key) for done in (False, True) for key in (False, True)] * 3
     )
+
+
+def test_a_failed_rank_keeps_the_dropped_graphs_hparams(
+    fake_cuda: tuple[list[float], _Cuda], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At accum 2, an optimizer setting changes after the accumulating key was
+    recorded and before the applying key's recording fails. The other rank's
+    accumulating graph holds the old setting, so it drops its graphs at the next
+    accumulating call. This rank's stand-in for that key must hold the old setting
+    too, not the one in effect when the recording failed."""
+    clock, _ = fake_cuda
+
+    def run(fail_key: Any, other_rank: list[list[float]]) -> Any:
+        hparams = [[(0.9,)]]
+
+        def before_call(i: int, step: _FakeStep) -> None:
+            if i == 0:
+                monkeypatch.setattr(step, "_hparams", lambda: hparams[0])
+            if i == 11:  # the applying key is recorded (or fails) at call 11
+                hparams[0] = [(0.5,)]
+
+        return _rank(
+            monkeypatch,
+            clock,
+            other_rank,
+            accum=2,
+            fail_key=fail_key,
+            before_call=before_call,
+        )
+
+    # spare votes, so a rank that wrongly keeps timing replays doesn't run out
+    failed, failed_votes, _ = run(True, [[20.0, 1.0, 0.0], [3.0, 1.0, 0.0]] * 2)
+    assert (11, "failed") in failed
+    # the stand-in sees the old setting on the accumulating key at call 12
+    assert (12, "disabled") in failed
+    ok, _, ok_step = run(None, failed_votes)
+    assert _same_calls(failed, ok) == [(10, "all_reduce"), (12, "disabled")]
+    assert ok_step.auto_trial is None
+
+
+def test_an_accumulating_key_fails_after_the_triton_rewarmup(
+    fake_cuda: tuple[list[float], _Cuda], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At accum 3, recording the first accumulating key fails after the graph-only
+    setup made every key warm up again, while the applying key is still warming
+    up. The stand-in has to count that key's warmup calls the way a healthy rank
+    does, or the two ranks all_reduce at different calls."""
+    clock, _ = fake_cuda
+
+    def run(fail_key: Any, other_rank: list[list[float]]) -> Any:
+        return _rank(
+            monkeypatch,
+            clock,
+            other_rank,
+            accum=3,
+            fail_key=fail_key,
+            on_graph=lambda: True,
+            on_eager=lambda: None,
+        )
+
+    failed, failed_votes, _ = run(False, [[30.0, 1.0, 0.0], [3.0, 1.0, 0.0]])
+    assert failed_votes[1] == [0.0, 0.0, 1.0]
+    ok, _, ok_step = run(None, failed_votes)
+    _same_calls(failed, ok)
+    assert not ok_step.enabled

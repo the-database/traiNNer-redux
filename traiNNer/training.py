@@ -392,6 +392,9 @@ def train_pipeline(root_path: str) -> None:
             train_loader.dataset,
             disk_crop(train_loader.dataset, train_dataset_opt.gt_size),
             train_dataset_opt.num_worker_per_gpu,
+            # RealESRGANPairedDataset isn't included: its inner PairedImageDataset
+            # uses the cache, but each sample also reads the GT again through its
+            # uncached RealESRGANDataset, so the cache can't remove the decoding
             train_dataset_opt.decoded_cache_mib
             if isinstance(train_loader.dataset, PairedImageDataset)
             else None,
@@ -432,11 +435,35 @@ def train_pipeline(root_path: str) -> None:
     stop_requested = False
     interrupted = False
 
+    # what runs outside an optimizer update, for the Ctrl+C message: "save" or
+    # "validation" during training; after it, "stopping" once a Ctrl+C ended the
+    # loop, otherwise "finishing" or "final validation"
+    doing: str | None = None
+
     def request_stop(signum: int, frame: FrameType | None) -> None:
         nonlocal stop_requested
         if not stop_requested:
             stop_requested = True
-            if opt.dist:
+            if doing == "final validation":
+                logger.info(
+                    "Finishing the final validation, then saving its best metrics."
+                )
+            elif doing == "stopping":
+                logger.info("Training is already stopping.")
+            elif doing == "finishing":
+                logger.info(
+                    "Training is already finishing; its last saves and validation "
+                    "will complete."
+                )
+            elif doing == "validation" and (
+                not opt.dist or current_iter == total_iters
+            ):
+                logger.info(
+                    "Finishing the current validation, then saving and stopping."
+                )
+            elif doing == "save" and not opt.dist:
+                logger.info("Finishing the current save, then stopping.")
+            elif opt.dist:
                 logger.info("Stopping together at the next log or checkpoint boundary.")
             else:
                 logger.info("Finishing the current optimizer update before saving.")
@@ -456,18 +483,24 @@ def train_pipeline(root_path: str) -> None:
                 f"A checkpoint write failed on another rank at update {step}."
             )
 
-    def validate(step: int) -> None:
+    def validate(step: int, what: str = "validation") -> None:
+        nonlocal doing
         if opt.val is not None:
-            # one metric network build per validation pass, shared by all val datasets
-            with metric_net_cache():
-                for val_loader in val_loaders:
-                    model.validation(
-                        val_loader,
-                        step,
-                        tb_logger,
-                        opt.val.save_img,
-                        len(val_loaders) > 1,
-                    )
+            before, doing = doing, what
+            try:
+                # one metric network build per validation pass, shared by all val
+                # datasets
+                with metric_net_cache():
+                    for val_loader in val_loaders:
+                        model.validation(
+                            val_loader,
+                            step,
+                            tb_logger,
+                            opt.val.save_img,
+                            len(val_loaders) > 1,
+                        )
+            finally:
+                doing = before
 
     previous_handler = signal.signal(signal.SIGINT, request_stop)
     logger.info("Start training from epoch: %d, iter: %d.", epoch, current_iter)
@@ -530,10 +563,18 @@ def train_pipeline(root_path: str) -> None:
                         free_space_gb_str(),
                     )
                     can_recover = False
-                    with paused:
-                        save(update)
+                    doing = "save"
+                    try:
+                        with paused:
+                            save(update)
+                    finally:
+                        doing = None
                     last_saved = update
-                if interrupted:
+                if interrupted or (stop_requested and not opt.dist):
+                    # a Ctrl+C that came after this update, during its log line
+                    # or save, also stops here without validating; the update is
+                    # saved above or after the loop
+                    interrupted = True
                     break
                 if (
                     val_loaders
@@ -548,18 +589,33 @@ def train_pipeline(root_path: str) -> None:
                         # N.state and the weights were on disk before this
                         # validation started; write N.state again so it holds
                         # this validation's best.
-                        save(update, state_only=True)
+                        doing = "save"
+                        try:
+                            save(update, state_only=True)
+                        finally:
+                            doing = None
 
+        doing = "stopping" if interrupted else "finishing"
         if current_iter != last_saved:
             can_recover = False
             save(current_iter)
         if not interrupted:
             save(-1)
             if val_loaders and last_validated != current_iter:
-                validate(current_iter)
+                validate(current_iter, "final validation")
                 # the last state is already on disk; write it again with this
-                # validation's best
-                save(current_iter, state_only=True)
+                # validation's best. If that fails, the finished run and its
+                # checkpoint are still fine; only this best is missing from it.
+                try:
+                    save(current_iter, state_only=True)
+                except (OSError, RuntimeError):
+                    logger.warning(
+                        "Couldn't write the best metrics from the final validation "
+                        "into %d.state. The weights and the rest of that state were "
+                        "already saved.",
+                        current_iter,
+                        exc_info=True,
+                    )
     except Exception:
         if can_recover and not opt.dist:
             try:
