@@ -339,7 +339,7 @@
 
 ### filename_tmpl
 
-  Filename template to use for LR images. Commonly used values might be `{}x2` or `{}x4`, which should be used if the LR dataset filename is in the format filename.png while the LR dataset filename is in the format `filename_x2.png` or `filename_x4.png`. This is common on some research datasets such as DIV2K or DF2K.
+  Filename template to use for LR images. Commonly used values might be `{}x2` or `{}x4`, which should be used if the HR dataset filename is in the format `filename.png` while the LR dataset filename is in the format `filenamex2.png` or `filenamex4.png`. This is common on some research datasets such as DIV2K or DF2K. With a template other than `{}`, HR files with no matching LR file are skipped with one warning, unless none pair or a wrapper folder is the likely cause, which raises an error. Sidecar files such as Thumbs.db, readme.txt or a caption next to each image are left out on both sides.
 
   Type: str
 
