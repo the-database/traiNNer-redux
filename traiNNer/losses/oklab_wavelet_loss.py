@@ -80,8 +80,12 @@ class OklabWaveletLoss(nn.Module):
         self.halo_margin = halo_margin
         self.eps = eps
         self._sqrt_eps = math.sqrt(eps)
-        self.cbrt_eps = 1e-6
-        self._cbrt_eps_shift = self.cbrt_eps ** (1.0 / 3.0)
+        # C^1 linear toe below cbrt_thresh (analogous to CIELAB's 0.008856 toe)
+        # caps the cube-root derivative at ~33.3 instead of spiking to >3000 on
+        # near-black pixels.
+        self.cbrt_thresh = 1e-3
+        self._cbrt_slope = (1.0 / 3.0) * (self.cbrt_thresh ** (-2.0 / 3.0))
+        self._cbrt_offset = (2.0 / 3.0) * (self.cbrt_thresh ** (1.0 / 3.0))
         self.verbose_logging = verbose_logging
 
         # Björn Ottosson sRGB (linear) -> LMS and LMS^(1/3) -> Oklab matrices.
@@ -135,10 +139,13 @@ class OklabWaveletLoss(nn.Module):
             torch.pow((x.clamp_min(0.04045) + 0.055) / 1.055, 2.4),
         )
         lms = torch.einsum("ij,bjhw->bihw", self.rgb_to_lms, lin)
-        # Smooth shifted cube-root: C^inf for lms >= 0 and exact 0 at lms == 0.
-        lms_c = (
-            torch.pow(lms.clamp_min(0.0) + self.cbrt_eps, 1.0 / 3.0)
-            - self._cbrt_eps_shift
+        # C^1 smooth cube-root with linear toe below cbrt_thresh: exact Oklab
+        # above threshold and bounded slope on dark/black pixels.
+        lms_pos = lms.clamp_min(0.0)
+        lms_c = torch.where(
+            lms_pos > self.cbrt_thresh,
+            torch.pow(lms_pos.clamp_min(self.cbrt_thresh), 1.0 / 3.0),
+            self._cbrt_slope * lms_pos + self._cbrt_offset,
         )
         return torch.einsum("ij,bjhw->bihw", self.lms_to_oklab, lms_c)
 
