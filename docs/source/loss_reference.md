@@ -96,6 +96,21 @@ use_input_norm: true
 clip_min: 0
 loss_weight: 1.0
 ```
+## fdlloss
+
+
+```yaml
+type: fdlloss
+backbone: convnext_tiny
+layer_weights: ~
+num_proj: 256
+patch_size: 1
+phase_weight: 1.0
+spatial_weight: 0.0
+seed: 42
+verbose_logging: false
+loss_weight: 1.0
+```
 ## ffloss
 
 
@@ -292,6 +307,20 @@ loss_weight: 1.0
 
 ```yaml
 type: sobeledgeloss
+loss_weight: 1.0
+```
+## spatiotemporalloss
+
+
+```yaml
+type: spatiotemporalloss
+velocity_weight: 1.0
+accel_weight: 1.0
+fft_weight: 0.25
+hf_energy_weight: 0.5
+hf_kernel_size: 7
+eps: 1e-12
+verbose_logging: false
 loss_weight: 1.0
 ```
 ## structuretextureloss

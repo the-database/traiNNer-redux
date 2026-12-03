@@ -321,6 +321,11 @@
   Number of frames per clip in `PairedVideoDataset`. Must match the `clip_size` option for video generator networks such as `tscunet`.
 
   Type: int
+### temporal_window
+
+  Number of consecutive center HR frames returned per training sample by `PairedVideoDataset` (default 1). Set to 3 or more when training with temporal losses such as `spatiotemporalloss`; the dataset loads `clip_size + temporal_window - 1` LR frames and `temporal_window` HR frames with identical crop and augmentation.
+
+  Type: int
 ### dataroot_gt
 
   Path to the HR (high res) images in your training dataset. Specify one or multiple folders, separated by commas.
