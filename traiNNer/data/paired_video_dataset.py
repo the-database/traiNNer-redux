@@ -77,7 +77,8 @@ class PairedVideoDataset(BaseDataset):
                 f"temporal_window must be >= 1, got {self.temporal_window}"
             )
         self.gt_size = opt.gt_size
-        self.clips: list[tuple[list[str], list[str]]] = []  # (lr_paths, hr_paths)
+        self.clips: list[tuple[list[str], str]] = []  # (lr_paths, hr_middle_path)
+        self.clip_hr_paths: list[list[str]] = []  # all temporal_window HR paths
         self.frames: dict[str, list[tuple[str, str | None]]] = {}
         self.index_mapping: list[tuple[str, int]] = []
 
@@ -161,7 +162,10 @@ class PairedVideoDataset(BaseDataset):
                             _join_video_path(gt_path, hr_rel_to_raw[rel], gt_is_zip)
                             for rel in hr_rels
                         ]
-                        self.clips.append((lr_paths, hr_paths))
+                        self.clips.append(
+                            (lr_paths, hr_paths[self.temporal_window // 2])
+                        )
+                        self.clip_hr_paths.append(hr_paths)
 
                         self.index_mapping.append((full_scene_key, start_idx))
 
@@ -196,7 +200,8 @@ class PairedVideoDataset(BaseDataset):
                 self.io_backend_opt.pop("type"), **self.io_backend_opt
             )
 
-        lr_paths, hr_paths = self.clips[idx]
+        lr_paths, _ = self.clips[idx]
+        hr_paths = self.clip_hr_paths[idx]
         half_clip = self.clip_size // 2
         total_lr_frames = len(lr_paths)
 
