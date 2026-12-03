@@ -1045,6 +1045,7 @@ class SRModel(BaseModel):
         )
         d_fake_in: Tensor | None = None
         d_fake_pred: Tensor | None = None
+        d_real_pred: Tensor | None = None
         l_g_gan_term: Tensor | None = None
 
         # optimize net_d
@@ -1156,15 +1157,20 @@ class SRModel(BaseModel):
                             else:
                                 fake_g_pred = self.net_d(apply_window(output, window))
                             if getattr(loss, "is_relativistic", False):
-                                with torch.no_grad():
-                                    real_g_pred = self.net_d(
-                                        apply_window(
-                                            real_hr
-                                            if real_hr is not None
-                                            else gt_spatial,
-                                            window,
-                                        )
-                                    )
+                                real_in = apply_window(
+                                    real_hr if real_hr is not None else gt_spatial,
+                                    window,
+                                )
+                                if reuse_fake:
+                                    # Reuse this real forward for D's update too
+                                    # (net_d params already have requires_grad=True,
+                                    # and ref is detached for G's loss).
+                                    real_pred: Tensor = self.net_d(real_in)
+                                    d_real_pred = real_pred
+                                    real_g_pred = real_pred.detach()
+                                else:
+                                    with torch.no_grad():
+                                        real_g_pred = self.net_d(real_in)
                                 l_g_loss = loss(
                                     fake_g_pred,
                                     True,
@@ -1348,8 +1354,14 @@ class SRModel(BaseModel):
                 # fidelity losses; D must see the pre-ECO real HR to stay
                 # anchored to the true distribution. real_hr is None when
                 # ECO is off, falling back to gt (normal behavior).
-                real_d_pred = self.net_d(
-                    apply_window(real_hr if real_hr is not None else gt_spatial, window)
+                real_d_pred = (
+                    d_real_pred
+                    if d_real_pred is not None
+                    else self.net_d(
+                        apply_window(
+                            real_hr if real_hr is not None else gt_spatial, window
+                        )
+                    )
                 )
                 # fake: the same values and D weights as the generator's GAN loss saw,
                 # since optimizer_d hasn't stepped since then

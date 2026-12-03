@@ -628,3 +628,72 @@ class TestRpGANLoss:
             [fake, fake * 0.5], True, is_disc=False, ref=[real.detach(), real.detach()]
         )
         assert torch.isfinite(out_ms)
+
+    @pytest.mark.parametrize("reuse_fake", [True, False])
+    def test_srmodel_rpgan_step_and_real_forward_reuse(self, reuse_fake: bool) -> None:
+        torch.manual_seed(0)
+        opt = ReduxOptions(
+            name=f"rpgan_reuse_{reuse_fake}",
+            scale=1,
+            num_gpu=0,
+            is_train=True,
+            use_amp=False,
+            use_channels_last=False,
+            path=PathOptions(),
+            datasets={
+                "train": DatasetOptions(
+                    name="train",
+                    type="PairedImageDataset",
+                    scale=1,
+                    gt_size=32,
+                    accum_iter=1,
+                )
+            },
+            network_g={
+                "type": "span_s",
+                "num_in_ch": 3,
+                "num_out_ch": 3,
+                "feature_channels": 16,
+            },
+            network_d={"type": "unetdiscriminatorsn", "num_in_ch": 3, "num_feat": 16},
+            train=TrainOptions(
+                total_iter=10,
+                reuse_d_fake_forward=reuse_fake,
+                optim_g={"type": "AdamW", "lr": 1e-4},
+                optim_d={"type": "AdamW", "lr": 1e-4},
+                losses=[
+                    {"type": "oklabwaveletloss", "loss_weight": 0.75},
+                    {"type": "ganloss", "gan_type": "rpgan", "loss_weight": 0.1},
+                ],
+            ),
+        )
+        model = SRModel(opt)
+        assert model.net_d is not None
+        d_calls = 0
+        orig_forward = model.net_d.forward
+
+        def counting_forward(x: torch.Tensor) -> torch.Tensor:
+            nonlocal d_calls
+            d_calls += 1
+            return orig_forward(x)
+
+        model.net_d.forward = counting_forward  # type: ignore[method-assign]
+        batch: DataFeed = {
+            "lq": torch.rand(2, 3, 32, 32),
+            "gt": torch.rand(2, 3, 32, 32),
+            "lq_path": "dummy_lr.png",
+            "gt_path": "dummy_hr.png",
+        }
+        model.feed_data(batch)
+        model.optimize_parameters(
+            current_iter=1, current_accum_iter=1, apply_gradient=True
+        )
+        log = model.get_current_log()
+        assert all(
+            bool(torch.isfinite(v).all())
+            if isinstance(v, torch.Tensor)
+            else torch.isfinite(torch.tensor(v)).item()
+            for v in log.values()
+        )
+        # reuse_d_fake_forward reuses BOTH fake and real D forwards (2 calls vs 4)
+        assert d_calls == (2 if reuse_fake else 4)
