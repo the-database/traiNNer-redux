@@ -12,6 +12,7 @@ from traiNNer.losses import build_loss
 from traiNNer.losses.convnext_perceptual_loss import ConvNeXtPerceptualLoss
 from traiNNer.losses.fdl_loss import FDLLoss
 from traiNNer.losses.oklab_wavelet_loss import OklabWaveletLoss
+from traiNNer.losses.resnet_perceptual_loss import ResNetPerceptualLoss
 from traiNNer.losses.spatio_temporal_loss import SpatioTemporalLoss
 from traiNNer.models.sr_model import SRModel
 from traiNNer.utils.redux_options import (
@@ -224,6 +225,65 @@ class TestConvNeXtPerceptualLoss:
         v1 = feat_loss(p, g)
         v2 = feat_loss(torch.cat([p, p], dim=0), torch.cat([g, g], dim=0))
         assert isinstance(v1, torch.Tensor) and isinstance(v2, torch.Tensor)
+        torch.testing.assert_close(v1, v2, atol=1e-5, rtol=1e-5)
+
+
+class TestResNetPerceptualLoss:
+    def test_registry_build_zero_on_black_and_validation(self) -> None:
+        loss_fn = build_loss(
+            {"type": "resnetperceptualloss", "loss_weight": 0.1, "backbone": "resnet34"}
+        )
+        assert isinstance(loss_fn, ResNetPerceptualLoss)
+
+        black = torch.zeros(1, 3, 64, 64, requires_grad=True)
+        val = loss_fn(black, black.detach())
+        assert isinstance(val, torch.Tensor) and val.item() <= 1e-6
+        val.backward()
+        assert black.grad is not None and torch.isfinite(black.grad).all()
+
+        with pytest.raises(ValueError, match="Unknown ResNet tap"):
+            ResNetPerceptualLoss(loss_weight=0.1, layer_weights={"typo": 1.0})
+        with pytest.raises(ValueError, match="must be >= 0"):
+            ResNetPerceptualLoss(loss_weight=0.1, feature_weight=-0.5)
+
+    def test_eval_mode_bf16_channels_last_odd_hw_and_batch_invariance(self) -> None:
+        torch.manual_seed(0)
+        loss_fn = ResNetPerceptualLoss(
+            loss_weight=1.0,
+            backbone="resnet34",
+            dists_weight=0.2,
+            wavelet_weight=1.0,
+            verbose_logging=True,
+        )
+        loss_fn.train(True)
+        assert not loss_fn.extractor.training
+
+        pred = torch.rand(1, 3, 19, 23, requires_grad=True)
+        gt = torch.rand(1, 3, 19, 23)
+        out = loss_fn(pred, gt)
+        assert isinstance(out, dict)
+        assert "conv1" in out and "wavelet_hf" in out
+        total = sum(out.values(), pred.new_zeros(()))
+        assert total.item() > 0
+        total.backward()
+        assert pred.grad is not None and torch.isfinite(pred.grad).all()
+
+        loss_scalar = ResNetPerceptualLoss(loss_weight=1.0, backbone="resnet34").to(
+            memory_format=torch.channels_last
+        )
+        p = torch.rand(1, 3, 32, 32).to(memory_format=torch.channels_last)
+        g = torch.rand(1, 3, 32, 32).to(memory_format=torch.channels_last)
+        v1 = loss_scalar(p, g)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            v_amp = loss_scalar(p, g)
+        v2 = loss_scalar(torch.cat([p, p], dim=0), torch.cat([g, g], dim=0))
+        assert (
+            isinstance(v1, torch.Tensor)
+            and isinstance(v_amp, torch.Tensor)
+            and isinstance(v2, torch.Tensor)
+        )
+        assert v_amp.dtype == torch.float32
+        torch.testing.assert_close(v_amp, v1, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(v1, v2, atol=1e-5, rtol=1e-5)
 
 

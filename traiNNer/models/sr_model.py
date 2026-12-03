@@ -37,6 +37,7 @@ from traiNNer.losses.fdl_loss import FDLLoss
 from traiNNer.losses.line_distiller_loss import LineDistillerLoss
 from traiNNer.losses.perceptual_anime_loss import PerceptualAnimeLoss
 from traiNNer.losses.perceptual_loss import PerceptualLoss
+from traiNNer.losses.resnet_perceptual_loss import ResNetPerceptualLoss
 from traiNNer.metrics import calculate_metric
 from traiNNer.models.base_model import BaseModel, val_dataset_identity
 from traiNNer.utils import get_root_logger, imwrite, tensor2img
@@ -66,6 +67,7 @@ COMPILED_BY_DEFAULT = (PerceptualLoss, HSLuvLoss)
 AUX_CROP_LOSSES = (
     PerceptualLoss,
     ConvNeXtPerceptualLoss,
+    ResNetPerceptualLoss,
     FDLLoss,
     DISTSLoss,
     ADISTSLoss,
