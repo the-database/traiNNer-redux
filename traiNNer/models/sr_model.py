@@ -31,6 +31,7 @@ from traiNNer.losses import build_loss
 from traiNNer.losses.adists_loss import ADISTSLoss
 from traiNNer.losses.basic_loss import HSLuvLoss
 from traiNNer.losses.contextual_loss import ContextualLoss
+from traiNNer.losses.convnext_perceptual_loss import ConvNeXtPerceptualLoss
 from traiNNer.losses.dists_loss import DISTSLoss
 from traiNNer.losses.fdl_loss import FDLLoss
 from traiNNer.losses.line_distiller_loss import LineDistillerLoss
@@ -64,6 +65,7 @@ COMPILED_BY_DEFAULT = (PerceptualLoss, HSLuvLoss)
 # isn't one: its autoencoder needs sides divisible by the scale (32 isn't by 3).
 AUX_CROP_LOSSES = (
     PerceptualLoss,
+    ConvNeXtPerceptualLoss,
     FDLLoss,
     DISTSLoss,
     ADISTSLoss,

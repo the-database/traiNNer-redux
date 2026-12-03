@@ -4,6 +4,7 @@ import pytest
 import torch
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
 from traiNNer.losses import build_loss
+from traiNNer.losses.convnext_perceptual_loss import ConvNeXtPerceptualLoss
 from traiNNer.losses.fdl_loss import FDLLoss
 from traiNNer.losses.spatio_temporal_loss import SpatioTemporalLoss
 from traiNNer.models.sr_model import SRModel
@@ -140,6 +141,47 @@ class TestFDLLoss:
         assert isinstance(loss_shifted, torch.Tensor)
         assert isinstance(loss_blurred, torch.Tensor)
         assert loss_shifted.item() < loss_blurred.item() * 0.5
+
+
+class TestConvNeXtPerceptualLoss:
+    def test_registry_build_and_zero_on_identical_black(self) -> None:
+        loss_fn = build_loss({"type": "convnextperceptualloss", "loss_weight": 1.0})
+        assert isinstance(loss_fn, ConvNeXtPerceptualLoss)
+
+        black = torch.zeros(1, 3, 64, 64, requires_grad=True)
+        val = loss_fn(black, black.detach())
+        assert isinstance(val, torch.Tensor)
+        assert val.item() <= 1e-6
+        val.backward()
+        assert black.grad is not None
+        assert torch.isfinite(black.grad).all()
+
+    def test_gradients_small_input_batch_invariance_and_verbose(self) -> None:
+        torch.manual_seed(0)
+        loss_fn = ConvNeXtPerceptualLoss(loss_weight=1.0, verbose_logging=True)
+        pred = torch.rand(1, 3, 16, 16, requires_grad=True)
+        gt = torch.rand(1, 3, 16, 16)
+        out = loss_fn(pred, gt)
+        assert isinstance(out, dict)
+        assert "stem" in out and "wavelet_hf" in out
+        total = sum(out.values(), pred.new_zeros(()))
+        assert total.item() > 0
+        total.backward()
+        assert pred.grad is not None
+        assert torch.isfinite(pred.grad).all()
+        assert pred.grad.abs().sum().item() > 0
+
+        # Batch-size invariance and deterministic eval mode after .train(True)
+        loss_scalar = ConvNeXtPerceptualLoss(loss_weight=1.0)
+        loss_scalar.train(True)
+        assert not loss_scalar.extractor.training
+        p = torch.rand(1, 3, 32, 32)
+        g = torch.rand(1, 3, 32, 32)
+        v1 = loss_scalar(p, g)
+        v2 = loss_scalar(torch.cat([p, p], dim=0), torch.cat([g, g], dim=0))
+        assert isinstance(v1, torch.Tensor)
+        assert isinstance(v2, torch.Tensor)
+        torch.testing.assert_close(v1, v2, atol=1e-5, rtol=1e-5)
 
 
 class TestSpatioTemporalLoss:

@@ -77,6 +77,20 @@ calc_type: regular
 z_norm: false
 loss_weight: 1.0
 ```
+## convnextperceptualloss
+
+
+```yaml
+type: convnextperceptualloss
+backbone: convnext_tiny
+layer_weights: ~
+dense_stem: true
+dists_weight: 1.0
+cosine_weight: 1.0
+wavelet_weight: 2.0
+verbose_logging: false
+loss_weight: 1.0
+```
 ## cosimloss
 
 
