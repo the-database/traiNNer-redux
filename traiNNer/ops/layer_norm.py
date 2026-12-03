@@ -252,3 +252,15 @@ def use_triton_layer_norm(net: nn.Module) -> int:
             m.__class__ = TritonLayerNorm
             n += 1
     return n
+
+
+def use_torch_layer_norm(net: nn.Module) -> int:
+    """Undo use_triton_layer_norm: switch TritonLayerNorm back to nn.LayerNorm, for
+    training that continues without a CUDA graph. Returns how many were switched."""
+    n = 0
+    for m in net.modules():
+        module: nn.Module = m  # not narrowed to TritonLayerNorm by the check below
+        if type(m) is TritonLayerNorm:
+            module.__class__ = nn.LayerNorm
+            n += 1
+    return n

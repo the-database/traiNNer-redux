@@ -89,9 +89,9 @@
   Type: bool
 ### use_cuda_graph
 
-  Record the training step (forward, backward and optimizer step) as a CUDA graph after a few warmup iterations, then replay it every iteration. This removes most of the per-kernel launch overhead, which is often the bottleneck for small archs or small batches, and unlike use_compile it only takes seconds on startup and leaves no cache. It uses somewhat more VRAM, and the speedup shrinks as the batch grows, so leave it off when VRAM limits the batch or crop size. Requires a fused optimizer (Adam or AdamW) and fixed training patch sizes. On several GPUs it needs distributed training (torchrun), and the recorded step averages the gradients itself instead of DistributedDataParallel. If the step can't be recorded, training continues without it and the reason is logged.
+  Record the training step (forward, backward and optimizer step) as a CUDA graph after a few warmup iterations, then replay it every iteration. This removes most of the per-kernel launch overhead, which is often the bottleneck for small archs or small batches, and unlike use_compile it only takes seconds on startup and leaves no cache. It uses somewhat more VRAM, and the speedup shrinks as the batch grows, so leave it off when VRAM limits the batch or crop size. With auto, training times eager steps and then replays at startup (on the GPU, without pausing training, comparing medians of 10 steps, until two such windows in a row agree within 3% so the GPU has reached its full clock, or for at most 6 windows, which the log then says) and keeps the graph only if replay is at least 5% faster per update; the choice and both times are logged. The trial runs again on every start or resume, so the choice can differ between runs. Requires a fused optimizer (Adam or AdamW) and fixed training patch sizes. On several GPUs it needs distributed training (torchrun), and the recorded step averages the gradients itself instead of DistributedDataParallel, which stays so when auto keeps eager, so on several GPUs auto can be slower than false. If the step can't be recorded, training continues without it and the reason is logged (with auto under torchrun, a failure on any GPU means every GPU continues without it).
 
-  Type: bool
+  Type: bool, Literal
 ### compile_losses
 
   Compile the perceptual and HSLuv losses with torch.compile even when use_compile is off. This fuses their elementwise work without making their gradients less accurate: on a SPAN GAN template the perceptual loss goes from 43 to 19 ms and HSLuv from 11 to 3 ms. The first run compiles for about 45 seconds and adds about 70 MB to the compile cache. These losses don't change, so later runs with the same batch and patch size reuse it, even after changing the arch.
@@ -267,7 +267,7 @@
 
 ### decoded_cache_mib
 
-  MiB per data-loader worker for decoded PairedImageDataset images. Random crops and augmentation run on every visit. Zero disables the cache.
+  MiB per data-loader worker for decoded PairedImageDataset images. Random crops and augmentation run on every visit. Zero disables the cache. libvips .v files are never cached, since they are memory-mapped and a crop reads only its own pixels.
 
   Type: int
 ### num_worker_per_gpu
@@ -328,12 +328,12 @@
   Type: int
 ### dataroot_gt
 
-  Path to the HR (high res) images in your training dataset. Specify one or multiple folders, separated by commas.
+  Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.)
 
   Type: str, list
 ### dataroot_lq
 
-  Path to the LR (low res) images in your training dataset. Specify one or multiple folders, separated by commas.
+  Path to the LR (low res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.)
 
   Type: str, list
 ### lq_resize_mode
@@ -344,7 +344,7 @@
 
 ### filename_tmpl
 
-  Filename template to use for LR images. Commonly used values might be `{}x2` or `{}x4`, which should be used if the LR dataset filename is in the format filename.png while the LR dataset filename is in the format `filename_x2.png` or `filename_x4.png`. This is common on some research datasets such as DIV2K or DF2K.
+  Filename template to use for LR images. Commonly used values might be `{}x2` or `{}x4`, which should be used if the HR dataset filename is in the format `filename.png` while the LR dataset filename is in the format `filenamex2.png` or `filenamex4.png`. This is common on some research datasets such as DIV2K or DF2K. With a template other than `{}`, HR files with no matching LR file are skipped with one warning, unless none pair or a wrapper folder is the likely cause, which raises an error. Sidecar files such as Thumbs.db, readme.txt or a caption next to each image are left out on both sides.
 
   Type: str
 
@@ -432,6 +432,11 @@
   Type: bool
 
 
+### aux_crop_size
+
+  Experimental. When above 0, the feature losses (perceptualloss, distsloss, adistsloss, contextualloss, perceptualanimeloss, linedistillerloss) and the GAN loss, for both the generator and the discriminator, see one random aux_crop_size x aux_crop_size window of the HR patches per iteration instead of the whole patches. The window is drawn once per batch, so every sample in it uses the same position. Pixel, SSIM and color losses, and aesoploss, still see the whole patch. For light generators, those losses and the discriminator are most of a GAN step, so a smaller window makes the step much cheaper, at the cost of noisier gradients for those terms. Since the window position is uniform, pixels near the patch borders are inside it less often than central ones and get less gradient from those losses. In one test at equal training time (aux_crop_size 128 on a 256 HR patch), image corners came out slightly but measurably worse, and centres slightly better. With adaptive_d, the pauses follow the EMA of l_g_gan computed on the window, which is noisier than on the whole patch. It changes training, so compare quality at equal training time before relying on it. On a patch side no larger than aux_crop_size, the window uses the whole side, so the window can be rectangular. The discriminator must accept the window size: it's checked with one discriminator forward at startup. Must be a multiple of 16, and smaller than the HR patch to have any effect. Only SR models (not the autoencoder model) support it. 0 turns it off.
+
+  Type: int
 ### reuse_d_fake_forward
 
   Whether the discriminator's update reuses the discriminator forward on the generator output from the generator's GAN loss, instead of running it again. Saves one of the three discriminator forwards per iteration: about 6-8% faster on light generators, but peak VRAM rises by about 3-10%, because the discriminator's graph on the generator output is kept through the generator's backward and step. The generator's gradients are the same. The discriminator's differ only because its spectral norm runs one power iteration fewer per iteration (and a discriminator with batch norm or dropout sees one forward fewer). That difference is small for dunet, but for discriminators using the older spectral norm (patchgandiscriminatorsn, multiscalepatchgandiscriminatorsn, metagan2, metagan3) the first iterations of a run from scratch differ noticeably until the power iteration warms up. Has no effect without a GAN loss and both optimizers.
@@ -575,7 +580,11 @@
   Whether to run metrics calculations during validation.
 
   Type: bool
+### metrics
 
+  Metrics to calculate during validation, keyed by name. Each validation dataset's best value and iteration for each metric are saved in the training state. On resume, a best value is kept only if the metric's options and the dataset's dataroots and image count are unchanged. Options and dataroots are compared as written. Defaults aren't filled in, so writing out a default (such as `test_y_channel: false`) also starts that metric's best over. Paths aren't normalized, so a trailing slash, backslashes for slashes, a different drive-letter case or a reordered dataroot list also starts that dataset's bests over.
+
+  Type: dict
 
 ## Logging options (`logger`)
 

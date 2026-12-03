@@ -28,6 +28,12 @@ class TrainingState(TypedDict):
     scaler_d: NotRequired[StateDict]
     scaler_ae: NotRequired[StateDict]
     ema_step: NotRequired[Tensor]
+    # {dataset: {metric: {"better": "higher" | "lower", "options": dict,
+    #                     "dataset": dict, "val": float, "iter": int}}}
+    # "options" is the metric's config without "better", and "dataset" holds the val
+    # dataset's dataroots and image count; a resume keeps an entry only if all three
+    # still match.
+    best_metric_results: NotRequired[dict[str, dict[str, dict[str, Any]]]]
 
 
 class DataLoaderArgs(TypedDict):

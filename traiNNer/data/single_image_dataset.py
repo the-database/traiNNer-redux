@@ -3,8 +3,8 @@ from os import path as osp
 from torch import Tensor
 
 from traiNNer.data.base_dataset import BaseDataset
-from traiNNer.data.data_util import paths_from_lmdb
-from traiNNer.utils import FileClient, img2tensor, rgb2ycbcr, scandir
+from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb
+from traiNNer.utils import FileClient, img2tensor, rgb2ycbcr
 from traiNNer.utils.img_util import img2rgb, normalize_, vipsimfrompath
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
@@ -57,9 +57,7 @@ class SingleImageDataset(BaseDataset):
         else:
             self.paths = []
             for folder in self.lq_folder:
-                self.paths.extend(
-                    sorted(scandir(folder, recursive=True, full_path=True))
-                )
+                self.paths.extend(paths_from_folder(folder))
 
     def __getitem__(self, index: int) -> DataFeed:
         if self.file_client is None:

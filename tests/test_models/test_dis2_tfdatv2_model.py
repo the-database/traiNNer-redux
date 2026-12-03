@@ -263,6 +263,7 @@ class _FakeGraphStep:
     def __init__(self) -> None:
         self.keys: list[Hashable] = []
         self.resets = 0
+        self.enabled = True
 
     def __call__(
         self, key: Hashable, inputs: dict[str, torch.Tensor], fn: Callable[..., Any]
