@@ -184,6 +184,10 @@ class ConvNeXtPerceptualLoss(nn.Module):
         verbose_logging: bool = False,
     ) -> None:
         super().__init__()
+        if dists_weight < 0 or cosine_weight < 0 or wavelet_weight < 0:
+            raise ValueError(
+                "dists_weight, cosine_weight, and wavelet_weight must be >= 0"
+            )
         self.loss_weight = loss_weight
         self.backbone_name = backbone
         self.dense_stem = dense_stem
@@ -199,6 +203,12 @@ class ConvNeXtPerceptualLoss(nn.Module):
         )
         if not weights:
             raise ValueError("layer_weights must specify at least one tap.")
+        unknown = [t for t in weights if t not in CONVNEXT_TAP_ORDER]
+        if unknown:
+            raise ValueError(
+                f"Unknown ConvNeXt tap(s) in layer_weights: {unknown}. "
+                f"Supported taps: {list(CONVNEXT_TAP_ORDER)}"
+            )
         self.layer_weights = weights
         self.tap_names = [t for t in CONVNEXT_TAP_ORDER if t in weights]
         self.extractor = DenseConvNeXtExtractor(

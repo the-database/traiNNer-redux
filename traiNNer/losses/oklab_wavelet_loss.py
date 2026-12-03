@@ -72,6 +72,14 @@ class OklabWaveletLoss(nn.Module):
             )
         if eps <= 0:
             raise ValueError(f"eps must be > 0, got {eps}")
+        if (
+            pixel_weight < 0
+            or base_weight < 0
+            or detail_weight < 0
+            or chroma_weight < 0
+            or halo_weight < 0
+        ):
+            raise ValueError("OklabWaveletLoss component weights must be >= 0")
 
         self.loss_weight = loss_weight
         self.levels = levels
@@ -176,6 +184,11 @@ class OklabWaveletLoss(nn.Module):
         return (over + under).mean()
 
     def forward(self, pred: Tensor, gt: Tensor) -> Tensor | dict[str, Tensor]:
+        if pred.shape[1] != 3 or gt.shape[1] != 3:
+            raise ValueError(
+                f"OklabWaveletLoss expects 3-channel RGB tensors, got "
+                f"pred={tuple(pred.shape)} and gt={tuple(gt.shape)}"
+            )
         with torch.autocast(pred.device.type, enabled=False):
             pred_lab = self._srgb_to_oklab(pred.float())
             with torch.no_grad():
@@ -195,25 +208,27 @@ class OklabWaveletLoss(nn.Module):
                     total = total + l_pix
 
             # Multi-level à-trous undecimated Haar SWT on the linear residual.
-            ll = diff_lab
-            detail_sum = pred_lab.new_zeros(())
-            for lvl in range(self.levels):
-                ll, hf = self._swt_step(ll, dilation=1 << lvl)
-                detail_sum = detail_sum + self._charbonnier(hf)
+            if self.detail_weight > 0 or self.base_weight > 0:
+                ll = diff_lab
+                detail_sum = pred_lab.new_zeros(())
+                for lvl in range(self.levels):
+                    ll, hf = self._swt_step(ll, dilation=1 << lvl)
+                    if self.detail_weight > 0:
+                        detail_sum = detail_sum + self._charbonnier(hf)
 
-            if self.detail_weight > 0:
-                l_detail = self.detail_weight * (detail_sum / self.levels)
-                if self.verbose_logging:
-                    losses["detail"] = l_detail
-                else:
-                    total = total + l_detail
+                if self.detail_weight > 0:
+                    l_detail = self.detail_weight * (detail_sum / self.levels)
+                    if self.verbose_logging:
+                        losses["detail"] = l_detail
+                    else:
+                        total = total + l_detail
 
-            if self.base_weight > 0:
-                l_base = self.base_weight * self._charbonnier(ll)
-                if self.verbose_logging:
-                    losses["base"] = l_base
-                else:
-                    total = total + l_base
+                if self.base_weight > 0:
+                    l_base = self.base_weight * self._charbonnier(ll)
+                    if self.verbose_logging:
+                        losses["base"] = l_base
+                    else:
+                        total = total + l_base
 
             if self.halo_weight > 0:
                 l_halo = self.halo_weight * self._halo_penalty(

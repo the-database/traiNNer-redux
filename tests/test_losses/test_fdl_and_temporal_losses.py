@@ -697,3 +697,41 @@ class TestRpGANLoss:
         )
         # reuse_d_fake_forward reuses BOTH fake and real D forwards (2 calls vs 4)
         assert d_calls == (2 if reuse_fake else 4)
+
+
+class TestLossValidationEdgeCases:
+    def test_convnext_rejects_unknown_tap_and_negative_weights(self) -> None:
+        from traiNNer.losses.convnext_perceptual_loss import ConvNeXtPerceptualLoss
+
+        with pytest.raises(ValueError, match="Unknown ConvNeXt tap"):
+            ConvNeXtPerceptualLoss(
+                loss_weight=0.01, layer_weights={"stage0": 1.0, "typo": 0.5}
+            )
+        with pytest.raises(ValueError, match="must be >= 0"):
+            ConvNeXtPerceptualLoss(loss_weight=0.01, dists_weight=-0.1)
+
+    def test_oklab_validation_and_zero_swt_skip(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from traiNNer.losses.oklab_wavelet_loss import OklabWaveletLoss
+
+        with pytest.raises(ValueError, match="must be >= 0"):
+            OklabWaveletLoss(loss_weight=1.0, pixel_weight=-0.5)
+
+        loss_fn = OklabWaveletLoss(
+            loss_weight=1.0, pixel_weight=1.0, base_weight=0.0, detail_weight=0.0
+        )
+        with pytest.raises(ValueError, match="3-channel RGB"):
+            loss_fn(torch.rand(1, 1, 16, 16), torch.rand(1, 1, 16, 16))
+
+        swt_called = False
+
+        def fail_swt(*args: Any, **kwargs: Any) -> Any:
+            nonlocal swt_called
+            swt_called = True
+            raise AssertionError("_swt_step should be skipped when detail/base are 0")
+
+        monkeypatch.setattr(loss_fn, "_swt_step", fail_swt)
+        out = loss_fn(torch.rand(1, 3, 16, 16), torch.rand(1, 3, 16, 16))
+        assert isinstance(out, torch.Tensor) and torch.isfinite(out)
+        assert not swt_called
