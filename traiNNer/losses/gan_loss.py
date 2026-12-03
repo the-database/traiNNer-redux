@@ -21,6 +21,10 @@ class GANLoss(nn.Module):
         loss_weight (float): Loss weight. Default: 1.0.
             Note that loss_weight is only for generators; and it is always 1.0
             for discriminators.
+        drift_weight (float): Zero-centering logit drift penalty applied to
+            discriminator outputs for ``rpgan`` (prevents shift-invariant
+            relativistic logits from drifting into FP16 precision loss).
+            Default: 0.001.
     """
 
     def __init__(
@@ -29,6 +33,7 @@ class GANLoss(nn.Module):
         gan_type: str = "vanilla",
         real_label_val: float = 1.0,
         fake_label_val: float = 0.0,
+        drift_weight: float = 0.001,
     ) -> None:
         super().__init__()
         self.gan_type = gan_type
@@ -36,6 +41,7 @@ class GANLoss(nn.Module):
         self.loss_weight = loss_weight
         self.real_label_val = real_label_val
         self.fake_label_val = fake_label_val
+        self.drift_weight = drift_weight
 
         if self.gan_type == "vanilla":
             self.loss = nn.BCEWithLogitsLoss()
@@ -120,14 +126,18 @@ class GANLoss(nn.Module):
             Tensor: GAN loss value.
         """
         if self.gan_type == "rpgan":
+            input_f = input.float()
             if ref is not None:
-                # Relativistic pairing (R3GAN):
+                # Relativistic pairing (R3GAN) computed in FP32:
                 # target_is_real=True (G fake-vs-real or D real-vs-fake): softplus(-(input - ref))
                 # target_is_real=False (D fake-vs-real): softplus(-(ref - input))
-                rel = (input - ref) if target_is_real else (ref - input)
+                ref_f = ref.float()
+                rel = (input_f - ref_f) if target_is_real else (ref_f - input_f)
                 loss = F.softplus(-rel).mean()
             else:
-                loss = self._wgan_softplus_loss(input, target_is_real)
+                loss = self._wgan_softplus_loss(input_f, target_is_real)
+            if is_disc and self.drift_weight > 0:
+                loss = loss + self.drift_weight * input_f.square().mean()
         elif self.gan_type == "hinge":
             if is_disc:  # for discriminators in hinge-gan
                 input = -input if target_is_real else input
@@ -155,8 +165,11 @@ class MultiScaleGANLoss(GANLoss):
         gan_type: str = "vanilla",
         real_label_val: float = 1.0,
         fake_label_val: float = 0.0,
+        drift_weight: float = 0.001,
     ) -> None:
-        super().__init__(loss_weight, gan_type, real_label_val, fake_label_val)
+        super().__init__(
+            loss_weight, gan_type, real_label_val, fake_label_val, drift_weight
+        )
 
     def forward(
         self,

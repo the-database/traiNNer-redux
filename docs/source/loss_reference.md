@@ -161,6 +161,7 @@ type: ganloss
 gan_type: vanilla
 real_label_val: 1.0
 fake_label_val: 0.0
+drift_weight: 0.001
 loss_weight: 1.0
 ```
 ## gradientvarianceloss
@@ -259,6 +260,7 @@ type: multiscaleganloss
 gan_type: vanilla
 real_label_val: 1.0
 fake_label_val: 0.0
+drift_weight: 0.001
 loss_weight: 1.0
 ```
 ## nccloss

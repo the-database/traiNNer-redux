@@ -594,3 +594,37 @@ class TestTemporalVideoPipeline:
             else torch.isfinite(torch.tensor(v)).item()
             for v in log.values()
         )
+
+
+class TestRpGANLoss:
+    def test_rpgan_relativistic_and_drift_penalty(self) -> None:
+        from traiNNer.losses.gan_loss import GANLoss, MultiScaleGANLoss
+
+        loss_fn = GANLoss(loss_weight=0.1, gan_type="rpgan", drift_weight=0.001)
+        assert loss_fn.is_relativistic
+
+        real = torch.tensor([[2.0, 2.0]], requires_grad=True)
+        fake = torch.tensor([[1.0, 1.0]], requires_grad=True)
+
+        # Generator loss is shift-invariant (no drift term on is_disc=False)
+        lg_base = loss_fn(fake, True, is_disc=False, ref=real.detach())
+        lg_shifted = loss_fn(
+            fake - 50.0, True, is_disc=False, ref=(real - 50.0).detach()
+        )
+        assert torch.allclose(lg_base, lg_shifted, atol=1e-5)
+
+        # Discriminator loss adds zero-centering drift penalty when logits drift
+        ld_near_zero = loss_fn(real, True, is_disc=True, ref=fake.detach())
+        ld_drifted = loss_fn(
+            real - 50.0, True, is_disc=True, ref=(fake - 50.0).detach()
+        )
+        assert ld_drifted > ld_near_zero + 1.0
+
+        # MultiScaleGANLoss supports list inputs + list refs
+        ms_loss = MultiScaleGANLoss(
+            loss_weight=0.1, gan_type="rpgan", drift_weight=0.001
+        )
+        out_ms = ms_loss(
+            [fake, fake * 0.5], True, is_disc=False, ref=[real.detach(), real.detach()]
+        )
+        assert torch.isfinite(out_ms)
