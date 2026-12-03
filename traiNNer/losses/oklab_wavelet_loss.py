@@ -30,6 +30,8 @@ class OklabWaveletLoss(nn.Module):
         loss_weight: Overall weight of the loss.
         levels: Number of undecimated à-trous Haar wavelet scales (dilations
             ``2**0 .. 2**(levels-1)``). Default: 3.
+        pixel_weight: Weight of direct full-resolution Oklab Charbonnier fidelity
+            term (anchors PSNR/SSIM across the full patch). Default: 0.5.
         base_weight: Weight of the coarsest ``LL`` Oklab reconstruction term.
             Default: 1.0.
         detail_weight: Weight of the multi-scale ``(LH, HL, HH)`` edge/texture
@@ -51,6 +53,7 @@ class OklabWaveletLoss(nn.Module):
         self,
         loss_weight: float,
         levels: int = 3,
+        pixel_weight: float = 0.5,
         base_weight: float = 1.0,
         detail_weight: float = 1.5,
         chroma_weight: float = 2.0,
@@ -72,6 +75,7 @@ class OklabWaveletLoss(nn.Module):
 
         self.loss_weight = loss_weight
         self.levels = levels
+        self.pixel_weight = pixel_weight
         self.base_weight = base_weight
         self.detail_weight = detail_weight
         self.chroma_weight = chroma_weight
@@ -182,6 +186,13 @@ class OklabWaveletLoss(nn.Module):
 
             losses: dict[str, Tensor] = {}
             total = pred_lab.new_zeros(())
+
+            if self.pixel_weight > 0:
+                l_pix = self.pixel_weight * self._charbonnier(diff_lab)
+                if self.verbose_logging:
+                    losses["pixel"] = l_pix
+                else:
+                    total = total + l_pix
 
             # Multi-level à-trous undecimated Haar SWT on the linear residual.
             ll = diff_lab

@@ -1155,7 +1155,24 @@ class SRModel(BaseModel):
                                 fake_g_pred = d_fake_pred
                             else:
                                 fake_g_pred = self.net_d(apply_window(output, window))
-                            l_g_loss = loss(fake_g_pred, True, is_disc=False)
+                            if getattr(loss, "is_relativistic", False):
+                                with torch.no_grad():
+                                    real_g_pred = self.net_d(
+                                        apply_window(
+                                            real_hr
+                                            if real_hr is not None
+                                            else gt_spatial,
+                                            window,
+                                        )
+                                    )
+                                l_g_loss = loss(
+                                    fake_g_pred,
+                                    True,
+                                    is_disc=False,
+                                    ref=real_g_pred,
+                                )
+                            else:
+                                l_g_loss = loss(fake_g_pred, True, is_disc=False)
 
                             if self.adaptive_d:
                                 l_g_gan_ema = (
@@ -1334,9 +1351,6 @@ class SRModel(BaseModel):
                 real_d_pred = self.net_d(
                     apply_window(real_hr if real_hr is not None else gt_spatial, window)
                 )
-                l_d_real = cri_gan(real_d_pred, True, is_disc=True)
-                loss_dict["l_d_real"] = l_d_real
-                loss_dict["out_d_real"] = torch.mean(real_d_pred.detach())
                 # fake: the same values and D weights as the generator's GAN loss saw,
                 # since optimizer_d hasn't stepped since then
                 fake_d_pred = (
@@ -1344,7 +1358,18 @@ class SRModel(BaseModel):
                     if d_fake_pred is not None
                     else self.net_d(apply_window(output.detach(), window))
                 )
-                l_d_fake = cri_gan(fake_d_pred, False, is_disc=True)
+                if getattr(cri_gan, "is_relativistic", False):
+                    l_d_real = cri_gan(
+                        real_d_pred, True, is_disc=True, ref=fake_d_pred.detach()
+                    )
+                    l_d_fake = cri_gan(
+                        fake_d_pred, False, is_disc=True, ref=real_d_pred.detach()
+                    )
+                else:
+                    l_d_real = cri_gan(real_d_pred, True, is_disc=True)
+                    l_d_fake = cri_gan(fake_d_pred, False, is_disc=True)
+                loss_dict["l_d_real"] = l_d_real
+                loss_dict["out_d_real"] = torch.mean(real_d_pred.detach())
                 loss_dict["l_d_fake"] = l_d_fake
                 loss_dict["out_d_fake"] = torch.mean(fake_d_pred.detach())
 

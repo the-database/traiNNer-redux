@@ -205,7 +205,7 @@ class TestOklabWaveletLoss:
         gt = torch.rand(1, 3, 19, 23)
         out = loss_fn(pred, gt)
         assert isinstance(out, dict)
-        assert set(out.keys()) == {"detail", "base", "halo"}
+        assert set(out.keys()) == {"pixel", "detail", "base", "halo"}
         total = sum(out.values(), pred.new_zeros(()))
         assert total.item() > 0
         total.backward()
@@ -234,6 +234,7 @@ class TestOklabWaveletLoss:
 
         halo_only = OklabWaveletLoss(
             loss_weight=1.0,
+            pixel_weight=0.0,
             base_weight=0.0,
             detail_weight=0.0,
             halo_weight=1.0,
@@ -245,6 +246,22 @@ class TestOklabWaveletLoss:
         assert isinstance(l_halo, torch.Tensor)
         assert l_shift.item() <= 1e-6
         assert l_halo.item() > 1e-3
+
+    def test_rpgan_loss_and_srmodel_step(self) -> None:
+        from traiNNer.losses.gan_loss import GANLoss
+
+        loss_fn = GANLoss(loss_weight=0.1, gan_type="rpgan")
+        assert loss_fn.is_relativistic is True
+        real = torch.tensor([[1.0, 2.0]], requires_grad=True)
+        fake = torch.tensor([[0.5, 0.5]], requires_grad=True)
+        # D real-vs-fake: softplus(-(real - fake))
+        l_d_r = loss_fn(real, True, is_disc=True, ref=fake.detach())
+        l_d_f = loss_fn(fake, False, is_disc=True, ref=real.detach())
+        l_g = loss_fn(fake, True, is_disc=False, ref=real.detach())
+        assert l_d_r.item() < l_g.item()  # real > fake -> smaller D loss, larger G loss
+        (l_d_r + l_d_f + l_g).backward()
+        assert real.grad is not None and fake.grad is not None
+        assert torch.isfinite(real.grad).all() and torch.isfinite(fake.grad).all()
 
 
 class TestSpatioTemporalLoss:

@@ -274,6 +274,7 @@ loss_weight: 1.0
 ```yaml
 type: oklabwaveletloss
 levels: 3
+pixel_weight: 0.5
 base_weight: 1.0
 detail_weight: 1.5
 chroma_weight: 2.0
