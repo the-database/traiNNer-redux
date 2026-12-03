@@ -6,6 +6,7 @@ from traiNNer.data.paired_video_dataset import PairedVideoDataset
 from traiNNer.losses import build_loss
 from traiNNer.losses.convnext_perceptual_loss import ConvNeXtPerceptualLoss
 from traiNNer.losses.fdl_loss import FDLLoss
+from traiNNer.losses.oklab_wavelet_loss import OklabWaveletLoss
 from traiNNer.losses.spatio_temporal_loss import SpatioTemporalLoss
 from traiNNer.models.sr_model import SRModel
 from traiNNer.utils.redux_options import (
@@ -182,6 +183,68 @@ class TestConvNeXtPerceptualLoss:
         assert isinstance(v1, torch.Tensor)
         assert isinstance(v2, torch.Tensor)
         torch.testing.assert_close(v1, v2, atol=1e-5, rtol=1e-5)
+
+
+class TestOklabWaveletLoss:
+    def test_registry_build_and_zero_on_identical_black(self) -> None:
+        loss_fn = build_loss({"type": "oklabwaveletloss", "loss_weight": 1.0})
+        assert isinstance(loss_fn, OklabWaveletLoss)
+
+        black = torch.zeros(1, 3, 32, 32, requires_grad=True)
+        val = loss_fn(black, black.detach())
+        assert isinstance(val, torch.Tensor)
+        assert val.item() <= 1e-6
+        val.backward()
+        assert black.grad is not None
+        assert torch.isfinite(black.grad).all()
+
+    def test_gradients_odd_hw_batch_invariance_and_verbose(self) -> None:
+        torch.manual_seed(0)
+        loss_fn = OklabWaveletLoss(loss_weight=1.0, verbose_logging=True)
+        pred = torch.rand(1, 3, 19, 23, requires_grad=True)
+        gt = torch.rand(1, 3, 19, 23)
+        out = loss_fn(pred, gt)
+        assert isinstance(out, dict)
+        assert set(out.keys()) == {"detail", "base", "halo"}
+        total = sum(out.values(), pred.new_zeros(()))
+        assert total.item() > 0
+        total.backward()
+        assert pred.grad is not None
+        assert torch.isfinite(pred.grad).all()
+        assert pred.grad.abs().sum().item() > 0
+
+        loss_scalar = OklabWaveletLoss(loss_weight=1.0)
+        p = torch.rand(1, 3, 32, 32)
+        g = torch.rand(1, 3, 32, 32)
+        v1 = loss_scalar(p, g)
+        v2 = loss_scalar(torch.cat([p, p], dim=0), torch.cat([g, g], dim=0))
+        assert isinstance(v1, torch.Tensor)
+        assert isinstance(v2, torch.Tensor)
+        torch.testing.assert_close(v1, v2, atol=1e-6, rtol=1e-6)
+
+    def test_halo_penalty_fires_only_on_overshoot_not_1px_edge_shift(self) -> None:
+        gt = torch.zeros(1, 3, 32, 32)
+        gt[:, :, :, 16:] = 0.8
+        # 1px shifted step edge stays inside the 3x3 local [min, max] envelope.
+        shifted = torch.zeros_like(gt)
+        shifted[:, :, :, 17:] = 0.8
+        # Ringing halo overshoots above 0.8 next to the edge.
+        haloed = gt.clone()
+        haloed[:, :, :, 16:18] = 0.95
+
+        halo_only = OklabWaveletLoss(
+            loss_weight=1.0,
+            base_weight=0.0,
+            detail_weight=0.0,
+            halo_weight=1.0,
+            halo_margin=0.005,
+        )
+        l_shift = halo_only(shifted, gt)
+        l_halo = halo_only(haloed, gt)
+        assert isinstance(l_shift, torch.Tensor)
+        assert isinstance(l_halo, torch.Tensor)
+        assert l_shift.item() <= 1e-6
+        assert l_halo.item() > 1e-3
 
 
 class TestSpatioTemporalLoss:

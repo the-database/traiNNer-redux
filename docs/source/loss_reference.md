@@ -268,6 +268,22 @@ loss_weight: 1.0
 type: nccloss
 loss_weight: 1.0
 ```
+## oklabwaveletloss
+
+
+```yaml
+type: oklabwaveletloss
+levels: 3
+base_weight: 1.0
+detail_weight: 1.5
+chroma_weight: 2.0
+halo_weight: 0.5
+halo_kernel_size: 3
+halo_margin: 0.005
+eps: 1e-12
+verbose_logging: false
+loss_weight: 1.0
+```
 ## psnrloss
 
 
