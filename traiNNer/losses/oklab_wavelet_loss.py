@@ -70,6 +70,8 @@ class OklabWaveletLoss(nn.Module):
             raise ValueError(
                 f"halo_kernel_size must be a positive odd integer, got {halo_kernel_size}"
             )
+        if halo_margin < 0:
+            raise ValueError(f"halo_margin must be >= 0, got {halo_margin}")
         if eps <= 0:
             raise ValueError(f"eps must be > 0, got {eps}")
         if (

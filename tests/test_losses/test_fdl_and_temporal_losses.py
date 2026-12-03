@@ -1,7 +1,12 @@
+import io
+import zipfile
+from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
 from traiNNer.losses import build_loss
 from traiNNer.losses.convnext_perceptual_loss import ConvNeXtPerceptualLoss
@@ -735,3 +740,406 @@ class TestLossValidationEdgeCases:
         out = loss_fn(torch.rand(1, 3, 16, 16), torch.rand(1, 3, 16, 16))
         assert isinstance(out, torch.Tensor) and torch.isfinite(out)
         assert not swt_called
+
+    def test_negative_weight_and_unknown_vgg_layer_validation(self) -> None:
+        from traiNNer.losses.gan_loss import GANLoss
+
+        with pytest.raises(ValueError, match="drift_weight must be >= 0"):
+            GANLoss(loss_weight=0.1, gan_type="rpgan", drift_weight=-0.001)
+        with pytest.raises(ValueError, match="halo_margin must be >= 0"):
+            OklabWaveletLoss(loss_weight=1.0, halo_margin=-0.01)
+        with pytest.raises(ValueError, match="must be >= 0"):
+            SpatioTemporalLoss(loss_weight=1.0, velocity_weight=-0.5)
+        with pytest.raises(ValueError, match="must be >= 0"):
+            FDLLoss(loss_weight=1.0, phase_weight=-0.1)
+        with pytest.raises(ValueError, match="Unknown VGG19 layer"):
+            FDLLoss(
+                loss_weight=1.0,
+                backbone="vgg19",
+                layer_weights={"not_a_real_layer": 1.0},
+            )
+
+
+class TestFeatureInteractionsAndFormats:
+    def test_oklab_and_convnext_bf16_channels_last_and_tiny_sizes(self) -> None:
+        torch.manual_seed(0)
+        oklab = OklabWaveletLoss(loss_weight=1.0)
+        convnext = ConvNeXtPerceptualLoss(loss_weight=1.0)
+
+        # Tiny 3x3 input (smaller than dilation=4 at level 3) must work in OklabWaveletLoss
+        tiny_p = torch.rand(1, 3, 3, 3, requires_grad=True)
+        tiny_g = torch.rand(1, 3, 3, 3)
+        tiny_out = oklab(tiny_p, tiny_g)
+        assert isinstance(tiny_out, torch.Tensor) and torch.isfinite(tiny_out)
+        tiny_out.backward()
+        assert tiny_p.grad is not None and torch.isfinite(tiny_p.grad).all()
+
+        # Odd 19x23 and tiny 4x4 inputs on ConvNeXtPerceptualLoss
+        for hw in ((4, 4), (19, 23)):
+            p_s = torch.rand(1, 3, hw[0], hw[1], requires_grad=True)
+            g_s = torch.rand(1, 3, hw[0], hw[1])
+            out_s = convnext(p_s, g_s)
+            assert isinstance(out_s, torch.Tensor) and torch.isfinite(out_s)
+            out_s.backward()
+            assert p_s.grad is not None and torch.isfinite(p_s.grad).all()
+
+        # BF16 autocast + channels_last memory format agreement
+        p = torch.rand(2, 3, 32, 32)
+        g = torch.rand(2, 3, 32, 32)
+
+        oklab_cl = OklabWaveletLoss(loss_weight=1.0).to(
+            memory_format=torch.channels_last
+        )
+        p_cl = p.to(memory_format=torch.channels_last).detach().requires_grad_(True)
+        g_cl = g.to(memory_format=torch.channels_last)
+        ref_ok = oklab(p, g)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            amp_ok = oklab_cl(p_cl, g_cl)
+        assert isinstance(ref_ok, torch.Tensor) and isinstance(amp_ok, torch.Tensor)
+        assert amp_ok.dtype == torch.float32
+        torch.testing.assert_close(amp_ok, ref_ok, atol=1e-5, rtol=1e-5)
+        amp_ok.backward()
+        assert p_cl.grad is not None and torch.isfinite(p_cl.grad).all()
+
+        convnext_cl = ConvNeXtPerceptualLoss(loss_weight=1.0).to(
+            memory_format=torch.channels_last
+        )
+        p_cn = p.to(memory_format=torch.channels_last).detach().requires_grad_(True)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            amp_cn = convnext_cl(p_cn, g_cl)
+        assert isinstance(amp_cn, torch.Tensor)
+        assert amp_cn.dtype == torch.float32 and torch.isfinite(amp_cn)
+        amp_cn.backward()
+        assert p_cn.grad is not None and torch.isfinite(p_cn.grad).all()
+
+    @pytest.mark.parametrize("reuse_fake", [True, False])
+    def test_rpgan_with_eco_real_hr(self, reuse_fake: bool) -> None:
+        """Under ECO, RpGAN must pass real_hr (not mixed gt) to net_d for both G and D."""
+        torch.manual_seed(0)
+        opt = ReduxOptions(
+            name=f"rpgan_eco_{reuse_fake}",
+            scale=1,
+            num_gpu=0,
+            is_train=True,
+            use_amp=False,
+            use_channels_last=False,
+            path=PathOptions(),
+            datasets={
+                "train": DatasetOptions(
+                    name="train",
+                    type="PairedImageDataset",
+                    scale=1,
+                    gt_size=32,
+                    accum_iter=1,
+                )
+            },
+            network_g={
+                "type": "span_s",
+                "num_in_ch": 3,
+                "num_out_ch": 3,
+                "feature_channels": 16,
+            },
+            network_d={"type": "unetdiscriminatorsn", "num_in_ch": 3, "num_feat": 16},
+            train=TrainOptions(
+                total_iter=10,
+                reuse_d_fake_forward=reuse_fake,
+                optim_g={"type": "AdamW", "lr": 1e-4},
+                optim_d={"type": "AdamW", "lr": 1e-4},
+                losses=[
+                    {"type": "oklabwaveletloss", "loss_weight": 0.5},
+                    {"type": "ganloss", "gan_type": "rpgan", "loss_weight": 0.1},
+                ],
+            ),
+        )
+        model = SRModel(opt)
+        assert model.net_d is not None
+        seen_inputs: list[torch.Tensor] = []
+        orig_forward = model.net_d.forward
+
+        def spy_forward(x: torch.Tensor) -> torch.Tensor:
+            seen_inputs.append(x.detach().clone())
+            return orig_forward(x)
+
+        model.net_d.forward = spy_forward  # type: ignore[method-assign]
+
+        gt_mixed = torch.full((1, 3, 32, 32), 0.2)
+        real_hr = torch.full((1, 3, 32, 32), 0.9)
+        batch: DataFeed = {
+            "lq": torch.full((1, 3, 32, 32), 0.1),
+            "gt": gt_mixed,
+            "lq_path": "dummy_lr.png",
+            "gt_path": "dummy_hr.png",
+        }
+        model.feed_data(batch)
+        # Simulate ECO post-process capturing pre-ECO real_hr separately from mixed gt
+        model._real_hr = real_hr  # noqa: SLF001
+        model.optimize_parameters(
+            current_iter=1, current_accum_iter=1, apply_gradient=True
+        )
+
+        # D must see real_hr (1x with reuse_fake, 2x without) and NEVER gt_mixed
+        real_hits = sum(1 for x in seen_inputs if torch.allclose(x, real_hr))
+        assert real_hits == (1 if reuse_fake else 2)
+        assert not any(torch.allclose(x, gt_mixed) for x in seen_inputs)
+
+    @pytest.mark.parametrize("reuse_fake", [True, False])
+    def test_rpgan_with_adaptive_d_skip(self, reuse_fake: bool) -> None:
+        """Verify adaptive_d skips D parameter updates cleanly under RpGAN."""
+        torch.manual_seed(0)
+        opt = ReduxOptions(
+            name=f"rpgan_adaptive_d_{reuse_fake}",
+            scale=1,
+            num_gpu=0,
+            is_train=True,
+            use_amp=False,
+            use_channels_last=False,
+            path=PathOptions(),
+            datasets={
+                "train": DatasetOptions(
+                    name="train",
+                    type="PairedImageDataset",
+                    scale=1,
+                    gt_size=32,
+                    accum_iter=1,
+                )
+            },
+            network_g={
+                "type": "span_s",
+                "num_in_ch": 3,
+                "num_out_ch": 3,
+                "feature_channels": 16,
+            },
+            network_d={"type": "unetdiscriminatorsn", "num_in_ch": 3, "num_feat": 16},
+            train=TrainOptions(
+                total_iter=10,
+                reuse_d_fake_forward=reuse_fake,
+                adaptive_d=True,
+                adaptive_d_ema_decay=0.5,
+                adaptive_d_threshold=1.01,
+                optim_g={"type": "AdamW", "lr": 1e-4},
+                optim_d={"type": "AdamW", "lr": 1e-4},
+                losses=[
+                    {"type": "l1loss", "loss_weight": 1.0},
+                    {"type": "ganloss", "gan_type": "rpgan", "loss_weight": 0.1},
+                ],
+            ),
+        )
+        model = SRModel(opt)
+        assert model.net_d is not None
+        # Seed a tiny EMA so l_g_gan_ema > l_g_gan_ema_prev * threshold triggers a skip
+        model.l_g_gan_ema = torch.tensor(1e-4)
+        d_params_before = [p.detach().clone() for p in model.net_d.parameters()]
+
+        batch: DataFeed = {
+            "lq": torch.rand(1, 3, 32, 32),
+            "gt": torch.rand(1, 3, 32, 32),
+            "lq_path": "dummy_lr.png",
+            "gt_path": "dummy_hr.png",
+        }
+        model.feed_data(batch)
+        model.optimize_parameters(
+            current_iter=1, current_accum_iter=1, apply_gradient=True
+        )
+        # D update was skipped: parameters must be unchanged and l_d_real absent
+        for p_before, p_after in zip(
+            d_params_before, model.net_d.parameters(), strict=True
+        ):
+            torch.testing.assert_close(p_after.detach(), p_before)
+        assert "l_d_real" not in model.get_current_log()
+
+        # Now set a huge EMA so step 2 runs D normally and updates weights
+        model.l_g_gan_ema = torch.tensor(1e4)
+        model.feed_data(batch)
+        model.optimize_parameters(
+            current_iter=2, current_accum_iter=1, apply_gradient=True
+        )
+        log = model.get_current_log()
+        assert "l_d_real" in log and "l_d_fake" in log
+        assert any(
+            not torch.allclose(p_after.detach(), p_before)
+            for p_before, p_after in zip(
+                d_params_before, model.net_d.parameters(), strict=True
+            )
+        )
+
+    @pytest.mark.parametrize("reuse_fake", [True, False])
+    def test_rpgan_with_gradient_accumulation(self, reuse_fake: bool) -> None:
+        """Verify accum_iter=2 accumulates then steps both G and D under RpGAN."""
+        torch.manual_seed(0)
+        opt = ReduxOptions(
+            name=f"rpgan_accum_{reuse_fake}",
+            scale=1,
+            num_gpu=0,
+            is_train=True,
+            use_amp=False,
+            use_channels_last=False,
+            path=PathOptions(),
+            datasets={
+                "train": DatasetOptions(
+                    name="train",
+                    type="PairedImageDataset",
+                    scale=1,
+                    gt_size=32,
+                    accum_iter=2,
+                )
+            },
+            network_g={
+                "type": "span_s",
+                "num_in_ch": 3,
+                "num_out_ch": 3,
+                "feature_channels": 16,
+            },
+            network_d={"type": "unetdiscriminatorsn", "num_in_ch": 3, "num_feat": 16},
+            train=TrainOptions(
+                total_iter=10,
+                reuse_d_fake_forward=reuse_fake,
+                optim_g={"type": "AdamW", "lr": 1e-4},
+                optim_d={"type": "AdamW", "lr": 1e-4},
+                losses=[
+                    {"type": "oklabwaveletloss", "loss_weight": 0.5},
+                    {"type": "ganloss", "gan_type": "rpgan", "loss_weight": 0.1},
+                ],
+            ),
+        )
+        model = SRModel(opt)
+        assert model.net_d is not None
+        g_before = [p.detach().clone() for p in model.net_g.parameters()]
+        d_before = [p.detach().clone() for p in model.net_d.parameters()]
+
+        batch: DataFeed = {
+            "lq": torch.rand(1, 3, 32, 32),
+            "gt": torch.rand(1, 3, 32, 32),
+            "lq_path": "dummy_lr.png",
+            "gt_path": "dummy_hr.png",
+        }
+        # Microbatch 1: accumulate without stepping
+        model.feed_data(batch)
+        model.optimize_parameters(
+            current_iter=1, current_accum_iter=1, apply_gradient=False
+        )
+        for pb, pa in zip(g_before, model.net_g.parameters(), strict=True):
+            torch.testing.assert_close(pa.detach(), pb)
+        for pb, pa in zip(d_before, model.net_d.parameters(), strict=True):
+            torch.testing.assert_close(pa.detach(), pb)
+        assert any(p.grad is not None for p in model.net_d.parameters())
+
+        # Microbatch 2: step both G and D and zero grads
+        model.feed_data(batch)
+        model.optimize_parameters(
+            current_iter=1, current_accum_iter=2, apply_gradient=True
+        )
+        assert any(
+            not torch.allclose(pa.detach(), pb)
+            for pb, pa in zip(g_before, model.net_g.parameters(), strict=True)
+        )
+        assert any(
+            not torch.allclose(pa.detach(), pb)
+            for pb, pa in zip(d_before, model.net_d.parameters(), strict=True)
+        )
+        assert all(p.grad is None for p in model.net_d.parameters())
+
+    def test_negative_loss_weight_lq_repulsion_with_new_losses(self) -> None:
+        """Verify SRModel handles negative loss_weight (LQ target) with new losses."""
+        torch.manual_seed(0)
+        opt = ReduxOptions(
+            name="neg_weight_new_losses",
+            scale=2,
+            num_gpu=0,
+            is_train=True,
+            use_amp=False,
+            use_channels_last=False,
+            path=PathOptions(),
+            datasets={
+                "train": DatasetOptions(
+                    name="train",
+                    type="PairedImageDataset",
+                    scale=2,
+                    gt_size=32,
+                    accum_iter=1,
+                )
+            },
+            network_g={
+                "type": "span_s",
+                "num_in_ch": 3,
+                "num_out_ch": 3,
+                "feature_channels": 16,
+            },
+            train=TrainOptions(
+                total_iter=10,
+                optim_g={"type": "AdamW", "lr": 1e-4},
+                losses=[
+                    {"type": "oklabwaveletloss", "loss_weight": -0.1},
+                    {"type": "convnextperceptualloss", "loss_weight": -0.01},
+                ],
+            ),
+        )
+        model = SRModel(opt)
+        batch: DataFeed = {
+            "lq": torch.rand(1, 3, 16, 16),
+            "gt": torch.rand(1, 3, 32, 32),
+            "lq_path": "dummy_lr.png",
+            "gt_path": "dummy_hr.png",
+        }
+        model.feed_data(batch)
+        model.optimize_parameters(
+            current_iter=1, current_accum_iter=1, apply_gradient=True
+        )
+        log = model.get_current_log()
+        assert "l_g_oklabwavelet" in log and "l_g_convnextperceptual" in log
+        assert all(
+            bool(torch.isfinite(v).all())
+            if isinstance(v, torch.Tensor)
+            else torch.isfinite(torch.tensor(v)).item()
+            for v in log.values()
+        )
+
+    def test_paired_video_dataset_temporal_window_from_zip(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify temporal_window > 1 integrates cleanly with ZIP video archives."""
+        lr_zip = tmp_path / "video_lr.zip"
+        hr_zip = tmp_path / "video_hr.zip"
+
+        rng = np.random.default_rng(0)
+        with (
+            zipfile.ZipFile(lr_zip, "w") as z_lr,
+            zipfile.ZipFile(hr_zip, "w") as z_hr,
+        ):
+            for idx in range(7):
+                name = f"frames/scene0_{idx:04d}.png"
+                lr_arr = rng.integers(0, 255, size=(24, 24, 3), dtype=np.uint8)
+                hr_arr = rng.integers(0, 255, size=(48, 48, 3), dtype=np.uint8)
+                buf_lr = io.BytesIO()
+                Image.fromarray(lr_arr).save(buf_lr, format="PNG")
+                z_lr.writestr(name, buf_lr.getvalue())
+                buf_hr = io.BytesIO()
+                Image.fromarray(hr_arr).save(buf_hr, format="PNG")
+                z_hr.writestr(name, buf_hr.getvalue())
+
+        opt = DatasetOptions(
+            name="ZipVideoTemporalTest",
+            type="PairedVideoDataset",
+            dataroot_gt=[str(hr_zip)],
+            dataroot_lq=[str(lr_zip)],
+            clip_size=3,
+            temporal_window=3,
+            scale=2,
+            gt_size=32,
+            use_hflip=True,
+            use_rot=True,
+            phase="train",
+        )
+        ds = PairedVideoDataset(opt)
+        # 7 frames, total_lr = 3 + 3 - 1 = 5 -> 7 - 5 + 1 = 3 clips
+        assert len(ds) == 3
+        sample = ds[0]
+        assert (
+            "lq" in sample
+            and "gt" in sample
+            and "gt_path" in sample
+            and "lq_path" in sample
+        )
+        assert sample["lq"].shape == (5, 3, 16, 16)
+        assert sample["gt"].shape == (3, 3, 32, 32)
+        assert "scene0_0002.png" in str(sample["gt_path"])
+        assert "scene0_0002.png" in str(sample["lq_path"])

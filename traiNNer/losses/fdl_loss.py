@@ -217,6 +217,8 @@ class FDLLoss(nn.Module):
             raise ValueError(f"num_proj must be >= 1, got {num_proj}")
         if patch_size < 1:
             raise ValueError(f"patch_size must be >= 1, got {patch_size}")
+        if phase_weight < 0 or spatial_weight < 0:
+            raise ValueError("phase_weight and spatial_weight must be >= 0")
 
         self.loss_weight = loss_weight
         self.backbone_name = backbone
@@ -234,6 +236,11 @@ class FDLLoss(nn.Module):
                 if layer_weights is None
                 else dict(layer_weights)
             )
+            unknown_vgg = [k for k in weights if k not in VGG19_LAYER_CHANNELS]
+            if unknown_vgg:
+                raise ValueError(
+                    f"Unknown VGG19 layer(s) in layer_weights: {unknown_vgg}"
+                )
             self.extractor: nn.Module = VGG(list(weights.keys()))
             channels_map = VGG19_LAYER_CHANNELS
             self.layer_names = list(self.extractor.stages.keys())

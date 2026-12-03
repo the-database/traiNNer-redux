@@ -65,6 +65,13 @@ class SpatioTemporalLoss(nn.Module):
             )
         if eps <= 0:
             raise ValueError(f"eps must be > 0, got {eps}")
+        if (
+            velocity_weight < 0
+            or accel_weight < 0
+            or fft_weight < 0
+            or hf_energy_weight < 0
+        ):
+            raise ValueError("SpatioTemporalLoss component weights must be >= 0")
 
         self.loss_weight = loss_weight
         self.velocity_weight = velocity_weight

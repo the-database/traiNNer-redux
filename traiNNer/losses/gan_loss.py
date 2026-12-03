@@ -36,6 +36,8 @@ class GANLoss(nn.Module):
         drift_weight: float = 0.001,
     ) -> None:
         super().__init__()
+        if drift_weight < 0:
+            raise ValueError(f"drift_weight must be >= 0, got {drift_weight}")
         self.gan_type = gan_type
         self.is_relativistic = gan_type == "rpgan"
         self.loss_weight = loss_weight
