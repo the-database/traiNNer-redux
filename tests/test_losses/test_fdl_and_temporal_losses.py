@@ -189,6 +189,43 @@ class TestConvNeXtPerceptualLoss:
         assert isinstance(v2, torch.Tensor)
         torch.testing.assert_close(v1, v2, atol=1e-5, rtol=1e-5)
 
+    def test_feature_weight_catches_magnitude_shift_and_is_batch_invariant(
+        self,
+    ) -> None:
+        torch.manual_seed(0)
+        with pytest.raises(ValueError, match="must be >= 0"):
+            ConvNeXtPerceptualLoss(loss_weight=0.01, feature_weight=-0.2)
+
+        feat_loss = ConvNeXtPerceptualLoss(
+            loss_weight=1.0,
+            dists_weight=0.0,
+            cosine_weight=0.0,
+            feature_weight=1.0,
+            wavelet_weight=0.0,
+        )
+        # Zero on identical black with finite gradients
+        black = torch.zeros(1, 3, 32, 32, requires_grad=True)
+        v_black = feat_loss(black, black.detach())
+        assert isinstance(v_black, torch.Tensor) and v_black.item() <= 1e-6
+        v_black.backward()
+        assert black.grad is not None and torch.isfinite(black.grad).all()
+
+        # Pure feature-magnitude scaling: cosine is blind (~0), feature_weight catches it
+        fy = torch.randn(1, 16, 8, 8)
+        fx_muted = fy * 0.75
+        cos_val = feat_loss._smooth_cosine_loss(fx_muted, fy)  # noqa: SLF001
+        charb_val = feat_loss._feature_charbonnier_loss(fx_muted, fy)  # noqa: SLF001
+        assert cos_val.item() < 1e-4
+        assert charb_val.item() > 0.1
+
+        # Batch-size invariance
+        p = torch.rand(1, 3, 32, 32)
+        g = torch.rand(1, 3, 32, 32)
+        v1 = feat_loss(p, g)
+        v2 = feat_loss(torch.cat([p, p], dim=0), torch.cat([g, g], dim=0))
+        assert isinstance(v1, torch.Tensor) and isinstance(v2, torch.Tensor)
+        torch.testing.assert_close(v1, v2, atol=1e-5, rtol=1e-5)
+
 
 class TestOklabWaveletLoss:
     def test_registry_build_and_zero_on_identical_black(self) -> None:

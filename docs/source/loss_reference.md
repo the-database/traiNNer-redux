@@ -87,6 +87,7 @@ layer_weights: ~
 dense_stem: true
 dists_weight: 1.0
 cosine_weight: 1.0
+feature_weight: 0.0
 wavelet_weight: 2.0
 verbose_logging: false
 loss_weight: 1.0

@@ -166,6 +166,9 @@ class ConvNeXtPerceptualLoss(nn.Module):
             Default: 1.0.
         cosine_weight: Weight of the spatial channel-cosine alignment term.
             Default: 1.0.
+        feature_weight: Weight of the RMS-normalized pointwise Charbonnier
+            feature anchor across each ConvNeXt tap (anchors localized feature
+            contrast without VGG MaxPool/ReLU artifacts). Default: 0.0.
         wavelet_weight: Weight of the full-resolution stride-1 Haar SWT
             high-frequency (LH/HL/HH) Charbonnier term. Default: 2.0.
         verbose_logging: If True, return individual component losses as a dict.
@@ -180,19 +183,26 @@ class ConvNeXtPerceptualLoss(nn.Module):
         dense_stem: bool = True,
         dists_weight: float = 1.0,
         cosine_weight: float = 1.0,
+        feature_weight: float = 0.0,
         wavelet_weight: float = 2.0,
         verbose_logging: bool = False,
     ) -> None:
         super().__init__()
-        if dists_weight < 0 or cosine_weight < 0 or wavelet_weight < 0:
+        if (
+            dists_weight < 0
+            or cosine_weight < 0
+            or feature_weight < 0
+            or wavelet_weight < 0
+        ):
             raise ValueError(
-                "dists_weight, cosine_weight, and wavelet_weight must be >= 0"
+                "dists_weight, cosine_weight, feature_weight, and wavelet_weight must be >= 0"
             )
         self.loss_weight = loss_weight
         self.backbone_name = backbone
         self.dense_stem = dense_stem
         self.dists_weight = dists_weight
         self.cosine_weight = cosine_weight
+        self.feature_weight = feature_weight
         self.wavelet_weight = wavelet_weight
         self.verbose_logging = verbose_logging
 
@@ -257,6 +267,18 @@ class ConvNeXtPerceptualLoss(nn.Module):
         sim = (dot + self.cos_eps) / (nx * ny)
         return (1.0 - sim).mean()
 
+    def _feature_charbonnier_loss(self, fx: Tensor, fy: Tensor) -> Tensor:
+        # Per-sample RMS normalization keeps pre-LN stem and deep post-LN stages
+        # on a consistent unit scale while preserving batch-size invariance and
+        # capturing localized contrast/magnitude shifts that cosine ignores.
+        rms = torch.sqrt(
+            fy.square().mean(dim=(-3, -2, -1), keepdim=True) + self.cos_eps
+        )
+        diff = (fx - fy) / rms
+        return (
+            torch.sqrt(diff.square() + self.charb_eps) - self._sqrt_charb_eps
+        ).mean()
+
     def _wavelet_hf_loss(self, pred: Tensor, gt: Tensor) -> Tensor:
         diff = pred - gt
         b, c, h, w = diff.shape
@@ -292,6 +314,11 @@ class ConvNeXtPerceptualLoss(nn.Module):
                 if self.cosine_weight > 0:
                     tap_loss = tap_loss + self.cosine_weight * self._smooth_cosine_loss(
                         fx, fy
+                    )
+                if self.feature_weight > 0:
+                    tap_loss = (
+                        tap_loss
+                        + self.feature_weight * self._feature_charbonnier_loss(fx, fy)
                     )
                 tap_loss = tap_loss * self.layer_weights[name]
                 if self.verbose_logging:
