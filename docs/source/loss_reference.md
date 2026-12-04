@@ -331,9 +331,10 @@ loss_weight: 1.0
 type: resnetperceptualloss
 backbone: resnet50
 antialiased: true
+dense_stem: false
 layer_weights: ~
-feature_weight: 1.0
-dists_weight: 0.0
+feature_weight: 0.0
+dists_weight: 1.0
 wavelet_weight: 0.0
 verbose_logging: false
 loss_weight: 1.0

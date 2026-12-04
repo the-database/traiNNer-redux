@@ -234,12 +234,32 @@ class TestResNetPerceptualLoss:
             {"type": "resnetperceptualloss", "loss_weight": 0.1, "backbone": "resnet34"}
         )
         assert isinstance(loss_fn, ResNetPerceptualLoss)
+        assert loss_fn.dists_weight == 1.0
+        assert loss_fn.feature_weight == 0.0
+        assert not loss_fn.dense_stem
 
         black = torch.zeros(1, 3, 64, 64, requires_grad=True)
         val = loss_fn(black, black.detach())
         assert isinstance(val, torch.Tensor) and val.item() <= 1e-6
         val.backward()
         assert black.grad is not None and torch.isfinite(black.grad).all()
+
+        # dense_stem=True runs conv1 at full stride-1 resolution
+        dense_fn = ResNetPerceptualLoss(
+            loss_weight=0.1,
+            backbone="resnet34",
+            antialiased=False,
+            dense_stem=True,
+            layer_weights={"conv1": 1.0, "layer1": 1.0},
+        )
+        x_dense = torch.rand(1, 3, 32, 32, requires_grad=True)
+        feats_dense = dense_fn.extractor(x_dense)
+        assert feats_dense["conv1"].shape[-2:] == (32, 32)
+        assert feats_dense["layer1"].shape[-2:] == (16, 16)
+        dense_out = dense_fn(x_dense, torch.rand(1, 3, 32, 32))
+        assert isinstance(dense_out, torch.Tensor) and torch.isfinite(dense_out)
+        dense_out.backward()
+        assert x_dense.grad is not None and torch.isfinite(x_dense.grad).all()
 
         with pytest.raises(ValueError, match="Unknown ResNet tap"):
             ResNetPerceptualLoss(loss_weight=0.1, layer_weights={"typo": 1.0})

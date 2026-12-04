@@ -41,6 +41,7 @@ class ResNetFeatureExtractor(nn.Module):
         backbone: ResNetBackboneName,
         tap_names: list[str],
         antialiased: bool = True,
+        dense_stem: bool = False,
     ) -> None:
         super().__init__()
         unknown = [t for t in tap_names if t not in RESNET_TAP_ORDER]
@@ -66,11 +67,12 @@ class ResNetFeatureExtractor(nn.Module):
 
         orig_conv1 = net.conv1
         assert isinstance(orig_conv1, nn.Conv2d)
+        stem_stride = (1, 1) if dense_stem else orig_conv1.stride
         conv1 = nn.Conv2d(
             orig_conv1.in_channels,
             orig_conv1.out_channels,
             kernel_size=orig_conv1.kernel_size,  # pyright: ignore[reportArgumentType]
-            stride=orig_conv1.stride,  # pyright: ignore[reportArgumentType]
+            stride=stem_stride,  # pyright: ignore[reportArgumentType]
             padding=orig_conv1.padding,  # pyright: ignore[reportArgumentType]
             bias=orig_conv1.bias is not None,
             padding_mode="replicate",
@@ -86,6 +88,7 @@ class ResNetFeatureExtractor(nn.Module):
         self.maxpool: nn.Module = net.maxpool
         self.requested_taps = set(tap_names)
         self.antialiased = antialiased
+        self.dense_stem = dense_stem
 
         max_pos = max(RESNET_TAP_ORDER.index(t) for t in tap_names)
         self.layer_names = list(RESNET_TAP_ORDER[1 : max_pos + 1])
@@ -150,10 +153,13 @@ class ResNetPerceptualLoss(nn.Module):
 
     Replaces VGG19's aliased max-pooling perceptual loss with a BlurPool
     anti-aliased ResNet (``resnet50`` by default, ~1.7x faster than VGG19)
-    evaluated in float32 for clean feature-difference gradients without FP16
-    cancellation noise. Combines pointwise Charbonnier feature supervision with
-    optional DISTS-style structure/texture matching and full-resolution Haar
-    wavelet high-frequency supervision.
+    evaluated in float32 for clean gradients without FP16 cancellation noise.
+    Defaults to shift-invariant DISTS-style channel structure & texture
+    matching (``dists_weight=1.0, feature_weight=0.0``), which avoids the
+    4x4 subpixel grid artifacts that pointwise feature losses can reinforce on
+    ``PixelShuffle(4)`` generators, with optional pointwise Charbonnier feature
+    matching, ``dense_stem=True`` (stride-1 ``conv1``), and full-resolution
+    Haar wavelet high-frequency supervision.
 
     Args:
         loss_weight: Overall weight of the loss.
@@ -162,12 +168,16 @@ class ResNetPerceptualLoss(nn.Module):
         antialiased: Use BlurPool anti-aliased weights from
             ``antialiased_cnns`` instead of standard torchvision ResNet.
             Default: True.
+        dense_stem: Run ``conv1`` at ``stride=1`` instead of ``stride=2`` for
+            full-resolution ``conv1`` features and 2x denser deeper taps.
+            Default: False.
         layer_weights: Optional mapping of tap names (``'conv1'``, ``'layer1'``,
             ``'layer2'``, ``'layer3'``, ``'layer4'``) to weights.
-        feature_weight: Weight of pointwise Charbonnier feature loss across
-            taps. Default: 1.0.
-        dists_weight: Weight of optional DISTS-style per-channel structure &
-            texture similarity across taps. Default: 0.0.
+        feature_weight: Weight of optional pointwise Charbonnier feature loss
+            across taps. Default: 0.0.
+        dists_weight: Weight of DISTS-style per-channel structure & texture
+            similarity across taps (shift-invariant and grid-free).
+            Default: 1.0.
         wavelet_weight: Weight of optional full-resolution stride-1 Haar SWT
             high-frequency (LH/HL/HH) Charbonnier term. Default: 0.0.
         verbose_logging: If True, return individual component losses as a dict.
@@ -179,9 +189,10 @@ class ResNetPerceptualLoss(nn.Module):
         loss_weight: float,
         backbone: ResNetBackboneName = "resnet50",
         antialiased: bool = True,
+        dense_stem: bool = False,
         layer_weights: dict[str, float] | None = None,
-        feature_weight: float = 1.0,
-        dists_weight: float = 0.0,
+        feature_weight: float = 0.0,
+        dists_weight: float = 1.0,
         wavelet_weight: float = 0.0,
         verbose_logging: bool = False,
     ) -> None:
@@ -193,6 +204,7 @@ class ResNetPerceptualLoss(nn.Module):
         self.loss_weight = loss_weight
         self.backbone_name = backbone
         self.antialiased = antialiased
+        self.dense_stem = dense_stem
         self.feature_weight = feature_weight
         self.dists_weight = dists_weight
         self.wavelet_weight = wavelet_weight
@@ -214,7 +226,7 @@ class ResNetPerceptualLoss(nn.Module):
         self.layer_weights = weights
         self.tap_names = [t for t in RESNET_TAP_ORDER if t in weights]
         self.extractor = ResNetFeatureExtractor(
-            backbone, self.tap_names, antialiased=antialiased
+            backbone, self.tap_names, antialiased=antialiased, dense_stem=dense_stem
         )
 
         self.c1 = 1e-6
