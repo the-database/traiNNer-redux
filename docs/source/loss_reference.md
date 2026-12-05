@@ -163,6 +163,9 @@ gan_type: vanilla
 real_label_val: 1.0
 fake_label_val: 0.0
 drift_weight: 0.001
+r1_weight: ~
+r2_weight: ~
+reg_interval: 16
 loss_weight: 1.0
 ```
 ## gradientvarianceloss
@@ -262,6 +265,9 @@ gan_type: vanilla
 real_label_val: 1.0
 fake_label_val: 0.0
 drift_weight: 0.001
+r1_weight: ~
+r2_weight: ~
+reg_interval: 16
 loss_weight: 1.0
 ```
 ## nccloss
@@ -278,8 +284,8 @@ loss_weight: 1.0
 type: oklabwaveletloss
 levels: 3
 pixel_weight: 0.5
-base_weight: 1.0
-detail_weight: 1.5
+base_weight: 8.0
+detail_weight: 3.5
 chroma_weight: 2.0
 halo_weight: 0.5
 halo_kernel_size: 3
@@ -335,6 +341,7 @@ dense_stem: false
 layer_weights: ~
 feature_weight: 0.0
 dists_weight: 1.0
+structure_blur: 0
 wavelet_weight: 0.0
 verbose_logging: false
 loss_weight: 1.0
