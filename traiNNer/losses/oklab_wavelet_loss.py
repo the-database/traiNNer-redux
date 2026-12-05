@@ -17,11 +17,15 @@ class OklabWaveletLoss(nn.Module):
 
     1. Converts sRGB to **Oklab** (``L, a, b``) via a smooth, NaN-free cube-root
        formulation, avoiding the cylindrical hue wraparound and gray-axis
-       gradient singularities of HSLuv.
+       gradient singularities of HSLuv. Both the sRGB toe and the cube-root
+       toe continue linearly below 0, so out-of-range (negative) predictions
+       still get a gradient back toward the valid range.
     2. Runs a shift-invariant multi-level à-trous undecimated Haar wavelet
        transform (dilations ``1, 2, 4, ...``) in Oklab space, supervising
        multi-scale directional edges and micro-texture (``LH, HL, HH``) on both
-       lightness and chroma plus coarse tone/color on final ``LL``.
+       lightness and chroma plus coarse tone/color on final ``LL``. The
+       low-pass filter has unit DC gain, so every band is on the scale of the
+       Oklab residual and ``base_weight`` means the same at any ``levels``.
     3. Applies a lightweight local-envelope **halo / overshoot penalty** on
        Oklab lightness ``L`` (two ``max_pool2d`` ops), suppressing dark/bright
        GAN ringing fringes without blurring genuine edges.
@@ -32,10 +36,11 @@ class OklabWaveletLoss(nn.Module):
             ``2**0 .. 2**(levels-1)``). Default: 3.
         pixel_weight: Weight of direct full-resolution Oklab Charbonnier fidelity
             term (anchors PSNR/SSIM across the full patch). Default: 0.5.
-        base_weight: Weight of the coarsest ``LL`` Oklab reconstruction term.
-            Default: 1.0.
+        base_weight: Weight of the coarsest ``LL`` Oklab reconstruction term
+            (the residual averaged over ``2**levels`` px squares). Default: 8.0.
         detail_weight: Weight of the multi-scale ``(LH, HL, HH)`` edge/texture
-            terms averaged across levels. Default: 1.5.
+            terms, averaged across levels with weights ``2**level``, so each
+            coarser band counts twice as much as the one below it. Default: 3.5.
         chroma_weight: Multiplier on Oklab ``(a, b)`` chroma channels relative
             to lightness ``L``. Default: 2.0.
         halo_weight: Weight of the local-envelope overshoot/ringing penalty on
@@ -54,8 +59,8 @@ class OklabWaveletLoss(nn.Module):
         loss_weight: float,
         levels: int = 3,
         pixel_weight: float = 0.5,
-        base_weight: float = 1.0,
-        detail_weight: float = 1.5,
+        base_weight: float = 8.0,
+        detail_weight: float = 3.5,
         chroma_weight: float = 2.0,
         halo_weight: float = 0.5,
         halo_kernel_size: int = 3,
@@ -129,37 +134,39 @@ class OklabWaveletLoss(nn.Module):
             )
         )
 
-        # Shift-invariant 2x2 undecimated Haar filters: LL, LH, HL, HH.
-        haar = (
-            torch.tensor(
-                [
-                    [[1.0, 1.0], [1.0, 1.0]],  # LL
-                    [[1.0, 1.0], [-1.0, -1.0]],  # LH
-                    [[1.0, -1.0], [1.0, -1.0]],  # HL
-                    [[1.0, -1.0], [-1.0, 1.0]],  # HH
-                ],
-                dtype=torch.float32,
-            ).unsqueeze(1)
-            * 0.5
-        )
+        # Shift-invariant 2x2 undecimated Haar filters: LL, LH, HL, HH. LL is a
+        # plain 2x2 mean (DC gain 1): with the orthonormal 0.5 scaling it had
+        # gain 2 per level in the undecimated transform, which made the base
+        # term (and every coarser detail band) grow as 2**level.
+        haar = torch.tensor(
+            [
+                [[0.25, 0.25], [0.25, 0.25]],  # LL
+                [[0.5, 0.5], [-0.5, -0.5]],  # LH
+                [[0.5, -0.5], [0.5, -0.5]],  # HL
+                [[0.5, -0.5], [-0.5, 0.5]],  # HH
+            ],
+            dtype=torch.float32,
+        ).unsqueeze(1)
         self.haar_filters = nn.Buffer(haar)
 
     def _srgb_to_oklab(self, rgb: Tensor) -> Tensor:
-        # Smooth sRGB -> linear RGB avoiding NaN backward on negative values.
-        x = rgb.clamp_min(0.0)
+        # sRGB -> linear RGB. The toe is linear, so it simply continues below 0:
+        # generator output isn't clamped, and clamping it here would leave dark
+        # undershoot without any gradient. The pow branch only ever sees values
+        # above the threshold, so the backward stays NaN-free.
         lin = torch.where(
-            x <= 0.04045,
-            x / 12.92,
-            torch.pow((x.clamp_min(0.04045) + 0.055) / 1.055, 2.4),
+            rgb <= 0.04045,
+            rgb / 12.92,
+            torch.pow((rgb.clamp_min(0.04045) + 0.055) / 1.055, 2.4),
         )
         lms = torch.einsum("ij,bjhw->bihw", self.rgb_to_lms, lin)
         # C^1 smooth cube-root with linear toe below cbrt_thresh: exact Oklab
-        # above threshold and bounded slope on dark/black pixels.
-        lms_pos = lms.clamp_min(0.0)
+        # above threshold and bounded slope on dark/black pixels. The toe also
+        # continues linearly below 0 (negative LMS only comes from negative RGB).
         lms_c = torch.where(
-            lms_pos > self.cbrt_thresh,
-            torch.pow(lms_pos.clamp_min(self.cbrt_thresh), 1.0 / 3.0),
-            self._cbrt_slope * lms_pos + self._cbrt_offset,
+            lms > self.cbrt_thresh,
+            torch.pow(lms.clamp_min(self.cbrt_thresh), 1.0 / 3.0),
+            self._cbrt_slope * lms + self._cbrt_offset,
         )
         return torch.einsum("ij,bjhw->bihw", self.lms_to_oklab, lms_c)
 
@@ -216,10 +223,13 @@ class OklabWaveletLoss(nn.Module):
                 for lvl in range(self.levels):
                     ll, hf = self._swt_step(ll, dilation=1 << lvl)
                     if self.detail_weight > 0:
-                        detail_sum = detail_sum + self._charbonnier(hf)
+                        detail_sum = detail_sum + (1 << lvl) * self._charbonnier(hf)
 
                 if self.detail_weight > 0:
-                    l_detail = self.detail_weight * (detail_sum / self.levels)
+                    # weighted mean over the bands, weights 2**level
+                    l_detail = self.detail_weight * (
+                        detail_sum / ((1 << self.levels) - 1)
+                    )
                     if self.verbose_logging:
                         losses["detail"] = l_detail
                     else:
