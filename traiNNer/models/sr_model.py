@@ -835,7 +835,7 @@ class SRModel(BaseModel):
                 # tensor can't be saved for the losses' backward, and with use_compile
                 # a compiled teacher's output is CUDA graph memory that the next
                 # update overwrites.
-                self.gt = teacher_out.clone().to(memory_format=self.memory_format)
+                self.gt = teacher_out.clone(memory_format=self.memory_format)
             elif "gt" in data:
                 self.gt = data["gt"].to(
                     self.device,
