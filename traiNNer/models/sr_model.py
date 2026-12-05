@@ -95,6 +95,12 @@ class SRModel(BaseModel):
         )
         self.amp_dtype = torch.bfloat16 if self.opt.amp_bf16 else torch.float16
         self.use_compile = self.opt.use_compile
+        # these compile modes record the networks and losses as CUDA graphs
+        self._compile_uses_cudagraphs = self.use_compile and self.opt.compile_mode in (
+            "reduce-overhead",
+            "max-autotune",
+        )
+        self._cudagraph_new_update = self._compile_uses_cudagraphs
         self.cuda_graph_step: CudaGraphStep | None = None
         # net_g's aux_loss_state that the current CUDA graph recordings were made with
         self._graph_aux_state: Any = None
@@ -824,9 +830,12 @@ class SRModel(BaseModel):
             )
             if self.net_g_teacher is not None and not self._eco_enabled:
                 with torch.inference_mode():
-                    self.gt = self.net_g_teacher(self.lq).to(
-                        memory_format=self.memory_format
-                    )
+                    teacher_out = self.net_g_teacher(self.lq)
+                # Cloned outside inference_mode, as the ECO path does: an inference
+                # tensor can't be saved for the losses' backward, and with use_compile
+                # a compiled teacher's output is CUDA graph memory that the next
+                # update overwrites.
+                self.gt = teacher_out.clone(memory_format=self.memory_format)
             elif "gt" in data:
                 self.gt = data["gt"].to(
                     self.device,
@@ -927,6 +936,14 @@ class SRModel(BaseModel):
             self.set_current_iter(current_iter)
 
         n_samples = self.gt.shape[0]
+
+        if self._cudagraph_new_update:
+            # A new optimizer update begins: torch.compile's CUDA graphs may now
+            # reuse the memory of the last update's outputs. Marked once per
+            # update, not per microbatch, because the gradients accumulated over
+            # the update's microbatches live in that memory too.
+            torch.compiler.cudagraph_mark_step_begin()
+        self._cudagraph_new_update = apply_gradient and self._compile_uses_cudagraphs
 
         inputs = {"lq": self.lq, "gt": self.gt}
         if self._real_hr is not None:

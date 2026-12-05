@@ -559,15 +559,20 @@ class HAB(nn.Module):
 
     def _window_perms(self, h, w, device):
         key = (h, w, device)
-        if key not in self._perms:
+        if key in self._perms:
+            return self._perms[key]
+        idx = torch.arange(h * w, device=device).view(1, h, w, 1)
+        if self.shift_size > 0:
+            idx = torch.roll(idx, (-self.shift_size, -self.shift_size), dims=(1, 2))
+        perm = window_partition(idx, self.window_size).reshape(-1)
+        perms = (perm, torch.argsort(perm))
+        # Not kept while compiling, as _shift_mask does: under a compile mode with
+        # CUDA graphs these are graph outputs, whose memory a later step reuses.
+        if not torch.compiler.is_compiling():
             if len(self._perms) >= 4:
                 self._perms.clear()
-            idx = torch.arange(h * w, device=device).view(1, h, w, 1)
-            if self.shift_size > 0:
-                idx = torch.roll(idx, (-self.shift_size, -self.shift_size), dims=(1, 2))
-            perm = window_partition(idx, self.window_size).reshape(-1)
-            self._perms[key] = (perm, torch.argsort(perm))
-        return self._perms[key]
+            self._perms[key] = perms
+        return perms
 
 
 class OCAB(nn.Module):
