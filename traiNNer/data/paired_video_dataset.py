@@ -76,8 +76,20 @@ class PairedVideoDataset(BaseDataset):
             raise ValueError(
                 f"temporal_window must be >= 1, got {self.temporal_window}"
             )
+        if self.temporal_window > 1 and opt.phase != "train":
+            # Validation and testing run the network once on one clip and
+            # compare one frame: extra frames would reach the network as a
+            # clip of the wrong length.
+            get_root_logger().warning(
+                "temporal_window %d is ignored for the %s dataset %s: it only "
+                "applies to training. Using temporal_window 1.",
+                self.temporal_window,
+                opt.phase,
+                opt.name,
+            )
+            self.temporal_window = 1
         self.gt_size = opt.gt_size
-        self.clips: list[tuple[list[str], str]] = []  # (lr_paths, hr_middle_path)
+        self.clips: list[tuple[list[str], str]] = []  # (lr_paths, center_hr_path)
         self.clip_hr_paths: list[list[str]] = []  # all temporal_window HR paths
         self.frames: dict[str, list[tuple[str, str | None]]] = {}
         self.index_mapping: list[tuple[str, int]] = []
