@@ -296,6 +296,8 @@ class SRModel(BaseModel):
             self.losses = {}
             # labels of the losses that see the aux_crop_size window
             self._aux_crop_labels: set[str] = set()
+            # set in init_training_settings
+            self.has_temporal_loss = False
 
             self.ema_decay = 0
             self.net_g_ema: EMA | None = None
@@ -468,8 +470,10 @@ class SRModel(BaseModel):
         has_temporal_loss = any(
             getattr(loss, "is_temporal", False) for loss in self.losses.values()
         )
+        # whether net_g runs on every temporal_window frame or only the centre one
+        self.has_temporal_loss = has_temporal_loss
+        train_ds = self.opt.datasets.get("train")
         if has_temporal_loss:
-            train_ds = self.opt.datasets.get("train")
             if (
                 train_ds is not None
                 and train_ds.type.lower() == "pairedvideodataset"
@@ -480,6 +484,15 @@ class SRModel(BaseModel):
                     "datasets.train.temporal_window >= 2 (recommended: 3) when "
                     "using PairedVideoDataset."
                 )
+        elif train_ds is not None and train_ds.temporal_window > 1:
+            logger.warning(
+                "datasets.train.temporal_window is %d but no temporal loss (such "
+                "as spatiotemporalloss) is enabled, so only the center frame is "
+                "trained on and the other %d HR frames per sample are loaded for "
+                "nothing. Set temporal_window to 1 or add a temporal loss.",
+                train_ds.temporal_window,
+                train_ds.temporal_window - 1,
+            )
 
         if not self.has_gan:
             # warn that discriminator network / optimizer won't be used if enabled
@@ -1089,7 +1102,15 @@ class SRModel(BaseModel):
         ):
             if self.optimizer_g is not None:
                 output_seq: Tensor | None = None
-                if is_temporal_seq:
+                # Without a temporal loss only the centre frame is used, so the
+                # generator runs on its window alone, not on all k_frames windows.
+                if is_temporal_seq and not self.has_temporal_loss:
+                    output = pixelformat2rgb_pt(
+                        self.net_g(lq_center_window),
+                        gt_spatial,
+                        self.opt.output_pixel_format,
+                    )
+                elif is_temporal_seq:
                     lq_windows = torch.stack(
                         [lq[:, t : t + clip_size] for t in range(k_frames)], dim=1
                     )
