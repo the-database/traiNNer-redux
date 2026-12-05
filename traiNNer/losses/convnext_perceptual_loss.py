@@ -11,6 +11,8 @@ from torchvision.models import (
     ConvNeXt_Tiny_Weights,
 )
 
+from traiNNer.losses.loss_util import dists_statistics_loss, fp16_autocast_active
+from traiNNer.utils import get_root_logger
 from traiNNer.utils.registry import LOSS_REGISTRY
 
 ConvNeXtBackboneName = Literal["convnext_tiny", "convnext_small", "convnext_base"]
@@ -146,7 +148,9 @@ class ConvNeXtPerceptualLoss(nn.Module):
        and matching VGG's multi-scale spatial resolutions (64/32/16/8 on 128px
        crops).
     2. **DISTS-style structure & texture similarity** (per-channel spatial mean,
-       variance, and covariance) + **smooth spatial cosine alignment** across
+       variance, and covariance, with a stabilising constant relative to the
+       feature energy, since these features are signed) + **smooth spatial
+       cosine alignment** across
        every ConvNeXt tap, enforcing sharp localized structure and natural
        texture contrast simultaneously.
     3. **Full-resolution stride-1 undecimated Haar wavelet high-frequency loss**
@@ -225,8 +229,8 @@ class ConvNeXtPerceptualLoss(nn.Module):
             backbone, self.tap_names, dense_stem=dense_stem
         )
 
-        self.c1 = 1e-6
-        self.c2 = 1e-6
+        # input sizes already warned about (see _check_taps)
+        self._warned_sizes: set[tuple[int, int]] = set()
         self.cos_eps = 1e-6
         self.charb_eps = 1e-12
         self._sqrt_charb_eps = math.sqrt(self.charb_eps)
@@ -245,18 +249,46 @@ class ConvNeXtPerceptualLoss(nn.Module):
         )
         self.haar_hf = nn.Buffer(haar_hf)
 
-    def _dists_loss(self, fx: Tensor, fy: Tensor) -> Tensor:
-        mx = fx.mean(dim=(-2, -1), keepdim=True)
-        my = fy.mean(dim=(-2, -1), keepdim=True)
-        dx = fx - mx
-        dy = fy - my
-        vx = dx.square().mean(dim=(-2, -1), keepdim=True)
-        vy = dy.square().mean(dim=(-2, -1), keepdim=True)
-        cxy = (dx * dy).mean(dim=(-2, -1), keepdim=True)
-
-        l_struct = (2.0 * mx * my + self.c1) / (mx.square() + my.square() + self.c1)
-        l_tex = (2.0 * cxy + self.c2) / (vx + vy + self.c2)
-        return (1.0 - 0.5 * (l_struct + l_tex)).mean()
+    def _check_taps(self, hw: tuple[int, int], feats: dict[str, Tensor]) -> float:
+        """Warn once per input size when configured taps are missing or too small
+        for their statistics, and return the factor that keeps the loss on the
+        scale of the full tap set when some are missing."""
+        missing = [t for t in self.tap_names if t not in feats]
+        if not feats and self.wavelet_weight <= 0:
+            raise ValueError(
+                f"ConvNeXtPerceptualLoss: a {hw[1]}x{hw[0]} (width x height) input "
+                "is too small for every configured tap, so the loss would be a "
+                "constant 0. Use larger patches (or a larger aux_crop_size)."
+            )
+        tiny = [
+            t for t, f in feats.items() if self.dists_weight > 0 and f[0, 0].numel() < 4
+        ]
+        if (missing or tiny) and hw not in self._warned_sizes:
+            self._warned_sizes.add(hw)
+            parts = []
+            if missing:
+                parts.append(
+                    f"tap(s) {missing} are skipped (the input is too small for them) "
+                    "and the remaining taps are weighted up to make up for them"
+                )
+            if tiny:
+                parts.append(
+                    f"tap(s) {tiny} have fewer than 4 positions, so their variance "
+                    "and covariance statistics carry little or no signal"
+                )
+            get_root_logger().warning(
+                "ConvNeXtPerceptualLoss on a %dx%d (width x height) input: %s. Use "
+                "larger patches (or a larger aux_crop_size), or drop those taps "
+                "from layer_weights.",
+                hw[1],
+                hw[0],
+                "; ".join(parts),
+            )
+        if not missing or not feats:
+            return 1.0
+        total = sum(abs(w) for w in self.layer_weights.values())
+        present = sum(abs(self.layer_weights[t]) for t in feats)
+        return total / present if present > 0 else 1.0
 
     def _smooth_cosine_loss(self, fx: Tensor, fy: Tensor) -> Tensor:
         # Smoothly equals 1.0 when fx == fy (including all-zero tensors), avoiding
@@ -289,12 +321,21 @@ class ConvNeXtPerceptualLoss(nn.Module):
         ).mean()
 
     def forward(self, pred: Tensor, gt: Tensor) -> Tensor | dict[str, Tensor]:
-        # Run backbone under active autocast on CUDA for speed (fp16/bf16 safe
-        # on ConvNeXt), then compute statistics and wavelet loss in float32.
+        # The backbone follows fp16 autocast, which halves its saved activations,
+        # and runs in float32 otherwise (bf16 included: see fp16_autocast_active).
+        # The statistics, which subtract nearly equal numbers, are always float32.
         gt_det = gt.detach()
-        pred_feats = self.extractor(pred)
-        with torch.no_grad():
-            gt_feats = self.extractor(gt_det)
+        device_type = pred.device.type
+        if fp16_autocast_active(device_type):
+            pred_feats = self.extractor(pred)
+            with torch.no_grad():
+                gt_feats = self.extractor(gt_det)
+        else:
+            with torch.autocast(device_type, enabled=False):
+                pred_feats = self.extractor(pred.float())
+                with torch.no_grad():
+                    gt_feats = self.extractor(gt_det.float())
+        tap_scale = self._check_taps((pred.shape[-2], pred.shape[-1]), pred_feats)
 
         with torch.autocast(pred.device.type, enabled=False):
             pred_f = pred.float()
@@ -310,7 +351,9 @@ class ConvNeXtPerceptualLoss(nn.Module):
                 fy = gt_feats[name].float()
                 tap_loss = pred_f.new_zeros(())
                 if self.dists_weight > 0:
-                    tap_loss = tap_loss + self.dists_weight * self._dists_loss(fx, fy)
+                    tap_loss = tap_loss + self.dists_weight * dists_statistics_loss(
+                        fx, fy
+                    )
                 if self.cosine_weight > 0:
                     tap_loss = tap_loss + self.cosine_weight * self._smooth_cosine_loss(
                         fx, fy
@@ -320,7 +363,7 @@ class ConvNeXtPerceptualLoss(nn.Module):
                         tap_loss
                         + self.feature_weight * self._feature_charbonnier_loss(fx, fy)
                     )
-                tap_loss = tap_loss * self.layer_weights[name]
+                tap_loss = tap_loss * (self.layer_weights[name] * tap_scale)
                 if self.verbose_logging:
                     losses[name] = tap_loss
                 else:

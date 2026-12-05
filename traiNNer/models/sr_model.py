@@ -35,6 +35,7 @@ from traiNNer.losses.convnext_perceptual_loss import ConvNeXtPerceptualLoss
 from traiNNer.losses.dists_loss import DISTSLoss
 from traiNNer.losses.fdl_loss import FDLLoss
 from traiNNer.losses.line_distiller_loss import LineDistillerLoss
+from traiNNer.losses.oklab_wavelet_loss import OklabWaveletLoss
 from traiNNer.losses.perceptual_anime_loss import PerceptualAnimeLoss
 from traiNNer.losses.perceptual_loss import PerceptualLoss
 from traiNNer.losses.resnet_perceptual_loss import ResNetPerceptualLoss
@@ -60,7 +61,16 @@ from traiNNer.utils.types import DataFeed
 # Losses that compile_losses compiles: fixed losses where compiling fuses enough
 # elementwise work to matter (perceptual 43 -> 19 ms, HSLuv 11 -> 3 ms on the SPAN
 # GAN template), with gradients as close to float64 as eager.
-COMPILED_BY_DEFAULT = (PerceptualLoss, HSLuvLoss)
+# The ResNet, ConvNeXt and Oklab losses of the VGG-free stack gain as much
+# (ResNet 32 -> 17 ms and 1.15 -> 0.57 GB, ConvNeXt 46 -> 28 ms and 2.75 -> 1.54 GB,
+# Oklab 2.7 -> 1.2 ms and 1.06 -> 0.19 GB at batch 8, 256 px, fp16).
+COMPILED_BY_DEFAULT = (
+    PerceptualLoss,
+    HSLuvLoss,
+    ResNetPerceptualLoss,
+    ConvNeXtPerceptualLoss,
+    OklabWaveletLoss,
+)
 # Losses that see the aux_crop_size window (besides the GAN loss): (output, target)
 # losses through a feature network that accepts any multiple-of-16 size. AESOPLoss
 # isn't one: its autoencoder needs sides divisible by the scale (32 isn't by 3).

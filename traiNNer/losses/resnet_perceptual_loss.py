@@ -4,10 +4,13 @@ from typing import Literal
 import antialiased_cnns
 import torch
 import torchvision
+from antialiased_cnns.blurpool import BlurPool
 from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
 from torchvision.models import ResNet34_Weights, ResNet50_Weights
 
+from traiNNer.losses.loss_util import dists_statistics_loss, fp16_autocast_active
+from traiNNer.utils import get_root_logger
 from traiNNer.utils.registry import LOSS_REGISTRY
 
 ResNetBackboneName = Literal["resnet34", "resnet50"]
@@ -26,10 +29,12 @@ DEFAULT_LAYER_WEIGHTS: dict[str, float] = {
 class ResNetFeatureExtractor(nn.Module):
     """Frozen multi-scale (anti-aliased) ResNet feature extractor.
 
-    Uses BlurPool shift-invariant ResNet (``antialiased_cnns``) by default so
-    every stride-2 downsample and max-pool is low-pass filtered, eliminating
-    VGG19's max-pooling grid aliasing and crunchy ReLU artifacts while retaining
-    classic pre-Mixup fine-texture and local-contrast sensitivity.
+    Uses the BlurPool ResNet from ``antialiased_cnns`` by default, whose max-pool
+    and strided block convs are low-pass filtered before they subsample. Its
+    pretrained stem is still a plain stride-2 ``conv1`` (``pool_only=True``), so
+    here ``conv1`` runs at stride 1 and a BlurPool does the stride-2 step after
+    the ReLU (the library's ``pool_only=False`` layout, with the same weights).
+    With that, every stride-2 step in the network is low-pass filtered first.
 
     Stays permanently in ``eval()`` mode so BatchNorm running statistics never
     mutate during training, and switches ``conv1`` to replicate padding to avoid
@@ -67,7 +72,9 @@ class ResNetFeatureExtractor(nn.Module):
 
         orig_conv1 = net.conv1
         assert isinstance(orig_conv1, nn.Conv2d)
-        stem_stride = (1, 1) if dense_stem else orig_conv1.stride
+        # stride 1 with dense_stem, and for the anti-aliased net, where the
+        # BlurPool below takes over the stride
+        stem_stride = (1, 1) if dense_stem or antialiased else orig_conv1.stride
         conv1 = nn.Conv2d(
             orig_conv1.in_channels,
             orig_conv1.out_channels,
@@ -84,7 +91,13 @@ class ResNetFeatureExtractor(nn.Module):
 
         self.conv1: nn.Module = conv1
         self.bn1: nn.Module = net.bn1
-        self.relu: nn.Module = net.relu
+        # not in place: the conv1 tap is read after it
+        self.relu: nn.Module = nn.ReLU()
+        self.stem_blur: nn.Module | None = (
+            BlurPool(orig_conv1.out_channels, filt_size=4, stride=2)
+            if antialiased and not dense_stem
+            else None
+        )
         self.maxpool: nn.Module = net.maxpool
         self.requested_taps = set(tap_names)
         self.antialiased = antialiased
@@ -118,28 +131,36 @@ class ResNetFeatureExtractor(nn.Module):
         return super().train(False)
 
     def forward(self, x: Tensor) -> dict[str, Tensor]:
+        """Features of the requested taps. A tap whose input is too small for the
+        network's next downsampling step is left out, with every tap after it."""
         h = (x - self.mean) / self.std
         feats: dict[str, Tensor] = {}
+        # a BlurPool (filter 4) reflect-pads by 2, which needs at least 3 px
+        min_hw = 3 if self.antialiased else 2
 
-        if h.shape[-2] < 7 or h.shape[-1] < 7:
+        if min(h.shape[-2:]) < min_hw:
             return feats
 
-        raw_conv1 = self.conv1(h)
+        # The conv1 tap is read after BatchNorm and the ReLU (and the BlurPool):
+        # like every other tap it is then non-negative, so a channel's mean can't
+        # change sign between prediction and target.
+        h = self.relu(self.bn1(self.conv1(h)))
+        if self.stem_blur is not None:
+            h = self.stem_blur(h)
         if "conv1" in self.requested_taps:
-            feats["conv1"] = raw_conv1
+            feats["conv1"] = h
 
         if not self.layer_names:
             return feats
 
-        min_hw = 3 if self.antialiased else 2
-        if raw_conv1.shape[-2] < min_hw or raw_conv1.shape[-1] < min_hw:
+        # the anti-aliased max-pool is MaxPool(2, stride 1) then a BlurPool
+        if min(h.shape[-2:]) < (min_hw + 1 if self.antialiased else min_hw):
             return feats
 
-        h = self.maxpool(self.relu(self.bn1(raw_conv1)))
+        h = self.maxpool(h)
         for idx, name in enumerate(self.layer_names):
-            # layer2..layer4 downsample by 2x (BlurPool filter_size=4 reflect-pads
-            # by 2, requiring dim >= 3); guard tiny inputs cleanly.
-            if idx > 0 and (h.shape[-2] < min_hw or h.shape[-1] < min_hw):
+            # layer2..layer4 downsample by 2x
+            if idx > 0 and min(h.shape[-2:]) < min_hw:
                 break
             h = self.layers[name](h)
             if name in self.requested_taps:
@@ -149,35 +170,48 @@ class ResNetFeatureExtractor(nn.Module):
 
 @LOSS_REGISTRY.register()
 class ResNetPerceptualLoss(nn.Module):
-    """Shift-invariant anti-aliased ResNet perceptual loss (VGG-free).
+    """Anti-aliased ResNet perceptual loss on feature statistics (VGG-free).
 
-    Replaces VGG19's aliased max-pooling perceptual loss with a BlurPool
-    anti-aliased ResNet (``resnet50`` by default, ~1.7x faster than VGG19)
-    evaluated in float32 for clean gradients without FP16 cancellation noise.
-    Defaults to shift-invariant DISTS-style channel structure & texture
-    matching (``dists_weight=1.0, feature_weight=0.0``), which avoids the
-    4x4 subpixel grid artifacts that pointwise feature losses can reinforce on
-    ``PixelShuffle(4)`` generators, with optional pointwise Charbonnier feature
-    matching, ``dense_stem=True`` (stride-1 ``conv1``), and full-resolution
-    Haar wavelet high-frequency supervision.
+    Compares prediction and target in the features of a BlurPool anti-aliased
+    ResNet (``resnet50`` by default) in which every stride-2 step, including the
+    stem's, is low-pass filtered first. The default
+    (``dists_weight=1.0, feature_weight=0.0``) is a DISTS-style statistics loss
+    per tap and channel: a mean term, which doesn't depend on position, and a
+    covariance term, which compares prediction and target position by position.
+    So it is not shift-invariant: it tolerates small shifts better than the
+    pointwise ``feature_weight`` loss (a 1 px shift of a real 128 px crop scores
+    about 0.2x a 3x3 box blur; see ``structure_blur`` to lower that further),
+    and, because nothing is subsampled without a low-pass, its gradient is
+    close to uniform over the 4x4 pixel phases that a ``PixelShuffle(4)``
+    generator can turn into a grid.
+
+    The backbone follows fp16 AMP and runs in float32 otherwise (bf16 included);
+    the statistics are always computed in float32. Like ``perceptualloss``, it
+    is compiled by default on CUDA (``compile_losses``), where it costs about
+    as much as VGG19 ``perceptualloss``. ``aux_crop_size`` applies to it.
 
     Args:
         loss_weight: Overall weight of the loss.
         backbone: Pretrained ResNet variant: ``'resnet34'`` or ``'resnet50'``.
             Default: ``'resnet50'``.
         antialiased: Use BlurPool anti-aliased weights from
-            ``antialiased_cnns`` instead of standard torchvision ResNet.
-            Default: True.
-        dense_stem: Run ``conv1`` at ``stride=1`` instead of ``stride=2`` for
-            full-resolution ``conv1`` features and 2x denser deeper taps.
-            Default: False.
+            ``antialiased_cnns`` instead of standard torchvision ResNet, and
+            anti-alias the stem as described above. Default: True.
+        dense_stem: Run ``conv1`` at stride 1 without the stride-2 step after
+            it, so every tap is 2x denser. Every layer then holds 4x the
+            activations (about 4x the memory and time). Default: False.
         layer_weights: Optional mapping of tap names (``'conv1'``, ``'layer1'``,
-            ``'layer2'``, ``'layer3'``, ``'layer4'``) to weights.
+            ``'layer2'``, ``'layer3'``, ``'layer4'``) to weights. ``'conv1'`` is
+            read after BatchNorm and the ReLU.
         feature_weight: Weight of optional pointwise Charbonnier feature loss
             across taps. Default: 0.0.
-        dists_weight: Weight of DISTS-style per-channel structure & texture
-            similarity across taps (shift-invariant and grid-free).
-            Default: 1.0.
+        dists_weight: Weight of the DISTS-style per-channel mean and covariance
+            statistics across taps. Default: 1.0.
+        structure_blur: 0, 3 or 5. Above 0, the covariance term compares
+            low-passed features (a binomial filter of that size on each tap), so
+            it tolerates small shifts, and a standard-deviation term keeps the
+            fine-detail energy matched. This loosens how tightly the loss ties
+            detail to its position. Default: 0.
         wavelet_weight: Weight of optional full-resolution stride-1 Haar SWT
             high-frequency (LH/HL/HH) Charbonnier term. Default: 0.0.
         verbose_logging: If True, return individual component losses as a dict.
@@ -193,6 +227,7 @@ class ResNetPerceptualLoss(nn.Module):
         layer_weights: dict[str, float] | None = None,
         feature_weight: float = 0.0,
         dists_weight: float = 1.0,
+        structure_blur: int = 0,
         wavelet_weight: float = 0.0,
         verbose_logging: bool = False,
     ) -> None:
@@ -201,12 +236,15 @@ class ResNetPerceptualLoss(nn.Module):
             raise ValueError(
                 "feature_weight, dists_weight, and wavelet_weight must be >= 0"
             )
+        if structure_blur not in (0, 3, 5):
+            raise ValueError(f"structure_blur must be 0, 3 or 5, got {structure_blur}")
         self.loss_weight = loss_weight
         self.backbone_name = backbone
         self.antialiased = antialiased
         self.dense_stem = dense_stem
         self.feature_weight = feature_weight
         self.dists_weight = dists_weight
+        self.structure_blur = structure_blur
         self.wavelet_weight = wavelet_weight
         self.verbose_logging = verbose_logging
 
@@ -228,9 +266,9 @@ class ResNetPerceptualLoss(nn.Module):
         self.extractor = ResNetFeatureExtractor(
             backbone, self.tap_names, antialiased=antialiased, dense_stem=dense_stem
         )
+        # input sizes already warned about (see _check_taps)
+        self._warned_sizes: set[tuple[int, int]] = set()
 
-        self.c1 = 1e-6
-        self.c2 = 1e-6
         self.charb_eps = 1e-12
         self._sqrt_charb_eps = math.sqrt(self.charb_eps)
 
@@ -252,19 +290,6 @@ class ResNetPerceptualLoss(nn.Module):
             torch.sqrt(diff.square() + self.charb_eps) - self._sqrt_charb_eps
         ).mean()
 
-    def _dists_loss(self, fx: Tensor, fy: Tensor) -> Tensor:
-        mx = fx.mean(dim=(-2, -1), keepdim=True)
-        my = fy.mean(dim=(-2, -1), keepdim=True)
-        dx = fx - mx
-        dy = fy - my
-        vx = dx.square().mean(dim=(-2, -1), keepdim=True)
-        vy = dy.square().mean(dim=(-2, -1), keepdim=True)
-        cxy = (dx * dy).mean(dim=(-2, -1), keepdim=True)
-
-        l_struct = (2.0 * mx * my + self.c1) / (mx.square() + my.square() + self.c1)
-        l_tex = (2.0 * cxy + self.c2) / (vx + vy + self.c2)
-        return (1.0 - 0.5 * (l_struct + l_tex)).mean()
-
     def _wavelet_hf_loss(self, pred: Tensor, gt: Tensor) -> Tensor:
         diff = pred - gt
         b, c, h, w = diff.shape
@@ -272,14 +297,68 @@ class ResNetPerceptualLoss(nn.Module):
         hf_diff = F.conv2d(d_pad, self.haar_hf)
         return self._charbonnier(hf_diff)
 
+    def _check_taps(self, hw: tuple[int, int], feats: dict[str, Tensor]) -> float:
+        """Warn once per input size when configured taps are missing or too small
+        for their statistics, and return the factor that keeps the loss on the
+        scale of the full tap set when some are missing."""
+        missing = [t for t in self.tap_names if t not in feats]
+        if not feats and self.wavelet_weight <= 0:
+            raise ValueError(
+                f"ResNetPerceptualLoss: a {hw[1]}x{hw[0]} (width x height) input is "
+                "too small for every configured tap, so the loss would be a constant "
+                "0. Use larger patches (or a larger aux_crop_size)."
+            )
+        tiny = [
+            t for t, f in feats.items() if self.dists_weight > 0 and f[0, 0].numel() < 4
+        ]
+        if (missing or tiny) and hw not in self._warned_sizes:
+            self._warned_sizes.add(hw)
+            parts = []
+            if missing:
+                parts.append(
+                    f"tap(s) {missing} are skipped (the input is too small for them) "
+                    "and the remaining taps are weighted up to make up for them"
+                )
+            if tiny:
+                parts.append(
+                    f"tap(s) {tiny} have fewer than 4 positions, so their variance "
+                    "and covariance statistics carry little or no signal"
+                )
+            get_root_logger().warning(
+                "ResNetPerceptualLoss on a %dx%d (width x height) input: %s. Use "
+                "larger patches (or a larger aux_crop_size), or drop those taps "
+                "from layer_weights.",
+                hw[1],
+                hw[0],
+                "; ".join(parts),
+            )
+        if not missing or not feats:
+            return 1.0
+        total = sum(abs(w) for w in self.layer_weights.values())
+        present = sum(abs(self.layer_weights[t]) for t in feats)
+        return total / present if present > 0 else 1.0
+
     def forward(self, pred: Tensor, gt: Tensor) -> Tensor | dict[str, Tensor]:
+        # The backbone follows fp16 autocast, which halves its saved activations,
+        # and runs in float32 otherwise (bf16 included: see fp16_autocast_active).
+        # The statistics, which subtract nearly equal numbers, are always float32.
+        gt_det = gt.detach()
+        device_type = pred.device.type
+        if fp16_autocast_active(device_type):
+            pred_feats = self.extractor(pred)
+            with torch.no_grad():
+                gt_feats = self.extractor(gt_det)
+        else:
+            with torch.autocast(device_type, enabled=False):
+                pred_feats = self.extractor(pred.float())
+                with torch.no_grad():
+                    gt_feats = self.extractor(gt_det.float())
+        hw = (pred.shape[-2], pred.shape[-1])
+        tap_scale = self._check_taps(hw, pred_feats)
+
         with torch.autocast(pred.device.type, enabled=False):
             pred_f = pred.float()
-            gt_f = gt.detach().float()
-
-            pred_feats = self.extractor(pred_f)
-            with torch.no_grad():
-                gt_feats = self.extractor(gt_f)
+            gt_f = gt_det.float()
 
             losses: dict[str, Tensor] = {}
             total = pred_f.new_zeros(())
@@ -287,16 +366,18 @@ class ResNetPerceptualLoss(nn.Module):
             for name in self.tap_names:
                 if name not in pred_feats:
                     continue
-                fx = pred_feats[name]
-                fy = gt_feats[name]
+                fx = pred_feats[name].float()
+                fy = gt_feats[name].float()
                 tap_loss = pred_f.new_zeros(())
                 if self.feature_weight > 0:
                     tap_loss = tap_loss + self.feature_weight * self._charbonnier(
                         fx - fy
                     )
                 if self.dists_weight > 0:
-                    tap_loss = tap_loss + self.dists_weight * self._dists_loss(fx, fy)
-                tap_loss = tap_loss * self.layer_weights[name]
+                    tap_loss = tap_loss + self.dists_weight * dists_statistics_loss(
+                        fx, fy, self.structure_blur
+                    )
+                tap_loss = tap_loss * (self.layer_weights[name] * tap_scale)
                 if self.verbose_logging:
                     losses[name] = tap_loss
                 else:
