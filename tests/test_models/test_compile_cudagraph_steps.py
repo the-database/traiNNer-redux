@@ -120,3 +120,28 @@ def test_teacher_output_is_not_an_inference_tensor(
     assert not model.gt.is_inference()
     # and a training step with it as the target runs
     model.optimize_parameters(1, 0, True)
+
+
+@pytest.mark.parametrize("compiling", [False, True])
+def test_hat_caches_are_not_kept_while_compiling(
+    monkeypatch: MonkeyPatch, compiling: bool
+) -> None:
+    """HAT and HATX cache the window permutations and region masks they build in a
+    forward. While being compiled, those tensors are CUDA graph outputs under
+    max-autotune or reduce-overhead, whose memory a later step reuses, so they're
+    built but not kept then."""
+    from traiNNer.archs.hat_arch import HAB
+    from traiNNer.archs.hatx_arch import HybridAttention
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    hab = HAB(16, (16, 16), num_heads=2, window_size=8, shift_size=4)
+    attn = HybridAttention(16, num_heads=2, window_size=8, channel=False)
+    first = hab._window_perms(16, 16, torch.device("cpu"))  # noqa: SLF001
+    region = attn._region(16, 16, 4, torch.device("cpu"), False)  # noqa: SLF001
+    perms = attn._perms(16, 16, 4, torch.device("cpu"))  # noqa: SLF001
+    # the same values either way
+    assert torch.equal(first[1][first[0]], torch.arange(16 * 16))
+    assert region.shape[-1] == region.shape[-2]
+    assert torch.equal(perms[1][perms[0]], torch.arange(16 * 16))
+    assert (len(hab._perms) == 0) == compiling  # noqa: SLF001
+    assert (len(attn._cache) == 0) == compiling  # noqa: SLF001

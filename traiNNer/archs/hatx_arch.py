@@ -138,18 +138,20 @@ class HybridAttention(nn.Module):
 
     def _region(self, h, w, s, device, flex):
         key = (h, w, s, str(device), flex)
-        if key not in self._cache:
+        if key in self._cache:
+            return self._cache[key]
+        r = _regions(h, w, self.window_size, s)
+        if flex:
+            r = r.to(device=device, dtype=torch.int32)
+            r = F.pad(r, (0, -r.shape[1] % 128))
+        else:
+            r = ((r.unsqueeze(1) - r.unsqueeze(2)).ne(0).float() * -100.0).to(device)
+        # Not kept while compiling: under a compile mode with CUDA graphs it is a
+        # graph output, whose memory a later step reuses.
+        if not torch.compiler.is_compiling():
             self._cache.clear()  # one image size at a time (validation sees many)
-            r = _regions(h, w, self.window_size, s)
-            if flex:
-                r = r.to(device=device, dtype=torch.int32)
-                r = F.pad(r, (0, -r.shape[1] % 128))
-            else:
-                r = ((r.unsqueeze(1) - r.unsqueeze(2)).ne(0).float() * -100.0).to(
-                    device
-                )
             self._cache[key] = r
-        return self._cache[key]
+        return r
 
     def _window(self, qkv, h, w, shift, flex):
         ws, nh = self.window_size, self.num_heads
@@ -203,13 +205,17 @@ class HybridAttention(nn.Module):
     def _perms(self, h, w, shift, device):
         # the image tokens in window order (rolled by -shift, then window-partitioned), and back
         key = ("perm", h, w, shift, str(device))
-        if key not in self._cache:
-            idx = torch.arange(h * w).view(1, h, w, 1)
-            if shift:
-                idx = torch.roll(idx, shifts=(-shift, -shift), dims=(1, 2))
-            perm = window_partition(idx, self.window_size).reshape(-1).to(device)
-            self._cache[key] = (perm, torch.argsort(perm))
-        return self._cache[key]
+        if key in self._cache:
+            return self._cache[key]
+        idx = torch.arange(h * w).view(1, h, w, 1)
+        if shift:
+            idx = torch.roll(idx, shifts=(-shift, -shift), dims=(1, 2))
+        perm = window_partition(idx, self.window_size).reshape(-1).to(device)
+        perms = (perm, torch.argsort(perm))
+        # not kept while compiling, as in _region
+        if not torch.compiler.is_compiling():
+            self._cache[key] = perms
+        return perms
 
     def _window_tokens(self, qkv, b, h, w, shift):
         """_window on FlexAttention for qkv already in window order: (b, h*w, 3c) -> (b, h*w, c)."""
