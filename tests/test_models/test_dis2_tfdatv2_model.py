@@ -328,7 +328,8 @@ def test_graph_step_is_rerecorded_without_flow_loss_after_anneal(
         logged.append(set(model.get_current_log()))
         model.reset_current_log()
     # weight 0.1 * (1 - it/3): > 0 for it 1, 2; 0 from it 3 on
-    assert fake.keys == [(True, True)] * 2 + [(True, False)] * 3
+    # (apply_gradient, aux_state, d_reg): no GAN here, so never a penalty step
+    assert fake.keys == [(True, True, False)] * 2 + [(True, False, False)] * 3
     assert fake.resets == 1
     assert ["l_g_flow_aux" in keys for keys in logged] == [True] * 2 + [False] * 3
 
@@ -340,5 +341,5 @@ def test_graph_step_resumed_after_anneal_never_records_flow_loss(
     for update in (10, 11):
         _step(model, update)
         assert "l_g_flow_aux" not in model.get_current_log()
-    assert fake.keys == [(True, False)] * 2
+    assert fake.keys == [(True, False, False)] * 2
     assert fake.resets == 0

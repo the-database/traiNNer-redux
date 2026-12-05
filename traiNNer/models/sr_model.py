@@ -34,6 +34,7 @@ from traiNNer.losses.contextual_loss import ContextualLoss
 from traiNNer.losses.convnext_perceptual_loss import ConvNeXtPerceptualLoss
 from traiNNer.losses.dists_loss import DISTSLoss
 from traiNNer.losses.fdl_loss import FDLLoss
+from traiNNer.losses.gan_loss import input_gradient_penalty
 from traiNNer.losses.line_distiller_loss import LineDistillerLoss
 from traiNNer.losses.oklab_wavelet_loss import OklabWaveletLoss
 from traiNNer.losses.perceptual_anime_loss import PerceptualAnimeLoss
@@ -308,6 +309,9 @@ class SRModel(BaseModel):
             self._aux_crop_labels: set[str] = set()
             # set in init_training_settings
             self.has_temporal_loss = False
+            self.d_r1_weight = 0.0
+            self.d_r2_weight = 0.0
+            self.d_reg_interval = 1
 
             self.ema_decay = 0
             self.net_g_ema: EMA | None = None
@@ -502,6 +506,21 @@ class SRModel(BaseModel):
                 "nothing. Set temporal_window to 1 or add a temporal loss.",
                 train_ds.temporal_window,
                 train_ds.temporal_window - 1,
+            )
+
+        # R1/R2 gradient penalties of the GAN loss (on by default for rpgan),
+        # applied on every d_reg_interval-th discriminator update
+        cri_gan = self.losses.get("l_g_gan")
+        self.d_r1_weight = float(getattr(cri_gan, "r1_weight", 0.0))
+        self.d_r2_weight = float(getattr(cri_gan, "r2_weight", 0.0))
+        self.d_reg_interval = int(getattr(cri_gan, "reg_interval", 1))
+        if self.net_d is not None and (self.d_r1_weight > 0 or self.d_r2_weight > 0):
+            logger.info(
+                "Discriminator gradient penalties: R1 weight %g (real images), R2 "
+                "weight %g (generated images), on every %s discriminator update.",
+                self.d_r1_weight,
+                self.d_r2_weight,
+                "" if self.d_reg_interval == 1 else f"{self.d_reg_interval}th",
             )
 
         if not self.has_gan:
@@ -983,8 +1002,16 @@ class SRModel(BaseModel):
         if self._real_hr is not None:
             inputs["real_hr"] = self._real_hr
 
+        # lazy regularization: the gradient penalties run on every
+        # d_reg_interval-th update (on each of its microbatches)
+        d_reg = (
+            self.net_d is not None
+            and (self.d_r1_weight > 0 or self.d_r2_weight > 0)
+            and current_iter % self.d_reg_interval == 0
+        )
+
         def step(inp: dict[str, Tensor]) -> TrainStepOutputs:
-            return self._train_step(inp, apply_gradient)
+            return self._train_step(inp, apply_gradient, d_reg)
 
         if self.cuda_graph_step is not None:
             # The arch's own Python-side branches (whether its forward computes
@@ -997,7 +1024,7 @@ class SRModel(BaseModel):
                     self.cuda_graph_step.reset()
                 self._graph_aux_state = aux_state
             loss_dict, l_g_finite, self.output = self.cuda_graph_step(
-                (apply_gradient, aux_state), inputs, step
+                (apply_gradient, aux_state, d_reg), inputs, step
             )
         else:
             loss_dict, l_g_finite, self.output = step(inputs)
@@ -1034,12 +1061,34 @@ class SRModel(BaseModel):
         if self.net_g_ema is not None and apply_gradient:
             self.net_g_ema.update()
 
+    def _d_grad_penalty(self, img: Tensor) -> Tensor:
+        """The gradient penalty of net_d at ``img`` (R1 for real images, R2 for
+        generated ones): see ``input_gradient_penalty``."""
+        assert self.net_d is not None
+        assert self.scaler_d is not None
+        # a float32 leaf of its own (the generator's output can be fp16, or an
+        # inference tensor when only the discriminator trains)
+        inp = img.detach().to(torch.float32, copy=True).requires_grad_(True)
+        with torch.autocast(
+            device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp
+        ):
+            pred = self.net_d(inp)
+        if not isinstance(pred, Tensor):
+            raise TypeError(
+                "r1_weight/r2_weight need a discriminator that returns one tensor, "
+                f"got {type(pred).__name__}. Set them to 0 for this discriminator."
+            )
+        return input_gradient_penalty(pred, inp, grad_scaler_scale(self.scaler_d))
+
     def _train_step(
-        self, inputs: dict[str, Tensor], apply_gradient: bool
+        self, inputs: dict[str, Tensor], apply_gradient: bool, d_reg: bool = False
     ) -> TrainStepOutputs:
         """Forward, backward and, with ``apply_gradient``, the optimizer step for one
         batch. It does only GPU work so that it can be recorded as a CUDA graph: state
         kept between steps is updated in place and the losses stay on the GPU.
+
+        With ``d_reg``, the discriminator's update also gets the R1/R2 gradient
+        penalties.
         """
         # https://github.com/Corpsecreate/neosr/blob/2ee3e7fe5ce485e070744158d4e31b8419103db0/neosr/models/default.py#L328
         assert self.scaler_d is not None
@@ -1419,6 +1468,29 @@ class SRModel(BaseModel):
                 loss_dict["out_d_fake"] = torch.mean(fake_d_pred.detach())
 
             self.scaler_d.scale((l_d_real + l_d_fake) / self.accum_iters).backward()
+
+            if d_reg:
+                # One penalty at a time, each with its own backward into the same
+                # .grad, so only one double-backward graph is alive at once. The
+                # penalty is scaled by the interval to make up for the updates
+                # without it.
+                reg_scale = self.d_reg_interval / self.accum_iters
+                if self.d_r1_weight > 0:
+                    l_d_r1 = (0.5 * self.d_r1_weight) * self._d_grad_penalty(
+                        apply_window(
+                            real_hr if real_hr is not None else gt_spatial, window
+                        )
+                    )
+                    loss_dict["l_d_r1"] = l_d_r1.detach()
+                    self.scaler_d.scale(l_d_r1 * reg_scale).backward()
+                    del l_d_r1
+                if self.d_r2_weight > 0:
+                    l_d_r2 = (0.5 * self.d_r2_weight) * self._d_grad_penalty(
+                        apply_window(output, window)
+                    )
+                    loss_dict["l_d_r2"] = l_d_r2.detach()
+                    self.scaler_d.scale(l_d_r2 * reg_scale).backward()
+                    del l_d_r2
 
             if apply_gradient:
                 if self.grad_sync is not None:

@@ -7,6 +7,8 @@ from torch.nn import functional as F  # noqa: N812
 from traiNNer.utils.registry import LOSS_REGISTRY
 
 USE_BOOL_TARGET = {"wgan", "wgan_softplus", "rpgan"}
+# default r1_weight and r2_weight for gan_type rpgan
+RPGAN_DEFAULT_REG_WEIGHT = 1.0
 
 
 @LOSS_REGISTRY.register()
@@ -15,7 +17,23 @@ class GANLoss(nn.Module):
 
     Args:
         gan_type (str): Support 'vanilla', 'lsgan', 'wgan', 'wgan_softplus',
-            'hinge', 'rpgan' (Relativistic Pairing GAN from R3GAN).
+            'hinge', 'rpgan'.
+
+            'rpgan' is the relativistic pairing objective used by R3GAN:
+            ``softplus(-(D(real) - D(fake)))`` for the discriminator and the
+            mirror image for the generator. R3GAN pairs it with the R1 and R2
+            gradient penalties, which is what makes it converge; they are on by
+            default for 'rpgan' here (see ``r1_weight``). Without them the
+            objective alone can oscillate.
+
+            What gets paired depends on the discriminator's output. Each output
+            logit is paired with the logit at the same index of the other
+            image of the same sample, so: per pixel for ``dunet`` and
+            ``unetdiscriminatorsn`` (one logit per pixel), per sample for
+            discriminators with one logit per image (``vggstylediscriminator``),
+            per patch for ``patchgandiscriminatorsn``, and only as a batch mean
+            for ``multiscalepatchgandiscriminatorsn``, which returns one scalar
+            for the whole batch.
         real_label_val (float): The value for real label. Default: 1.0.
         fake_label_val (float): The value for fake label. Default: 0.0.
         loss_weight (float): Loss weight. Default: 1.0.
@@ -25,6 +43,20 @@ class GANLoss(nn.Module):
             discriminator outputs for ``rpgan`` (prevents shift-invariant
             relativistic logits from drifting into FP16 precision loss).
             Default: 0.001.
+        r1_weight (float | None): Weight (gamma) of the R1 gradient penalty on
+            real images, ``gamma / 2 * E[|grad_x D(x)|^2]``, added to the
+            discriminator's loss. The squared gradient norm is averaged over
+            the discriminator's output logits, so the weight means the same for
+            a per-pixel discriminator at any patch size. None uses the default
+            for the ``gan_type``: 1.0 for 'rpgan', 0 (off) for the others.
+            Default: None.
+        r2_weight (float | None): The same penalty on generated images (R2).
+            None uses the default for the ``gan_type``, as for ``r1_weight``.
+            Default: None.
+        reg_interval (int): The penalties are computed on every
+            ``reg_interval``-th discriminator update and scaled up by it (lazy
+            regularization, as in StyleGAN2), since each one costs an extra
+            discriminator forward and a double backward. Default: 16.
     """
 
     def __init__(
@@ -34,10 +66,23 @@ class GANLoss(nn.Module):
         real_label_val: float = 1.0,
         fake_label_val: float = 0.0,
         drift_weight: float = 0.001,
+        r1_weight: float | None = None,
+        r2_weight: float | None = None,
+        reg_interval: int = 16,
     ) -> None:
         super().__init__()
         if drift_weight < 0:
             raise ValueError(f"drift_weight must be >= 0, got {drift_weight}")
+        default_reg = RPGAN_DEFAULT_REG_WEIGHT if gan_type == "rpgan" else 0.0
+        self.r1_weight = default_reg if r1_weight is None else r1_weight
+        self.r2_weight = default_reg if r2_weight is None else r2_weight
+        if self.r1_weight < 0 or self.r2_weight < 0:
+            raise ValueError(
+                f"r1_weight and r2_weight must be >= 0, got {r1_weight} and {r2_weight}"
+            )
+        if reg_interval < 1:
+            raise ValueError(f"reg_interval must be >= 1, got {reg_interval}")
+        self.reg_interval = reg_interval
         self.gan_type = gan_type
         self.is_relativistic = gan_type == "rpgan"
         self.loss_weight = loss_weight
@@ -130,7 +175,7 @@ class GANLoss(nn.Module):
         if self.gan_type == "rpgan":
             input_f = input.float()
             if ref is not None:
-                # Relativistic pairing (R3GAN) computed in FP32:
+                # Relativistic pairing (RpGAN) computed in FP32:
                 # target_is_real=True (G fake-vs-real or D real-vs-fake): softplus(-(input - ref))
                 # target_is_real=False (D fake-vs-real): softplus(-(ref - input))
                 ref_f = ref.float()
@@ -168,9 +213,19 @@ class MultiScaleGANLoss(GANLoss):
         real_label_val: float = 1.0,
         fake_label_val: float = 0.0,
         drift_weight: float = 0.001,
+        r1_weight: float | None = None,
+        r2_weight: float | None = None,
+        reg_interval: int = 16,
     ) -> None:
         super().__init__(
-            loss_weight, gan_type, real_label_val, fake_label_val, drift_weight
+            loss_weight,
+            gan_type,
+            real_label_val,
+            fake_label_val,
+            drift_weight,
+            r1_weight,
+            r2_weight,
+            reg_interval,
         )
 
     def forward(
@@ -225,6 +280,49 @@ def r1_penalty(real_pred: Tensor, real_img: Tensor) -> Tensor:
     )[0]
     grad_penalty = grad_real.pow(2).view(grad_real.shape[0], -1).sum(1).mean()
     return grad_penalty
+
+
+def input_gradient_penalty(
+    pred: Tensor, inp: Tensor, grad_scale: Tensor | float = 1.0
+) -> Tensor:
+    """Zero-centered gradient penalty ``E[|grad_inp D(inp)|^2]`` for R1 (``inp`` is
+    real) and R2 (``inp`` is generated), averaged over the discriminator's logits.
+
+    ``pred = D(inp)`` may be one logit per sample, a map of logits per sample, or
+    one scalar for the batch. The squared gradient norm of every logit is wanted,
+    but one backward pass only gives the gradient of one scalar. So the logits are
+    summed with random signs: the cross terms between logits cancel in
+    expectation, which makes the squared norm of that one gradient an unbiased
+    estimate of the sum over logits (exact when a sample has one logit). Dividing
+    by the number of logits per sample then keeps the value independent of the
+    output resolution of a per-pixel discriminator.
+
+    Args:
+        pred: Discriminator output for ``inp``, still attached to its graph.
+        inp: The discriminator input, a leaf with ``requires_grad``.
+        grad_scale: Under fp16 AMP, the GradScaler's scale: the first backward is
+            scaled by it so the fp16 gradients don't underflow, and unscaled
+            again before squaring (the PyTorch AMP gradient-penalty recipe).
+    """
+    pred_f = pred.float()
+    signs = torch.randint_like(pred_f, 2) * 2 - 1
+    # The probe is a mean, not a sum, like the GAN loss the GradScaler's scale is
+    # tuned for: a sum would start the backward at +-grad_scale per logit, which
+    # overflows fp16 at the default scale of 65536. Undone right after.
+    n = pred_f.numel()
+    (grad,) = autograd.grad(
+        outputs=(pred_f * signs).sum() * (grad_scale / n),
+        inputs=inp,
+        create_graph=True,
+    )
+    grad = grad.float() * (n / grad_scale)
+    # The mean over the batch and each sample's logits. A 0-dim pred is a mean
+    # over the batch already, which made every sample's gradient 1/batch as large.
+    denom = pred_f.numel() if pred_f.dim() > 0 else 1.0 / inp.shape[0]
+    penalty = grad.square().sum() / denom
+    # 0 * pred: parameters the penalty has no gradient for (the last layer's
+    # bias) stay in the graph, which DistributedDataParallel requires
+    return penalty + 0.0 * pred_f.sum()
 
 
 def g_path_regularize(
