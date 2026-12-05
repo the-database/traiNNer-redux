@@ -1564,6 +1564,26 @@ def test_two_images_with_one_stem_pair_as_before(tmp_path: Path) -> None:
     assert _pair_names(_tmpl_ds(gt, lq_plain, "{}")) == [("0001.png", "0001.png")]
 
 
+def test_folder_pairing_does_not_depend_on_listing_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Linux filesystems list a folder in no particular order; reversing the
+    # listing must not change which of two same-stem images pairs
+    from traiNNer.data import data_util
+
+    listing = data_util.scandir
+
+    def reversed_scandir(*args: object, **kwargs: object) -> list[str]:
+        return sorted(listing(*args, **kwargs), reverse=True)  # pyright: ignore[reportArgumentType]
+
+    gt_files = {"0001.jpg": _encode_png(32, 32, seed=1)}
+    gt_files["0001.png"] = _encode_png(32, 32, seed=2)
+    gt = _tmpl_side(tmp_path, "gt", False, gt_files)
+    lq = _tmpl_side(tmp_path, "lq", False, {"0001.png": _encode_png(8, 8, seed=1)})
+    monkeypatch.setattr(data_util, "scandir", reversed_scandir)
+    assert _pair_names(_tmpl_ds(gt, lq, "{}")) == [("0001.png", "0001.png")]
+
+
 def test_sidecars_in_a_subfolder_are_left_out(tmp_path: Path) -> None:
     # folder scans on Windows give sub\README, which must still count as one
     gt_files = {f"sub/{i:04d}.png": _encode_png(32, 32, seed=i) for i in range(1, 3)}

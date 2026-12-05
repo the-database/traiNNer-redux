@@ -428,7 +428,9 @@ def paired_paths_from_folder(
         folder, is_zip = args
         if is_zip:
             return list_zip_members(folder)
-        return list(scandir(folder, recursive=True))
+        # sorted, so pairing doesn't depend on the filesystem's listing order
+        # (zip listings are already sorted)
+        return sorted(scandir(folder, recursive=True))
 
     with ThreadPoolExecutor() as executor:
         folder_scans = list(
