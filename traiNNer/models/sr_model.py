@@ -31,10 +31,13 @@ from traiNNer.losses import build_loss
 from traiNNer.losses.adists_loss import ADISTSLoss
 from traiNNer.losses.basic_loss import HSLuvLoss
 from traiNNer.losses.contextual_loss import ContextualLoss
+from traiNNer.losses.convnext_perceptual_loss import ConvNeXtPerceptualLoss
 from traiNNer.losses.dists_loss import DISTSLoss
+from traiNNer.losses.fdl_loss import FDLLoss
 from traiNNer.losses.line_distiller_loss import LineDistillerLoss
 from traiNNer.losses.perceptual_anime_loss import PerceptualAnimeLoss
 from traiNNer.losses.perceptual_loss import PerceptualLoss
+from traiNNer.losses.resnet_perceptual_loss import ResNetPerceptualLoss
 from traiNNer.metrics import calculate_metric
 from traiNNer.models.base_model import BaseModel, val_dataset_identity
 from traiNNer.utils import get_root_logger, imwrite, tensor2img
@@ -63,6 +66,9 @@ COMPILED_BY_DEFAULT = (PerceptualLoss, HSLuvLoss)
 # isn't one: its autoencoder needs sides divisible by the scale (32 isn't by 3).
 AUX_CROP_LOSSES = (
     PerceptualLoss,
+    ConvNeXtPerceptualLoss,
+    ResNetPerceptualLoss,
+    FDLLoss,
     DISTSLoss,
     ADISTSLoss,
     ContextualLoss,
@@ -465,6 +471,22 @@ class SRModel(BaseModel):
 
         assert self.losses, "At least one loss must be defined."
 
+        has_temporal_loss = any(
+            getattr(loss, "is_temporal", False) for loss in self.losses.values()
+        )
+        if has_temporal_loss:
+            train_ds = self.opt.datasets.get("train")
+            if (
+                train_ds is not None
+                and train_ds.type.lower() == "pairedvideodataset"
+                and train_ds.temporal_window < 2
+            ):
+                raise ValueError(
+                    "Temporal losses (such as SpatioTemporalLoss) require "
+                    "datasets.train.temporal_window >= 2 (recommended: 3) when "
+                    "using PairedVideoDataset."
+                )
+
         if not self.has_gan:
             # warn that discriminator network / optimizer won't be used if enabled
             if self.opt.network_d is not None:
@@ -823,9 +845,12 @@ class SRModel(BaseModel):
                 mode=mode,
             ).to(memory_format=self.memory_format)
         else:
-            self.lq = data["lq"].to(
+            lq_raw = data["lq"]
+            self.lq = lq_raw.to(
                 self.device,
-                memory_format=self.memory_format,
+                memory_format=self.memory_format
+                if lq_raw.ndim == 4
+                else torch.preserve_format,
                 non_blocking=True,
             )
             if self.net_g_teacher is not None and not self._eco_enabled:
@@ -837,9 +862,12 @@ class SRModel(BaseModel):
                 # update overwrites.
                 self.gt = teacher_out.clone(memory_format=self.memory_format)
             elif "gt" in data:
-                self.gt = data["gt"].to(
+                gt_raw = data["gt"]
+                self.gt = gt_raw.to(
                     self.device,
-                    memory_format=self.memory_format,
+                    memory_format=self.memory_format
+                    if gt_raw.ndim == 4
+                    else torch.preserve_format,
                     non_blocking=True,
                 )
 
@@ -1036,6 +1064,7 @@ class SRModel(BaseModel):
         )
         d_fake_in: Tensor | None = None
         d_fake_pred: Tensor | None = None
+        d_real_pred: Tensor | None = None
         l_g_gan_term: Tensor | None = None
 
         # optimize net_d
@@ -1050,17 +1079,53 @@ class SRModel(BaseModel):
             lq_rgb, self.opt.input_pixel_format
         )  # lq: input_pixel_format
 
+        is_temporal_seq = gt.ndim == 5
+        if is_temporal_seq:
+            b_size, k_frames = gt.shape[0], gt.shape[1]
+            clip_size = lq.shape[1] - k_frames + 1
+            assert clip_size >= 1, (
+                f"Expected lq temporal length ({lq.shape[1]}) >= gt temporal length ({k_frames})"
+            )
+            mid_frame = k_frames // 2
+            gt_spatial = gt[:, mid_frame]
+            lq_center_window = lq[:, mid_frame : mid_frame + clip_size]
+            lq_center_rgb = lq_rgb[:, mid_frame + clip_size // 2]
+        else:
+            b_size, k_frames, clip_size, mid_frame = gt.shape[0], 1, 1, 0
+            gt_spatial = gt
+            lq_center_window = lq
+            lq_center_rgb = (
+                lq_rgb[:, lq_rgb.shape[1] // 2] if lq_rgb.ndim == 5 else lq_rgb
+            )
+
         # one random window per step for the aux losses and both D terms (aux_crop.py)
-        window = aux_window(self.aux_crop_size, gt)
+        window = aux_window(self.aux_crop_size, gt_spatial)
 
         with torch.autocast(
             device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp
         ):
             if self.optimizer_g is not None:
-                output = self.net_g(lq)  # output: output_pixel_format
-                output = pixelformat2rgb_pt(
-                    output, gt, self.opt.output_pixel_format
-                )  # output: rgb
+                output_seq: Tensor | None = None
+                if is_temporal_seq:
+                    lq_windows = torch.stack(
+                        [lq[:, t : t + clip_size] for t in range(k_frames)], dim=1
+                    )
+                    lq_flat = lq_windows.reshape(
+                        b_size * k_frames, clip_size, *lq.shape[2:]
+                    )
+                    gt_flat = gt.reshape(b_size * k_frames, *gt.shape[2:])
+                    output_flat = pixelformat2rgb_pt(
+                        self.net_g(lq_flat), gt_flat, self.opt.output_pixel_format
+                    )
+                    output_seq = output_flat.reshape(
+                        b_size, k_frames, *output_flat.shape[1:]
+                    )
+                    output = output_seq[:, mid_frame]
+                else:
+                    output = self.net_g(lq)  # output: output_pixel_format
+                    output = pixelformat2rgb_pt(
+                        output, gt_spatial, self.opt.output_pixel_format
+                    )  # output: rgb
 
                 assert isinstance(output, Tensor)
                 l_g_total = torch.zeros((), device=output.device)
@@ -1070,68 +1135,105 @@ class SRModel(BaseModel):
                 lq_target = None
 
                 for label, loss in self.losses.items():
-                    target = gt
+                    is_temporal_loss = bool(getattr(loss, "is_temporal", False))
 
-                    if loss.loss_weight < 0:
-                        if lq_target is None:
-                            with torch.inference_mode():
-                                lq_target = torch.clamp(
-                                    F.interpolate(
-                                        lq_rgb,
-                                        scale_factor=self.opt.scale,
-                                        mode="bicubic",
-                                        antialias=True,
-                                    ),
-                                    0,
-                                    1,
-                                )
-                        target = lq_target
-
-                    if label == "l_g_gan":
-                        assert self.net_d is not None
-                        if reuse_fake:
-                            # full size, so the gradient handed back to output in
-                            # the backward below has output's shape
-                            d_fake_in = output.detach().requires_grad_(True)
-                            d_fake_pred = self.net_d(apply_window(d_fake_in, window))
-                            fake_g_pred = d_fake_pred
-                        else:
-                            fake_g_pred = self.net_d(apply_window(output, window))
-                        l_g_loss = loss(fake_g_pred, True, is_disc=False)
-
-                        if self.adaptive_d:
-                            l_g_gan_ema = (
-                                self.adaptive_d_ema_decay * self.l_g_gan_ema
-                                + (1 - self.adaptive_d_ema_decay) * l_g_loss.detach()
+                    if is_temporal_loss:
+                        if output_seq is None:
+                            raise ValueError(
+                                f"Temporal loss '{label}' requires 5D sequence targets "
+                                "(B, T, C, H, W). For PairedVideoDataset, set "
+                                "datasets.train.temporal_window >= 2."
                             )
-
-                            if (
-                                l_g_gan_ema
-                                > self.l_g_gan_ema * self.adaptive_d_threshold
-                            ):
-                                skip_d_update = True
-                                self.optimizers_skipped[1] = True
-                                # print(current_iter, "skip_d_update")
-
-                            self.l_g_gan_ema = l_g_gan_ema
-
-                    elif label == "l_g_ldl":
-                        assert self.net_g_ema is not None, (
-                            "ema_decay must be enabled for LDL loss"
-                        )
-                        with torch.inference_mode():
-                            output_ema = pixelformat2rgb_pt(
-                                self.net_g_ema(lq),
-                                gt,
-                                self.opt.output_pixel_format,
-                            )
-                        l_g_loss = loss(output, output_ema, target)
-                    elif label in self._aux_crop_labels:
-                        l_g_loss = loss(
-                            apply_window(output, window), apply_window(target, window)
-                        )
+                        l_g_loss = loss(output_seq, gt)
                     else:
-                        l_g_loss = loss(output, target)
+                        target = gt_spatial
+
+                        if loss.loss_weight < 0:
+                            if lq_target is None:
+                                with torch.inference_mode():
+                                    lq_target = torch.clamp(
+                                        F.interpolate(
+                                            lq_center_rgb,
+                                            scale_factor=self.opt.scale,
+                                            mode="bicubic",
+                                            antialias=True,
+                                        ),
+                                        0,
+                                        1,
+                                    )
+                            target = lq_target
+
+                        if label == "l_g_gan":
+                            assert self.net_d is not None
+                            if reuse_fake:
+                                # full size, so the gradient handed back to output in
+                                # the backward below has output's shape
+                                d_fake_in = output.detach().requires_grad_(True)
+                                d_fake_pred = self.net_d(
+                                    apply_window(d_fake_in, window)
+                                )
+                                fake_g_pred = d_fake_pred
+                            else:
+                                fake_g_pred = self.net_d(apply_window(output, window))
+                            if getattr(loss, "is_relativistic", False):
+                                real_in = apply_window(
+                                    real_hr if real_hr is not None else gt_spatial,
+                                    window,
+                                )
+                                if reuse_fake:
+                                    # Reuse this real forward for D's update too
+                                    # (net_d params already have requires_grad=True,
+                                    # and ref is detached for G's loss).
+                                    real_pred: Tensor = self.net_d(real_in)
+                                    d_real_pred = real_pred
+                                    real_g_pred = real_pred.detach()
+                                else:
+                                    with torch.no_grad():
+                                        real_g_pred = self.net_d(real_in)
+                                l_g_loss = loss(
+                                    fake_g_pred,
+                                    True,
+                                    is_disc=False,
+                                    ref=real_g_pred,
+                                )
+                            else:
+                                l_g_loss = loss(fake_g_pred, True, is_disc=False)
+
+                            if self.adaptive_d:
+                                l_g_gan_ema = (
+                                    self.adaptive_d_ema_decay * self.l_g_gan_ema
+                                    + (1 - self.adaptive_d_ema_decay)
+                                    * l_g_loss.detach()
+                                )
+
+                                if (
+                                    l_g_gan_ema
+                                    > self.l_g_gan_ema * self.adaptive_d_threshold
+                                ):
+                                    skip_d_update = True
+                                    self.optimizers_skipped[1] = True
+                                    # print(current_iter, "skip_d_update")
+
+                                self.l_g_gan_ema = l_g_gan_ema
+
+                        elif label == "l_g_ldl":
+                            assert self.net_g_ema is not None, (
+                                "ema_decay must be enabled for LDL loss"
+                            )
+                            with torch.inference_mode():
+                                output_ema = pixelformat2rgb_pt(
+                                    self.net_g_ema(lq_center_window),
+                                    gt_spatial,
+                                    self.opt.output_pixel_format,
+                                )
+                            l_g_loss = loss(output, output_ema, target)
+                        elif label in self._aux_crop_labels:
+                            l_g_loss = loss(
+                                apply_window(output, window),
+                                apply_window(target, window),
+                            )
+                        else:
+                            l_g_loss = loss(output, target)
 
                     if isinstance(l_g_loss, dict):
                         for sublabel, loss_val in l_g_loss.items():
@@ -1242,7 +1344,11 @@ class SRModel(BaseModel):
                     self.optimizer_g.zero_grad(set_to_none=set_to_none)
             else:
                 with torch.inference_mode():
-                    output = self.net_g(lq_rgb)
+                    output = self.net_g(
+                        lq_rgb[:, mid_frame : mid_frame + clip_size]
+                        if is_temporal_seq
+                        else lq_rgb
+                    )
                     assert isinstance(output, Tensor)
 
         cri_gan = self.losses.get("l_g_gan")
@@ -1267,12 +1373,15 @@ class SRModel(BaseModel):
                 # fidelity losses; D must see the pre-ECO real HR to stay
                 # anchored to the true distribution. real_hr is None when
                 # ECO is off, falling back to gt (normal behavior).
-                real_d_pred = self.net_d(
-                    apply_window(real_hr if real_hr is not None else gt, window)
+                real_d_pred = (
+                    d_real_pred
+                    if d_real_pred is not None
+                    else self.net_d(
+                        apply_window(
+                            real_hr if real_hr is not None else gt_spatial, window
+                        )
+                    )
                 )
-                l_d_real = cri_gan(real_d_pred, True, is_disc=True)
-                loss_dict["l_d_real"] = l_d_real
-                loss_dict["out_d_real"] = torch.mean(real_d_pred.detach())
                 # fake: the same values and D weights as the generator's GAN loss saw,
                 # since optimizer_d hasn't stepped since then
                 fake_d_pred = (
@@ -1280,7 +1389,18 @@ class SRModel(BaseModel):
                     if d_fake_pred is not None
                     else self.net_d(apply_window(output.detach(), window))
                 )
-                l_d_fake = cri_gan(fake_d_pred, False, is_disc=True)
+                if getattr(cri_gan, "is_relativistic", False):
+                    l_d_real = cri_gan(
+                        real_d_pred, True, is_disc=True, ref=fake_d_pred.detach()
+                    )
+                    l_d_fake = cri_gan(
+                        fake_d_pred, False, is_disc=True, ref=real_d_pred.detach()
+                    )
+                else:
+                    l_d_real = cri_gan(real_d_pred, True, is_disc=True)
+                    l_d_fake = cri_gan(fake_d_pred, False, is_disc=True)
+                loss_dict["l_d_real"] = l_d_real
+                loss_dict["out_d_real"] = torch.mean(real_d_pred.detach())
                 loss_dict["l_d_fake"] = l_d_fake
                 loss_dict["out_d_fake"] = torch.mean(fake_d_pred.detach())
 

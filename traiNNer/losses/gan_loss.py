@@ -6,7 +6,7 @@ from torch.nn import functional as F  # noqa: N812
 
 from traiNNer.utils.registry import LOSS_REGISTRY
 
-USE_BOOL_TARGET = {"wgan", "wgan_softplus"}
+USE_BOOL_TARGET = {"wgan", "wgan_softplus", "rpgan"}
 
 
 @LOSS_REGISTRY.register()
@@ -14,12 +14,17 @@ class GANLoss(nn.Module):
     """Define GAN loss.
 
     Args:
-        gan_type (str): Support 'vanilla', 'lsgan', 'wgan', 'hinge'.
+        gan_type (str): Support 'vanilla', 'lsgan', 'wgan', 'wgan_softplus',
+            'hinge', 'rpgan' (Relativistic Pairing GAN from R3GAN).
         real_label_val (float): The value for real label. Default: 1.0.
         fake_label_val (float): The value for fake label. Default: 0.0.
         loss_weight (float): Loss weight. Default: 1.0.
             Note that loss_weight is only for generators; and it is always 1.0
             for discriminators.
+        drift_weight (float): Zero-centering logit drift penalty applied to
+            discriminator outputs for ``rpgan`` (prevents shift-invariant
+            relativistic logits from drifting into FP16 precision loss).
+            Default: 0.001.
     """
 
     def __init__(
@@ -28,12 +33,17 @@ class GANLoss(nn.Module):
         gan_type: str = "vanilla",
         real_label_val: float = 1.0,
         fake_label_val: float = 0.0,
+        drift_weight: float = 0.001,
     ) -> None:
         super().__init__()
+        if drift_weight < 0:
+            raise ValueError(f"drift_weight must be >= 0, got {drift_weight}")
         self.gan_type = gan_type
+        self.is_relativistic = gan_type == "rpgan"
         self.loss_weight = loss_weight
         self.real_label_val = real_label_val
         self.fake_label_val = fake_label_val
+        self.drift_weight = drift_weight
 
         if self.gan_type == "vanilla":
             self.loss = nn.BCEWithLogitsLoss()
@@ -41,7 +51,7 @@ class GANLoss(nn.Module):
             self.loss = nn.MSELoss()
         elif self.gan_type == "wgan":
             self.loss = self._wgan_loss
-        elif self.gan_type == "wgan_softplus":
+        elif self.gan_type in ("wgan_softplus", "rpgan"):
             self.loss = self._wgan_softplus_loss
         elif self.gan_type == "hinge":
             self.loss = nn.ReLU()
@@ -97,20 +107,40 @@ class GANLoss(nn.Module):
         return input.new_ones(input.size()) * target_val
 
     def forward(
-        self, input: Tensor, target_is_real: bool, is_disc: bool = False
+        self,
+        input: Tensor,
+        target_is_real: bool,
+        is_disc: bool = False,
+        ref: Tensor | None = None,
     ) -> Tensor:
         """
         Args:
             input (Tensor): The input for the loss module, i.e., the network
                 prediction.
-            target_is_real (bool): Whether the targe is real or fake.
+            target_is_real (bool): Whether the target is real or fake.
             is_disc (bool): Whether the loss for discriminators or not.
                 Default: False.
+            ref (Tensor | None): Optional paired reference prediction for
+                relativistic GANs (e.g. ``rpgan``: ``D(real)`` when ``input`` is
+                ``D(fake)``, or ``D(fake)`` when ``input`` is ``D(real)``).
 
         Returns:
             Tensor: GAN loss value.
         """
-        if self.gan_type == "hinge":
+        if self.gan_type == "rpgan":
+            input_f = input.float()
+            if ref is not None:
+                # Relativistic pairing (R3GAN) computed in FP32:
+                # target_is_real=True (G fake-vs-real or D real-vs-fake): softplus(-(input - ref))
+                # target_is_real=False (D fake-vs-real): softplus(-(ref - input))
+                ref_f = ref.float()
+                rel = (input_f - ref_f) if target_is_real else (ref_f - input_f)
+                loss = F.softplus(-rel).mean()
+            else:
+                loss = self._wgan_softplus_loss(input_f, target_is_real)
+            if is_disc and self.drift_weight > 0:
+                loss = loss + self.drift_weight * input_f.square().mean()
+        elif self.gan_type == "hinge":
             if is_disc:  # for discriminators in hinge-gan
                 input = -input if target_is_real else input
                 assert isinstance(self.loss, nn.ReLU)
@@ -137,11 +167,18 @@ class MultiScaleGANLoss(GANLoss):
         gan_type: str = "vanilla",
         real_label_val: float = 1.0,
         fake_label_val: float = 0.0,
+        drift_weight: float = 0.001,
     ) -> None:
-        super().__init__(loss_weight, gan_type, real_label_val, fake_label_val)
+        super().__init__(
+            loss_weight, gan_type, real_label_val, fake_label_val, drift_weight
+        )
 
     def forward(
-        self, input: Tensor | list[Tensor], target_is_real: bool, is_disc: bool = False
+        self,
+        input: Tensor | list[Tensor],
+        target_is_real: bool,
+        is_disc: bool = False,
+        ref: Tensor | list[Tensor] | None = None,
     ) -> Tensor:
         """
         The input is a list of tensors, or a list of (a list of tensors)
@@ -151,18 +188,25 @@ class MultiScaleGANLoss(GANLoss):
             # A float zero made on the device. torch.tensor(0) was int64, so the
             # first += of a float loss raised, and it was a blocking host-to-device copy.
             loss = torch.zeros((), device=input[0].device)
-            for pred_i_wrapper in input:
+            for idx, pred_i_wrapper in enumerate(input):
                 pred_i = pred_i_wrapper
                 if isinstance(pred_i, list):
                     # Only compute GAN loss for the last layer
                     # in case of multiscale feature matching
                     pred_i = pred_i[-1]
+                ref_i: Tensor | None = None
+                if isinstance(ref, list):
+                    ref_w = ref[idx]
+                    ref_i = ref_w[-1] if isinstance(ref_w, list) else ref_w
                 # Safe operation: 0-dim tensor calling self.mean() does nothing
-                loss_tensor = super().forward(pred_i, target_is_real, is_disc).mean()
+                loss_tensor = (
+                    super().forward(pred_i, target_is_real, is_disc, ref=ref_i).mean()
+                )
                 loss += loss_tensor
             return loss / len(input)
         else:
-            return super().forward(input, target_is_real, is_disc)
+            assert ref is None or isinstance(ref, Tensor)
+            return super().forward(input, target_is_real, is_disc, ref=ref)
 
 
 def r1_penalty(real_pred: Tensor, real_img: Tensor) -> Tensor:

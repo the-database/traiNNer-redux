@@ -71,8 +71,14 @@ class PairedVideoDataset(BaseDataset):
         self.dataroot_lq = opt.dataroot_lq
         self.dataroot_gt = opt.dataroot_gt
         self.clip_size = opt.clip_size
+        self.temporal_window = opt.temporal_window
+        if self.temporal_window < 1:
+            raise ValueError(
+                f"temporal_window must be >= 1, got {self.temporal_window}"
+            )
         self.gt_size = opt.gt_size
         self.clips: list[tuple[list[str], str]] = []  # (lr_paths, hr_middle_path)
+        self.clip_hr_paths: list[list[str]] = []  # all temporal_window HR paths
         self.frames: dict[str, list[tuple[str, str | None]]] = {}
         self.index_mapping: list[tuple[str, int]] = []
 
@@ -80,6 +86,8 @@ class PairedVideoDataset(BaseDataset):
 
         total_clips = 0
         total_scenes = 0
+        total_lr_frames = self.clip_size + self.temporal_window - 1
+        half_clip = self.clip_size // 2
 
         for i, lq_path in enumerate(self.dataroot_lq):
             gt_path = self.dataroot_gt[i]
@@ -134,24 +142,30 @@ class PairedVideoDataset(BaseDataset):
                     ]
 
                 n_frames = len(scene_entries)
-                n_clips = n_frames - self.clip_size + 1
+                n_clips = n_frames - total_lr_frames + 1
                 scene_clips = 0
 
                 for start_idx in range(max(n_clips, 0)):
-                    middle_idx = start_idx + self.clip_size // 2
-                    middle_rel, _ = scene_entries[middle_idx]
+                    hr_rels = [
+                        scene_entries[start_idx + half_clip + k][0]
+                        for k in range(self.temporal_window)
+                    ]
 
-                    if middle_rel in hr_rel_to_raw:
+                    if all(rel in hr_rel_to_raw for rel in hr_rels):
                         lr_paths = [
                             _join_video_path(
                                 lq_path, scene_entries[start_idx + j][1], lq_is_zip
                             )
-                            for j in range(self.clip_size)
+                            for j in range(total_lr_frames)
                         ]
-                        hr_path = _join_video_path(
-                            gt_path, hr_rel_to_raw[middle_rel], gt_is_zip
+                        hr_paths = [
+                            _join_video_path(gt_path, hr_rel_to_raw[rel], gt_is_zip)
+                            for rel in hr_rels
+                        ]
+                        self.clips.append(
+                            (lr_paths, hr_paths[self.temporal_window // 2])
                         )
-                        self.clips.append((lr_paths, hr_path))
+                        self.clip_hr_paths.append(hr_paths)
 
                         self.index_mapping.append((full_scene_key, start_idx))
 
@@ -186,10 +200,13 @@ class PairedVideoDataset(BaseDataset):
                 self.io_backend_opt.pop("type"), **self.io_backend_opt
             )
 
-        lr_paths, hr_path = self.clips[idx]
-        middle_idx = self.clip_size // 2
+        lr_paths, _ = self.clips[idx]
+        hr_paths = self.clip_hr_paths[idx]
+        half_clip = self.clip_size // 2
+        total_lr_frames = len(lr_paths)
 
         lr_clip = []
+        hr_clip = []
 
         force_x = None
         force_y = None
@@ -206,12 +223,11 @@ class PairedVideoDataset(BaseDataset):
             gt_w, gt_h = patch_wh(self.gt_size)
             lq_w, lq_h = gt_w // scale, gt_h // scale
 
-        # middle frame only
-        vips_img_gt = vipsimfrompath(hr_path)
-
-        for i in range(self.clip_size):
+        for i in range(total_lr_frames):
             lq_path = lr_paths[i]
             vips_img_lq = vipsimfrompath(lq_path)
+            hr_offset = i - half_clip
+            has_hr = 0 <= hr_offset < self.temporal_window
 
             if self.opt.phase == "train":
                 assert self.gt_size is not None
@@ -242,7 +258,9 @@ class PairedVideoDataset(BaseDataset):
                     force_x = random.randint(0, w_lq - crop_lq_w)
 
                 # Crop first (keeping libvips sequential PNG streaming), then augment the small patch.
-                if i == middle_idx:
+                if has_hr:
+                    hr_path = hr_paths[hr_offset]
+                    vips_img_gt = vipsimfrompath(hr_path)
                     img_gt, img_lq = paired_random_crop_vips(
                         vips_img_gt,
                         vips_img_lq,
@@ -258,6 +276,13 @@ class PairedVideoDataset(BaseDataset):
                         force_hflip=force_hflip,
                         force_vflip=force_vflip,
                         force_rot90=force_rot90,
+                    )
+                    hr_clip.append(
+                        img2tensor(
+                            img_gt,
+                            from_bgr=False,
+                            float32=True,
+                        )
                     )
                 else:
                     assert force_hflip is not None
@@ -276,8 +301,16 @@ class PairedVideoDataset(BaseDataset):
                     )
             else:
                 img_lq = img2rgb(vips_img_lq.numpy())
-                if i == middle_idx:
+                if has_hr:
+                    vips_img_gt = vipsimfrompath(hr_paths[hr_offset])
                     img_gt = img2rgb(vips_img_gt.numpy())
+                    hr_clip.append(
+                        img2tensor(
+                            img_gt,
+                            from_bgr=False,
+                            float32=True,
+                        )
+                    )
 
             img_lq = img2tensor(
                 img_lq,
@@ -286,20 +319,22 @@ class PairedVideoDataset(BaseDataset):
             )
             lr_clip.append(img_lq)
 
-        # Process GT tensor
-        img_gt = img2tensor(
-            img_gt,  # pyright: ignore[reportPossiblyUnboundVariable]
-            from_bgr=False,
-            float32=True,
-        )
+        gt_tensor = hr_clip[0] if self.temporal_window == 1 else torch.stack(hr_clip)
+        center_hr_idx = self.temporal_window // 2
+        center_lr_idx = half_clip + center_hr_idx
 
         return {
             "lq": torch.stack(lr_clip),
-            "gt": img_gt,
-            "gt_path": hr_path,
-            "lq_path": lr_paths[middle_idx],
+            "gt": gt_tensor,
+            "gt_path": hr_paths[center_hr_idx],
+            "lq_path": lr_paths[center_lr_idx],
         }
 
     @property
     def label(self) -> str:
+        if self.temporal_window > 1:
+            return (
+                f"{self.clip_size}-frame sequence pairs "
+                f"(temporal_window={self.temporal_window})"
+            )
         return f"{self.clip_size}-frame sequence pairs"
