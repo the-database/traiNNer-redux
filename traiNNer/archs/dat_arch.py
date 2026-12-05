@@ -534,7 +534,13 @@ class Adaptive_Spatial_Attention(nn.Module):
                     _flex_pad_tokens(win.to(device=device, dtype=torch.int32), sh * sw)
                 )
             regions = tuple(regions)
-            if self.training and len(self._flex_regions) < 4:
+            # Not kept while compiling: under a compile mode with CUDA graphs these
+            # are graph outputs, whose memory a later step reuses.
+            if (
+                self.training
+                and not torch.compiler.is_compiling()
+                and len(self._flex_regions) < 4
+            ):
                 self._flex_regions[key] = regions
         return regions
 
@@ -670,8 +676,13 @@ class Adaptive_Spatial_Attention(nn.Module):
                     mask_tmp = self.calculate_mask(_H, _W, dtype=x.dtype)
                     masks = (mask_tmp[0].to(x.device), mask_tmp[1].to(x.device))
                     # Training uses a few fixed sizes. Inference sizes vary, and
-                    # their masks can be large, so they aren't kept.
-                    if self.training and len(self._train_masks) < 4:
+                    # their masks can be large, so they aren't kept. Nor are they
+                    # while compiling, as in calculate_regions.
+                    if (
+                        self.training
+                        and not torch.compiler.is_compiling()
+                        and len(self._train_masks) < 4
+                    ):
                         self._train_masks[key] = masks
                 x1_shift = self.attns[0](qkv_0, _H, _W, mask=masks[0])
                 x2_shift = self.attns[1](qkv_1, _H, _W, mask=masks[1])

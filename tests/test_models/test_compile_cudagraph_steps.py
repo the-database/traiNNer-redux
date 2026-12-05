@@ -145,3 +145,27 @@ def test_hat_caches_are_not_kept_while_compiling(
     assert torch.equal(perms[1][perms[0]], torch.arange(16 * 16))
     assert (len(hab._perms) == 0) == compiling  # noqa: SLF001
     assert (len(attn._cache) == 0) == compiling  # noqa: SLF001
+
+
+@pytest.mark.parametrize("compiling", [False, True])
+def test_dat_region_cache_is_not_kept_while_compiling(
+    monkeypatch: MonkeyPatch, compiling: bool
+) -> None:
+    """DAT caches the region masks it builds for training sizes; like HAT's, they
+    aren't kept while being compiled."""
+    from traiNNer.archs.dat_arch import Adaptive_Spatial_Attention
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    attn = Adaptive_Spatial_Attention(
+        16,
+        num_heads=2,
+        reso=64,
+        split_size=[8, 8],
+        shift_size=[1, 2],
+        rg_idx=0,
+        b_idx=1,
+    )
+    attn.train()
+    regions = attn.calculate_regions(16, 16, torch.device("cpu"))
+    assert len(regions) == 2
+    assert (len(attn._flex_regions) == 0) == compiling  # noqa: SLF001
