@@ -830,9 +830,12 @@ class SRModel(BaseModel):
             )
             if self.net_g_teacher is not None and not self._eco_enabled:
                 with torch.inference_mode():
-                    self.gt = self.net_g_teacher(self.lq).to(
-                        memory_format=self.memory_format
-                    )
+                    teacher_out = self.net_g_teacher(self.lq)
+                # Cloned outside inference_mode, as the ECO path does: an inference
+                # tensor can't be saved for the losses' backward, and with use_compile
+                # a compiled teacher's output is CUDA graph memory that the next
+                # update overwrites.
+                self.gt = teacher_out.clone().to(memory_format=self.memory_format)
             elif "gt" in data:
                 self.gt = data["gt"].to(
                     self.device,
