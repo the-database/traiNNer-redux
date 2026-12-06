@@ -148,7 +148,7 @@ class ConvNeXtPerceptualLoss(nn.Module):
        and matching VGG's multi-scale spatial resolutions (64/32/16/8 on 128px
        crops).
     2. **DISTS-style structure & texture similarity** (per-channel spatial mean,
-       variance, and covariance, with a stabilising constant relative to the
+       variance, and covariance, with a stabilizing constant relative to the
        feature energy, since these features are signed) + **smooth spatial
        cosine alignment** across
        every ConvNeXt tap, enforcing sharp localized structure and natural

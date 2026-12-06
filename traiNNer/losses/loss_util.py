@@ -119,7 +119,7 @@ def fp16_autocast_active(device_type: str) -> bool:
     )
 
 
-# Stabilising constant of the DISTS-style statistics below, relative to the
+# Stabilizing constant of the DISTS-style statistics below, relative to the
 # target's mean feature energy.
 DISTS_STAT_REL_EPS = 0.01
 

@@ -1,4 +1,4 @@
-"""Behaviour tests for the VGG-free loss stack, RpGAN and temporal_window: values
+"""Behavior tests for the VGG-free loss stack, RpGAN and temporal_window: values
 checked against closed forms, and indices checked with frames that can be told apart,
 not only shapes and finiteness."""
 
@@ -38,7 +38,7 @@ def _softplus(x: float) -> float:
 
 
 def _real_crops(size: int = 96) -> Tensor:
-    """Centre crops of the sample validation images, (N, 3, size + 4, size + 4)."""
+    """Center crops of the sample validation images, (N, 3, size + 4, size + 4)."""
     crops = []
     for name in ("0007", "0008"):
         img = Image.open(f"datasets/val/dataset1/hr/{name}.png").convert("RGB")
@@ -390,8 +390,8 @@ def _temporal_opt(
     )
 
 
-class _CentreFrameNet:
-    """Stands in for net_g's forward: returns the centre frame of each clip,
+class _CenterFrameNet:
+    """Stands in for net_g's forward: returns the center frame of each clip,
     upsampled, and records the clips it was given."""
 
     def __init__(self, net: nn.Module, scale: int) -> None:
@@ -401,8 +401,8 @@ class _CentreFrameNet:
 
     def __call__(self, x: Tensor) -> Tensor:
         self.inputs.append(x.detach().clone())
-        centre = x[:, x.shape[1] // 2]
-        up = F.interpolate(centre, scale_factor=self.scale, mode="nearest")
+        center = x[:, x.shape[1] // 2]
+        up = F.interpolate(center, scale_factor=self.scale, mode="nearest")
         # tied to the parameters, so the backward and the optimizer step run
         return up + 0.0 * sum(p.sum() for p in self.net.parameters())
 
@@ -410,12 +410,12 @@ class _CentreFrameNet:
 class TestTemporalIndexing:
     @pytest.mark.parametrize("clip_size", [3, 5])
     @pytest.mark.parametrize("temporal_window", [2, 3, 4])
-    def test_windows_and_centre_frame(
+    def test_windows_and_center_frame(
         self, temporal_window: int, clip_size: int
     ) -> None:
         opt = _temporal_opt("temporal_idx", temporal_window, True, clip_size)
         model = SRModel(opt)
-        fake_net = _CentreFrameNet(model.net_g, 2)
+        fake_net = _CenterFrameNet(model.net_g, 2)
         model.net_g.forward = fake_net  # type: ignore[method-assign]
         seen: dict[str, Tensor] = {}
         temporal = model.losses["l_g_spatiotemporal"]
@@ -463,8 +463,8 @@ class TestTemporalIndexing:
             )
             assert torch.allclose(seen["gt"][0, t], gt[0, t])
 
-        # the other losses and the output use the centre HR frame and the clip
-        # centred on its LR frame
+        # the other losses and the output use the center HR frame and the clip
+        # centered on its LR frame
         mid = temporal_window // 2
         out0 = 0.01 * (mid + half + 1)
         assert model.output is not None
@@ -474,16 +474,16 @@ class TestTemporalIndexing:
         ) / 2
         assert float(log["l_g_l1"]) == pytest.approx(expected_l1, rel=1e-5)
 
-    def test_without_temporal_loss_only_the_centre_clip_runs(
+    def test_without_temporal_loss_only_the_center_clip_runs(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         logging.getLogger("traiNNer").addHandler(caplog.handler)
         try:
-            model = SRModel(_temporal_opt("temporal_centre_only", 3, False))
+            model = SRModel(_temporal_opt("temporal_center_only", 3, False))
         finally:
             logging.getLogger("traiNNer").removeHandler(caplog.handler)
         assert "no temporal loss" in caplog.text
-        fake_net = _CentreFrameNet(model.net_g, 2)
+        fake_net = _CenterFrameNet(model.net_g, 2)
         model.net_g.forward = fake_net  # type: ignore[method-assign]
         lq_vals = torch.arange(1, 6) * 0.01
         lq = lq_vals.view(1, 5, 1, 1, 1).expand(2, 5, 3, 8, 8).clone()
@@ -498,7 +498,7 @@ class TestTemporalIndexing:
         model.optimize_parameters(
             current_iter=1, current_accum_iter=1, apply_gradient=True
         )
-        # B clips, not B * temporal_window: the centre window, LR frames 1..3
+        # B clips, not B * temporal_window: the center window, LR frames 1..3
         (clips,) = fake_net.inputs
         assert clips.shape == (2, 3, 3, 8, 8)
         assert torch.allclose(clips[0, :, 0, 0, 0], lq_vals[1:4])
@@ -533,9 +533,9 @@ class TestTemporalIndexing:
             ref = cast(dict[str, Any], single[1 + k])
             assert torch.equal(sample["gt"][k], ref["gt"]), k
             assert torch.equal(sample["lq"][k : k + 5], ref["lq"]), k
-        centre = cast(dict[str, Any], single[2])
-        assert sample["gt_path"] == centre["gt_path"]
-        assert sample["lq_path"] == centre["lq_path"]
+        center = cast(dict[str, Any], single[2])
+        assert sample["gt_path"] == center["gt_path"]
+        assert sample["lq_path"] == center["lq_path"]
 
     def test_val_dataset_ignores_temporal_window(self) -> None:
         plain = PairedVideoDataset(self._video_opt("val", 1))
@@ -571,7 +571,7 @@ class TestOklabWaveletBehavior:
 
     def test_in_range_values_match_reference_oklab(self) -> None:
         loss_fn = OklabWaveletLoss(loss_weight=1.0)
-        # sRGB white is Oklab (1, 0, 0), and mid grey has no chroma
+        # sRGB white is Oklab (1, 0, 0), and mid gray has no chroma
         lab = loss_fn._srgb_to_oklab(torch.ones(1, 3, 2, 2))  # noqa: SLF001
         assert torch.allclose(lab[0, :, 0, 0], torch.tensor([1.0, 0.0, 0.0]), atol=1e-4)
         lab = loss_fn._srgb_to_oklab(torch.full((1, 3, 2, 2), 0.5))  # noqa: SLF001

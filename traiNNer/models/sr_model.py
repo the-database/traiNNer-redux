@@ -484,7 +484,7 @@ class SRModel(BaseModel):
         has_temporal_loss = any(
             getattr(loss, "is_temporal", False) for loss in self.losses.values()
         )
-        # whether net_g runs on every temporal_window frame or only the centre one
+        # whether net_g runs on every temporal_window frame or only the center one
         self.has_temporal_loss = has_temporal_loss
         train_ds = self.opt.datasets.get("train")
         if has_temporal_loss:
@@ -1161,7 +1161,7 @@ class SRModel(BaseModel):
         ):
             if self.optimizer_g is not None:
                 output_seq: Tensor | None = None
-                # Without a temporal loss only the centre frame is used, so the
+                # Without a temporal loss only the center frame is used, so the
                 # generator runs on its window alone, not on all k_frames windows.
                 if is_temporal_seq and not self.has_temporal_loss:
                     output = pixelformat2rgb_pt(
