@@ -111,6 +111,12 @@ class DatasetOptions(StrictStruct):
         ),
     ] = None
     meta_info: str | None = None
+    manifest: Annotated[
+        str | None,
+        Meta(
+            description="Path to a manifest file listing the training pairs of `PairedImageDataset`, used instead of `dataroot_gt` and `dataroot_lq`. Each line is `count<TAB>lq_path<TAB>gt_path`, with an optional fourth `group` column; the pair is used `count` times per epoch, so the counts set each category's share without a folder of symlinks. Relative paths are resolved against the manifest's folder, and lines starting with `#` are skipped. Training only, with the default `disk` io_backend. `scripts/data_preparation/symlinks_to_manifest.py` converts an existing symlink dataset."
+        ),
+    ] = None
     filename_tmpl: Annotated[
         str,
         Meta(

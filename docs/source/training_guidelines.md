@@ -62,6 +62,29 @@ datasets:
     decoded_cache_mib: 32
 ```
 
+### Weighting categories with a manifest
+
+To give some kinds of images a larger share of each epoch, list the training pairs in a manifest file instead of repeating them in folders of copies or symlinks. Each line holds a repeat count, the LR path and the HR path, separated by tabs, with an optional group name for the log:
+
+```text
+# count	lq_path	gt_path	group
+3	lr/clean/0001.png	hr/clean/0001.png	clean
+1	lr/grain/0042.png	hr/grain/0042.png	grain
+```
+
+Point the training dataset at it in place of `dataroot_gt` and `dataroot_lq`:
+
+```yaml
+datasets:
+  train:
+    type: PairedImageDataset
+    manifest: datasets/train/mix.tsv
+```
+
+Each pair is used `count` times per epoch, and relative paths are resolved against the manifest's folder. At startup the dataset checks that every listed file exists, then logs the number of pairs, the samples per epoch and each group's share. Repeats of one pair share its `decoded_cache_mib` entry. Manifests work for training datasets with the default `disk` io_backend; validation still uses `dataroot_gt` and `dataroot_lq`.
+
+Symlink folders cost disk space at this scale: on ext4 a symlink whose target path is longer than 60 bytes takes a whole 4 KiB block, so 1.6 million links use about 6.5 GB. To convert an existing symlink dataset, run `python scripts/data_preparation/symlinks_to_manifest.py --gt <hr folder> --lq <lr folder> -o <manifest>`. It follows each link to its file, counts the links that share a pair, and names each group after the folder its HR file is in.
+
 ### RTX 5090 measurements
 
 The following runs used Windows, PyTorch 2.15.0+cu132, BF16, batch 16, 96×96 LR crops, AdamW, Charbonnier loss and CUDA graphs. Each ran through `train.py` for 100 updates, including PNG loading, augmentation, transfers, backward and optimizer updates. Rates cover updates 21–100. All five image pairs fit within 32 MiB per worker. Validation and EMA were disabled.
