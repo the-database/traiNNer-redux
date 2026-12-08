@@ -970,7 +970,10 @@ class SRModel(BaseModel):
         (l_d_real within D_CHANCE_TOL of ln 2) for D_CHANCE_ITERS iterations: the
         penalties are then too strong for the recipe and switch the GAN off, which
         otherwise looks like a healthy, quiet discriminator in the logs."""
-        if self._d_chance_warned or (self.d_r1_weight <= 0 and self.d_r2_weight <= 0):
+        # the attributes only exist on a model set up for training
+        if getattr(self, "_d_chance_warned", True) or (
+            self.d_r1_weight <= 0 and self.d_r2_weight <= 0
+        ):
             return
         l_d_real = log.get("l_d_real")
         if l_d_real is None:
