@@ -1023,3 +1023,31 @@ class TestDiscriminatorAtChanceWarning:
         mixed = ([math.log(2)] * 5 + [0.6]) * 3
         assert not self._run(_ChanceModel(1.0), mixed, caplog)
         assert not self._run(_ChanceModel(0.0), [math.log(2)] * 12, caplog)
+
+
+class TestFloat32BackbonePrecision:
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    @pytest.mark.parametrize("cls", [ResNetPerceptualLoss, ConvNeXtPerceptualLoss])
+    def test_bf16_path_gradient_matches_cpu_float32(self, cls: type[nn.Module]) -> None:
+        # Under bf16 autocast the backbone runs in float32. With cuDNN's default
+        # TF32 its ResNet input gradient was ~7% off; compiled, as in training.
+        assert torch.backends.cudnn.allow_tf32  # PyTorch's default
+        torch.manual_seed(0)
+        gt = _real_crops(124)[:2].contiguous()
+        pred = (gt + 0.02 * torch.randn_like(gt)).clamp(0, 1)
+        cpu_loss = cls(loss_weight=1.0)
+        x = pred.clone().requires_grad_(True)
+        cpu_loss(x, gt).backward()
+        assert x.grad is not None
+        ref = x.grad.double()
+
+        torch._dynamo.reset()  # noqa: SLF001
+        loss_fn = torch.compile(cls(loss_weight=1.0).cuda())
+        xc = pred.cuda().requires_grad_(True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = loss_fn(xc, gt.cuda())
+        loss.backward()
+        assert xc.grad is not None
+        err = (xc.grad.double().cpu() - ref).norm() / ref.norm()
+        assert err < 0.01, float(err)
+        assert torch.backends.cudnn.allow_tf32  # restored

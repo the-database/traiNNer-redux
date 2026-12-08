@@ -1,5 +1,6 @@
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 import torch
 from torch import Tensor
@@ -117,6 +118,20 @@ def fp16_autocast_active(device_type: str) -> bool:
         torch.is_autocast_enabled(device_type)
         and torch.get_autocast_dtype(device_type) == torch.float16
     )
+
+
+@contextmanager
+def no_cudnn_tf32() -> Iterator[None]:
+    """Float32 convolutions without TF32. PyTorch lets cuDNN use TF32 for float32
+    convolutions by default, whose 10-bit mantissa put the input gradients of the
+    perceptual losses' frozen backbones 20-25% off a float64 reference; without it
+    they are within 0.2%. The other cuDNN flags are kept."""
+    prev = torch.backends.cudnn.allow_tf32
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cudnn.allow_tf32 = prev
 
 
 # Stabilizing constant of the DISTS-style statistics below, relative to the
