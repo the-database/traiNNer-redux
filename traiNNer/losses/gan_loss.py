@@ -8,7 +8,7 @@ from traiNNer.utils.registry import LOSS_REGISTRY
 
 USE_BOOL_TARGET = {"wgan", "wgan_softplus", "rpgan"}
 # default r1_weight and r2_weight for gan_type rpgan
-RPGAN_DEFAULT_REG_WEIGHT = 1.0
+RPGAN_DEFAULT_REG_WEIGHT = 0.001
 
 
 @LOSS_REGISTRY.register()
@@ -23,8 +23,8 @@ class GANLoss(nn.Module):
             ``softplus(-(D(real) - D(fake)))`` for the discriminator and the
             mirror image for the generator. R3GAN pairs it with the R1 and R2
             gradient penalties, which is what makes it converge; they are on by
-            default for 'rpgan' here (see ``r1_weight``). Without them the
-            objective alone can oscillate.
+            default for 'rpgan' here, at a low weight (see ``r1_weight``).
+            Without them the objective alone can oscillate.
 
             What gets paired depends on the discriminator's output. Each output
             logit is paired with the logit at the same index of the other
@@ -48,8 +48,24 @@ class GANLoss(nn.Module):
             discriminator's loss. The squared gradient norm is averaged over
             the discriminator's output logits, so the weight means the same for
             a per-pixel discriminator at any patch size. None uses the default
-            for the ``gan_type``: 1.0 for 'rpgan', 0 (off) for the others.
+            for the ``gan_type``: 0.001 for 'rpgan', 0 (off) for the others.
             Default: None.
+
+            The right weight depends on the recipe, mostly on how close the
+            generator's output already is to the real images: the closer they
+            are, the steeper the discriminator has to be to tell them apart,
+            and the more a given weight holds it back. Too high and it can't
+            separate real from generated images at all, which switches the GAN
+            off while the logs look like a quiet, healthy discriminator:
+            ``l_d_real`` stays near ln 2 = 0.693 and ``out_d_real`` near
+            ``out_d_fake``. SRModel warns when that lasts 3000 iterations;
+            lower the weight by 10x then. Too low and the discriminator can
+            oscillate, with bursts in its real-fake gap (``out_d_real -
+            out_d_fake``); raise the weight then. 0.001 kept the discriminator
+            active and steady on fine-tunes of well-trained 2x and 4x SPAN and
+            HAT-L generators, where 1.0 held it at chance. A weakly pretrained
+            generator can need more: from a 20k-iteration 4x SPAN-S pretrain,
+            0.001 still oscillated and 1.0 was steady.
         r2_weight (float | None): The same penalty on generated images (R2).
             None uses the default for the ``gan_type``, as for ``r1_weight``.
             Default: None.
@@ -282,9 +298,7 @@ def r1_penalty(real_pred: Tensor, real_img: Tensor) -> Tensor:
     return grad_penalty
 
 
-def input_gradient_penalty(
-    pred: Tensor, inp: Tensor, grad_scale: Tensor | float = 1.0
-) -> Tensor:
+def input_gradient_penalty(pred: Tensor, inp: Tensor) -> Tensor:
     """Zero-centered gradient penalty ``E[|grad_inp D(inp)|^2]`` for R1 (``inp`` is
     real) and R2 (``inp`` is generated), averaged over the discriminator's logits.
 
@@ -297,25 +311,19 @@ def input_gradient_penalty(
     by the number of logits per sample then keeps the value independent of the
     output resolution of a per-pixel discriminator.
 
+    Run ``D(inp)`` in fp32 or under bf16 autocast, as SRModel does, never under
+    fp16: the double backward of a trained discriminator overflows fp16.
+
     Args:
         pred: Discriminator output for ``inp``, still attached to its graph.
         inp: The discriminator input, a leaf with ``requires_grad``.
-        grad_scale: Under fp16 AMP, the GradScaler's scale: the first backward is
-            scaled by it so the fp16 gradients don't underflow, and unscaled
-            again before squaring (the PyTorch AMP gradient-penalty recipe).
     """
     pred_f = pred.float()
     signs = torch.randint_like(pred_f, 2) * 2 - 1
-    # The probe is a mean, not a sum, like the GAN loss the GradScaler's scale is
-    # tuned for: a sum would start the backward at +-grad_scale per logit, which
-    # overflows fp16 at the default scale of 65536. Undone right after.
-    n = pred_f.numel()
     (grad,) = autograd.grad(
-        outputs=(pred_f * signs).sum() * (grad_scale / n),
-        inputs=inp,
-        create_graph=True,
+        outputs=(pred_f * signs).sum(), inputs=inp, create_graph=True
     )
-    grad = grad.float() * (n / grad_scale)
+    grad = grad.float()
     # The mean over the batch and each sample's logits. A 0-dim pred is a mean
     # over the batch already, which made every sample's gradient 1/batch as large.
     denom = pred_f.numel() if pred_f.dim() > 0 else 1.0 / inp.shape[0]

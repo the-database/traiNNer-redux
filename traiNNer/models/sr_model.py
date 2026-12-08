@@ -1,3 +1,4 @@
+import math
 import os
 import shutil
 import warnings
@@ -65,6 +66,11 @@ from traiNNer.utils.types import DataFeed
 # The ResNet, ConvNeXt and Oklab losses of the VGG-free stack gain as much
 # (ResNet 32 -> 17 ms and 1.15 -> 0.57 GB, ConvNeXt 46 -> 28 ms and 2.75 -> 1.54 GB,
 # Oklab 2.7 -> 1.2 ms and 1.06 -> 0.19 GB at batch 8, 256 px, fp16).
+# The discriminator counts as at chance while l_d_real is within D_CHANCE_TOL of
+# ln 2; with R1/R2 on, SRModel warns once when that lasts D_CHANCE_ITERS iterations.
+D_CHANCE_TOL = 1e-3
+D_CHANCE_ITERS = 3000
+
 COMPILED_BY_DEFAULT = (
     PerceptualLoss,
     HSLuvLoss,
@@ -312,6 +318,14 @@ class SRModel(BaseModel):
             self.d_r1_weight = 0.0
             self.d_r2_weight = 0.0
             self.d_reg_interval = 1
+            # whether the R1/R2 penalty's discriminator forward runs under bf16
+            # autocast (else fp32); see _d_grad_penalty
+            self.d_penalty_bf16 = (
+                self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+            )
+            # for the warning when D stays at chance with R1/R2 on
+            self._d_chance_since: int | None = None
+            self._d_chance_warned = False
 
             self.ema_decay = 0
             self.net_g_ema: EMA | None = None
@@ -946,6 +960,41 @@ class SRModel(BaseModel):
         self.lq = lq_mix.clone().to(memory_format=self.memory_format)
         self.gt = gt_mix.clone().to(memory_format=self.memory_format)
 
+    def get_current_log(self) -> dict[str, float | Tensor]:
+        log = super().get_current_log()
+        self._check_d_at_chance(log)
+        return log
+
+    def _check_d_at_chance(self, log: dict[str, float | Tensor]) -> None:
+        """Warn once when R1/R2 are on and the discriminator has stayed at chance
+        (l_d_real within D_CHANCE_TOL of ln 2) for D_CHANCE_ITERS iterations: the
+        penalties are then too strong for the recipe and switch the GAN off, which
+        otherwise looks like a healthy, quiet discriminator in the logs."""
+        if self._d_chance_warned or (self.d_r1_weight <= 0 and self.d_r2_weight <= 0):
+            return
+        l_d_real = log.get("l_d_real")
+        if l_d_real is None:
+            return
+        at_chance = abs(float(l_d_real) - math.log(2)) < D_CHANCE_TOL
+        if not at_chance:
+            self._d_chance_since = None
+            return
+        if self._d_chance_since is None:
+            self._d_chance_since = self.current_iter
+        elif self.current_iter - self._d_chance_since >= D_CHANCE_ITERS:
+            self._d_chance_warned = True
+            get_root_logger().warning(
+                "The discriminator has stayed at chance (l_d_real %.4f, ln 2 = "
+                "0.6931) for %d iterations with R1/R2 on (r1_weight %g, r2_weight "
+                "%g), so the GAN loss is doing almost nothing. The penalties are "
+                "likely too strong for this recipe: try 10x lower r1_weight and "
+                "r2_weight in the ganloss options.",
+                float(l_d_real),
+                self.current_iter - self._d_chance_since,
+                self.d_r1_weight,
+                self.d_r2_weight,
+            )
+
     def check_nonfinite_losses(self) -> None:
         skipped = int(self.nonfinite_steps.item())
         if skipped == 0:
@@ -1069,8 +1118,15 @@ class SRModel(BaseModel):
         # a float32 leaf of its own (the generator's output can be fp16, or an
         # inference tensor when only the discriminator trains)
         inp = img.detach().to(torch.float32, copy=True).requires_grad_(True)
+        # Never fp16: the double backward of a trained discriminator overflows
+        # fp16 at any loss scale that keeps the first backward from underflowing,
+        # and each skipped step lowers the GradScaler's scale until the penalty
+        # reads 0 and then NaN. bf16 has fp32's range and needs no scaling; GPUs
+        # without it run the penalty in fp32.
         with torch.autocast(
-            device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp
+            device_type=self.device.type,
+            dtype=torch.bfloat16,
+            enabled=self.use_amp and self.d_penalty_bf16,
         ):
             pred = self.net_d(inp)
         if not isinstance(pred, Tensor):
@@ -1078,7 +1134,7 @@ class SRModel(BaseModel):
                 "r1_weight/r2_weight need a discriminator that returns one tensor, "
                 f"got {type(pred).__name__}. Set them to 0 for this discriminator."
             )
-        return input_gradient_penalty(pred, inp, grad_scaler_scale(self.scaler_d))
+        return input_gradient_penalty(pred, inp)
 
     def _train_step(
         self, inputs: dict[str, Tensor], apply_gradient: bool, d_reg: bool = False

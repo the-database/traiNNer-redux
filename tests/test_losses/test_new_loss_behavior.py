@@ -113,7 +113,7 @@ class TestGradientPenalty:
         # every logit's gradient is a, on its own pixel
         assert penalty.item() == pytest.approx(0.25 + 1.0 + 4.0, rel=1e-5)
 
-    def test_batch_mean_scalar_and_grad_scale(self) -> None:
+    def test_batch_mean_scalar(self) -> None:
         torch.manual_seed(0)
         w = torch.randn(3, 8, 8)
         x = torch.randn(4, 3, 8, 8, requires_grad=True)
@@ -122,9 +122,6 @@ class TestGradientPenalty:
         assert input_gradient_penalty(pred, x).item() == pytest.approx(
             expected, rel=1e-5
         )
-        pred = (x * w).sum(dim=(1, 2, 3)).mean()
-        scaled = input_gradient_penalty(pred, x, torch.tensor(65536.0))
-        assert scaled.item() == pytest.approx(expected, rel=1e-5)
 
     def test_penalty_trains_the_discriminator(self) -> None:
         torch.manual_seed(0)
@@ -928,3 +925,101 @@ class TestStackInSRModel:
             assert p32.grad is not None and p16.grad is not None
             cos = F.cosine_similarity(p32.grad.flatten(), p16.grad.flatten(), dim=0)
             assert cos.item() > 0.99, type(loss_fn).__name__
+
+
+class TestGradientPenaltyPrecision:
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    def test_penalty_forward_never_runs_in_fp16(self) -> None:
+        # fp16 AMP for everything else; the penalty's discriminator forward must
+        # use bf16 (or fp32), whose range its double backward needs
+        opt = _stack_opt("penalty_dtype", True, False, 1)
+        opt.compile_losses = False
+        torch.manual_seed(0)
+        model = SRModel(opt)
+        assert model.net_d is not None
+        in_penalty = False
+        penalty_dtypes: list[torch.dtype] = []
+        other_dtypes: list[torch.dtype] = []
+
+        def hook(_m: nn.Module, _i: Any, out: Tensor) -> None:
+            (penalty_dtypes if in_penalty else other_dtypes).append(out.dtype)
+
+        model.net_d.register_forward_hook(hook)
+        penalty = model._d_grad_penalty  # noqa: SLF001
+
+        def wrapped(img: Tensor) -> Tensor:
+            nonlocal in_penalty
+            in_penalty = True
+            try:
+                return penalty(img)
+            finally:
+                in_penalty = False
+
+        model._d_grad_penalty = wrapped  # noqa: SLF001
+        for it in (1, 2):  # reg_interval 2: the penalties run on the 2nd
+            model.feed_data(
+                {
+                    "lq": torch.rand(2, 3, 32, 32),
+                    "gt": torch.rand(2, 3, 64, 64),
+                    "lq_path": "dummy_lr.png",
+                    "gt_path": "dummy_hr.png",
+                }
+            )
+            model.optimize_parameters(
+                current_iter=it, current_accum_iter=1, apply_gradient=True
+            )
+        assert penalty_dtypes, "the penalties didn't run"
+        assert torch.float16 not in penalty_dtypes
+        assert torch.float16 in other_dtypes  # the GAN loss itself still uses fp16
+        log = model.get_current_log()
+        assert math.isfinite(float(log["l_d_r1"])) and float(log["l_d_r1"]) > 0
+
+
+class _ChanceModel:
+    """The attributes SRModel._check_d_at_chance reads."""
+
+    def __init__(self, r1: float) -> None:
+        self.d_r1_weight = r1
+        self.d_r2_weight = r1
+        self._d_chance_since: int | None = None
+        self._d_chance_warned = False
+        self.current_iter = 0
+
+
+class TestDiscriminatorAtChanceWarning:
+    @staticmethod
+    def _run(
+        model: _ChanceModel, values: list[float], caplog: pytest.LogCaptureFixture
+    ) -> list[str]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            for i, v in enumerate(values, start=1):
+                model.current_iter = i * 500
+                SRModel._check_d_at_chance(  # noqa: SLF001
+                    cast(SRModel, model), {"l_d_real": v}
+                )
+        return [r.message for r in caplog.records if "at chance" in r.message]
+
+    def test_warns_once_after_3000_iterations_at_chance(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "traiNNer.models.sr_model.get_root_logger",
+            lambda: logging.getLogger("chance_test"),
+        )
+        at_chance = [math.log(2) + 2e-4] * 12  # iterations 500..6000
+        msgs = self._run(_ChanceModel(1.0), at_chance, caplog)
+        assert len(msgs) == 1
+        assert "r1_weight 1" in msgs[0]
+
+    def test_quiet_when_d_trains_or_penalties_are_off(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "traiNNer.models.sr_model.get_root_logger",
+            lambda: logging.getLogger("chance_test"),
+        )
+        # at chance only in stretches shorter than 3000 iterations
+        mixed = ([math.log(2)] * 5 + [0.6]) * 3
+        assert not self._run(_ChanceModel(1.0), mixed, caplog)
+        assert not self._run(_ChanceModel(0.0), [math.log(2)] * 12, caplog)
