@@ -1,6 +1,7 @@
 import functools
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any, cast
 
 import torch
 from torch import Tensor
@@ -132,6 +133,26 @@ def no_cudnn_tf32() -> Iterator[None]:
         yield
     finally:
         torch.backends.cudnn.allow_tf32 = prev
+
+
+def _float32_features(
+    extractor: Callable[[Tensor], dict[str, Tensor]], pred: Tensor, gt: Tensor
+) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
+    with torch.autocast(pred.device.type, enabled=False), no_cudnn_tf32():
+        pred_feats = extractor(pred.float())
+        with torch.no_grad():
+            gt_feats = extractor(gt.float())
+    return pred_feats, gt_feats
+
+
+# Kept out of torch.compile, which doesn't apply the TF32 flag inside a compiled
+# graph.
+float32_features: Callable[
+    [Callable[[Tensor], dict[str, Tensor]], Tensor, Tensor],
+    tuple[dict[str, Tensor], dict[str, Tensor]],
+] = cast(Callable[..., Any], torch.compiler.disable(_float32_features))
+"""A frozen backbone's features of ``pred`` (with gradient) and ``gt`` (without)
+in float32 without TF32 (see no_cudnn_tf32), outside torch.compile."""
 
 
 # Stabilizing constant of the DISTS-style statistics below, relative to the

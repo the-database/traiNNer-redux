@@ -13,8 +13,8 @@ from torchvision.models import (
 
 from traiNNer.losses.loss_util import (
     dists_statistics_loss,
+    float32_features,
     fp16_autocast_active,
-    no_cudnn_tf32,
 )
 from traiNNer.utils import get_root_logger
 from traiNNer.utils.registry import LOSS_REGISTRY
@@ -324,18 +324,6 @@ class ConvNeXtPerceptualLoss(nn.Module):
             torch.sqrt(hf_diff.square() + self.charb_eps) - self._sqrt_charb_eps
         ).mean()
 
-    @torch.compiler.disable
-    def _float32_features(
-        self, pred: Tensor, gt: Tensor
-    ) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
-        """The backbone in float32 without TF32 (see no_cudnn_tf32). Kept out of
-        torch.compile, which doesn't apply the flag inside a compiled graph."""
-        with torch.autocast(pred.device.type, enabled=False), no_cudnn_tf32():
-            pred_feats = self.extractor(pred.float())
-            with torch.no_grad():
-                gt_feats = self.extractor(gt.float())
-        return pred_feats, gt_feats
-
     def forward(self, pred: Tensor, gt: Tensor) -> Tensor | dict[str, Tensor]:
         # The backbone follows fp16 autocast, which halves its saved activations,
         # and runs in float32 otherwise (bf16 included: see fp16_autocast_active).
@@ -347,7 +335,7 @@ class ConvNeXtPerceptualLoss(nn.Module):
             with torch.no_grad():
                 gt_feats = self.extractor(gt_det)
         else:
-            pred_feats, gt_feats = self._float32_features(pred, gt_det)
+            pred_feats, gt_feats = float32_features(self.extractor, pred, gt_det)
         tap_scale = self._check_taps((pred.shape[-2], pred.shape[-1]), pred_feats)
 
         with torch.autocast(pred.device.type, enabled=False):
