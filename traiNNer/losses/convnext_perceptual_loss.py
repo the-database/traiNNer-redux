@@ -31,6 +31,30 @@ DEFAULT_LAYER_WEIGHTS: dict[str, float] = {
 }
 
 
+def conv2d_as_matmul(conv: nn.Conv2d, x: Tensor) -> Tensor:
+    """``conv(x)`` as unfold + matmul, for the 3-channel stem.
+
+    In float32, cuDNN convolutions use TF32 by default, also inside
+    ``torch.compile``, while float32 matmuls don't. The later stages amplify
+    the stem's rounding error on flat content: on a nearly blank crop, with pred
+    a few 1/255 steps from gt as late in a GAN fine-tune, the compiled loss's
+    input gradient was 27% off a float32 reference with a TF32 stem, and 0.5%
+    with this one. With 3 input channels the unfolded input is small.
+    """
+    n, _, h, w = x.shape
+    kh, kw = conv.kernel_size
+    sh, sw = conv.stride
+    assert not isinstance(conv.padding, str)
+    ph, pw = conv.padding
+    ho = (h + 2 * ph - kh) // sh + 1
+    wo = (w + 2 * pw - kw) // sw + 1
+    cols = F.unfold(x, (kh, kw), padding=(ph, pw), stride=(sh, sw))
+    out = conv.weight.flatten(1) @ cols
+    if conv.bias is not None:
+        out = out + conv.bias[:, None]
+    return out.view(n, -1, ho, wo)
+
+
 class DenseConvNeXtExtractor(nn.Module):
     """Frozen multi-scale ConvNeXt extractor adapted for low-level vision.
 
@@ -82,7 +106,7 @@ class DenseConvNeXtExtractor(nn.Module):
             stem_conv.stride = (2, 2)
             stem_conv.padding = (1, 1)
 
-        self.stem_conv: nn.Module = stem_conv
+        self.stem_conv: nn.Conv2d = stem_conv
         self.stem_norm: nn.Module = stem_block[1]
         self.requested_taps = set(tap_names)
         self.dense_stem = dense_stem
@@ -122,7 +146,7 @@ class DenseConvNeXtExtractor(nn.Module):
         if h.shape[-2] < 4 or h.shape[-1] < 4:
             return feats
 
-        raw_stem = self.stem_conv(h)
+        raw_stem = conv2d_as_matmul(self.stem_conv, h)
         if "stem" in self.requested_taps:
             feats["stem"] = raw_stem
 
@@ -328,8 +352,9 @@ class ConvNeXtPerceptualLoss(nn.Module):
         # and runs in float32 otherwise (bf16 included: see fp16_autocast_active).
         # The statistics, which subtract nearly equal numbers, are always float32.
         # Unlike the ResNet loss, the float32 path keeps cuDNN's TF32 and stays
-        # compiled: with TF32 its input gradient was within 1% of a float32
-        # reference (up to 23% for ResNet), and running it without TF32 means
+        # compiled, except for the stem, which runs as a matmul (see
+        # conv2d_as_matmul). That alone brings the input gradient within 1% of a
+        # float32 reference; running the whole backbone without TF32 means
         # running it outside torch.compile, about 28% slower.
         gt_det = gt.detach()
         device_type = pred.device.type

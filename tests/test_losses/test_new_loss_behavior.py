@@ -651,7 +651,10 @@ def _loss_and_first_conv(cls: type[nn.Module]) -> tuple[nn.Module, nn.Module]:
         resnet = ResNetPerceptualLoss(loss_weight=1.0, backbone="resnet34")
         return resnet, resnet.extractor.conv1
     convnext = ConvNeXtPerceptualLoss(loss_weight=1.0)
-    return convnext, convnext.extractor.stem_conv
+    # The stem conv runs as a matmul (no forward hook), so watch the first
+    # conv of stage0.
+    stage0 = convnext.extractor.stages["stage0"]
+    return convnext, next(m for m in stage0.modules() if isinstance(m, nn.Conv2d))
 
 
 class TestResNetPerceptualBehavior:
@@ -1028,14 +1031,27 @@ class TestDiscriminatorAtChanceWarning:
 class TestFloat32BackbonePrecision:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
     @pytest.mark.parametrize("cls", [ResNetPerceptualLoss, ConvNeXtPerceptualLoss])
-    def test_bf16_path_gradient_matches_cpu_float32(self, cls: type[nn.Module]) -> None:
+    @pytest.mark.parametrize("case", ["noisy", "nearly_blank"])
+    def test_bf16_path_gradient_matches_cpu_float32(
+        self, cls: type[nn.Module], case: str
+    ) -> None:
         # Under bf16 autocast the backbone runs in float32, compiled as in
         # training. With cuDNN's default TF32 the ResNet input gradient was ~7%
-        # off, so that loss runs without it; ConvNeXt keeps TF32 and is within 1%.
+        # off, so that loss runs without it. ConvNeXt keeps TF32 except in its
+        # stem: with a TF32 stem, the nearly blank case was ~28% off.
         assert torch.backends.cudnn.allow_tf32  # PyTorch's default
         torch.manual_seed(0)
-        gt = _real_crops(124)[:2].contiguous()
-        pred = (gt + 0.02 * torch.randn_like(gt)).clamp(0, 1)
+        if case == "noisy":
+            gt = _real_crops(124)[:2].contiguous()
+            pred = (gt + 0.02 * torch.randn_like(gt)).clamp(0, 1)
+        else:
+            # Nearly white, as flat backgrounds late in a GAN fine-tune: 2% of
+            # gt and 1.5% of pred one 8-bit level off. At 128 px cuDNN picks a
+            # kernel without the error; 192 px shows it.
+            gt = torch.full((1, 3, 192, 192), 254 / 255)
+            gt += (torch.rand_like(gt) < 0.02) * torch.sign(torch.randn_like(gt)) / 255
+            dots = (torch.rand_like(gt) < 0.015) * torch.sign(torch.randn_like(gt))
+            pred = (gt + dots / 255).clamp(0, 1)
         cpu_loss = cls(loss_weight=1.0)
         x = pred.clone().requires_grad_(True)
         cpu_loss(x, gt).backward()
