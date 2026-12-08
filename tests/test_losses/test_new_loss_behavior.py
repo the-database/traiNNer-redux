@@ -1029,8 +1029,9 @@ class TestFloat32BackbonePrecision:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
     @pytest.mark.parametrize("cls", [ResNetPerceptualLoss, ConvNeXtPerceptualLoss])
     def test_bf16_path_gradient_matches_cpu_float32(self, cls: type[nn.Module]) -> None:
-        # Under bf16 autocast the backbone runs in float32. With cuDNN's default
-        # TF32 its ResNet input gradient was ~7% off; compiled, as in training.
+        # Under bf16 autocast the backbone runs in float32, compiled as in
+        # training. With cuDNN's default TF32 the ResNet input gradient was ~7%
+        # off, so that loss runs without it; ConvNeXt keeps TF32 and is within 1%.
         assert torch.backends.cudnn.allow_tf32  # PyTorch's default
         torch.manual_seed(0)
         gt = _real_crops(124)[:2].contiguous()
@@ -1050,4 +1051,4 @@ class TestFloat32BackbonePrecision:
         assert xc.grad is not None
         err = (xc.grad.double().cpu() - ref).norm() / ref.norm()
         assert err < 0.01, float(err)
-        assert torch.backends.cudnn.allow_tf32  # restored
+        assert torch.backends.cudnn.allow_tf32  # restored by the ResNet loss

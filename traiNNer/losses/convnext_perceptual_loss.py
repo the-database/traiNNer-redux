@@ -13,7 +13,6 @@ from torchvision.models import (
 
 from traiNNer.losses.loss_util import (
     dists_statistics_loss,
-    float32_features,
     fp16_autocast_active,
 )
 from traiNNer.utils import get_root_logger
@@ -328,6 +327,10 @@ class ConvNeXtPerceptualLoss(nn.Module):
         # The backbone follows fp16 autocast, which halves its saved activations,
         # and runs in float32 otherwise (bf16 included: see fp16_autocast_active).
         # The statistics, which subtract nearly equal numbers, are always float32.
+        # Unlike the ResNet loss, the float32 path keeps cuDNN's TF32 and stays
+        # compiled: with TF32 its input gradient was within 1% of a float32
+        # reference (up to 23% for ResNet), and running it without TF32 means
+        # running it outside torch.compile, about 28% slower.
         gt_det = gt.detach()
         device_type = pred.device.type
         if fp16_autocast_active(device_type):
@@ -335,7 +338,10 @@ class ConvNeXtPerceptualLoss(nn.Module):
             with torch.no_grad():
                 gt_feats = self.extractor(gt_det)
         else:
-            pred_feats, gt_feats = float32_features(self.extractor, pred, gt_det)
+            with torch.autocast(device_type, enabled=False):
+                pred_feats = self.extractor(pred.float())
+                with torch.no_grad():
+                    gt_feats = self.extractor(gt_det.float())
         tap_scale = self._check_taps((pred.shape[-2], pred.shape[-1]), pred_feats)
 
         with torch.autocast(pred.device.type, enabled=False):
