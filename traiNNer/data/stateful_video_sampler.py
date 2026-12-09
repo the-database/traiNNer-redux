@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import random
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 from torch.utils.data import Sampler
 
+from traiNNer.utils.img_util import img2rgb, img2tensor, vipsimfrompath
+
 
 @dataclass(frozen=True)
 class StreamSpec:
@@ -18,37 +21,36 @@ class StreamSpec:
     slot_id: int
     # List of (scene_key, frame_idx) pairs of length T
     steps: tuple[tuple[str, int], ...]
-    # Up to 2 look-ahead (scene_key, frame_idx) pairs past window end for core/held v2
-    lookahead_steps: tuple[tuple[str, int], ...]
     # Per-step aug seed (only changes on a reset step -> never shifts crop mid-stream)
     aug_seeds: tuple[int, ...]
     reset_steps: tuple[bool, ...]
     cut_steps: tuple[bool, ...]
-    held_skip_prob: float = 1.0
-    held_tile_thresh: float = 2.5
-    held_fade_thresh: float = 0.15
-    held_max_run: int = 24
+    # Precomputed full-frame held-frame skip flags (False on reset/cut steps)
+    skip_steps: tuple[bool, ...]
 
 
 def _held_diff_255(a: Tensor, b: Tensor, tile: int = 8) -> tuple[float, float]:
     """Compute ``(D(a, b), fade(a, b))`` in 8-bit [0..255] levels matching ``core/held.cpp``.
 
-    - ``D(a, b)``: largest 8x8-tile mean ``|b - a|`` across all channels.
+    - ``D(a, b)``: largest 8x8-tile mean ``|b - a|`` across **each plane separately**
+      (matching ``aji.h:272-274``: worst tile of any plane, not RGB-averaged).
     - ``fade(a, b)``: largest ``|signed mean(luma_b - luma_a)|`` over a 4x4 grid of luma regions.
     """
-    diff = (b - a) * 255.0  # (3, H, W)
-    # 8x8 tile-max mean |diff| across all planes
-    abs_diff = diff.abs().mean(dim=0, keepdim=True).unsqueeze(0)  # (1, 1, H, W)
+    diff = (b - a) * 255.0  # (C, H, W)
+    abs_diff = diff.abs().unsqueeze(0)  # (1, C, H, W)
     _, _, h, w = abs_diff.shape
     if h >= tile and w >= tile:
         tile_max = float(F.avg_pool2d(abs_diff, kernel_size=tile, stride=tile).max().item())
     else:
-        tile_max = float(abs_diff.mean().item())
+        tile_max = float(abs_diff.mean(dim=(-2, -1)).max().item())
 
     # 4x4 luma region grid signed mean (BT.709 luma)
-    luma_diff = (
-        0.2126 * diff[0] + 0.7152 * diff[1] + 0.0722 * diff[2]
-    ).unsqueeze(0).unsqueeze(0)  # (1, 1, H, W)
+    if diff.shape[0] >= 3:
+        luma_diff = (
+            0.2126 * diff[0] + 0.7152 * diff[1] + 0.0722 * diff[2]
+        ).unsqueeze(0).unsqueeze(0)  # (1, 1, H, W)
+    else:
+        luma_diff = diff[0:1].unsqueeze(0)
     gh = min(4, h)
     gw = min(4, w)
     region_means = F.adaptive_avg_pool2d(luma_diff, (gh, gw))
@@ -67,8 +69,7 @@ def compute_held_skip_mask(
     """Line-for-line Python port of ``core/held.cpp`` (rule version 2) on ``(N, 3, H, W)``.
 
     Args:
-        lq_seq: Frames ``(N, 3, H, W)`` in ``[0, 1]`` (may include 2 look-ahead frames
-            past ``out_len`` so holds can span window boundaries).
+        lq_seq: Frames ``(N, 3, H, W)`` in ``[0, 1]``.
         reset_mask: Optional bool tensor ``(out_len,)`` or ``(N,)``; resets anchor.
         tile_thresh: ``T`` (default 2.5 in 8-bit levels).
         fade_thresh: ``F`` (default 0.15 in 8-bit levels).
@@ -147,11 +148,98 @@ def compute_held_skip_mask(
     return skip
 
 
+def _load_full_lq_tensor(path: str) -> Tensor:
+    img = img2rgb(vipsimfrompath(path).numpy())
+    return img2tensor(img, from_bgr=False, float32=True)
+
+
+def compute_held_trace_for_paths(
+    lq_paths: list[str],
+    tile_thresh: float = 2.5,
+    fade_thresh: float = 0.15,
+    max_run: int = 24,
+) -> list[bool]:
+    """Streaming full-frame ``core/held`` v2 trace over a scene's LQ frame paths.
+
+    Keeps at most 4 frames in memory (anchor, p, n1, n2) so arbitrarily long
+    scenes can be precomputed once at dataset init with minimal RAM.
+    """
+    n = len(lq_paths)
+    trace = [False] * n
+    if n <= 3:
+        return trace
+
+    def _ahead(
+        anchor_img: Tensor, p_img: Tensor, d_ap: float, n_img: Tensor
+    ) -> tuple[bool, float, float]:
+        d_an, f_an = _held_diff_255(anchor_img, n_img)
+        d_pn, _ = _held_diff_255(p_img, n_img)
+        if d_an > tile_thresh and d_pn <= tile_thresh:
+            return False, d_an, f_an
+        if d_an > 1.5 * max(d_ap, d_pn, 0.5):
+            return False, d_an, f_an
+        return True, d_an, f_an
+
+    anchor_img = _load_full_lq_tensor(lq_paths[0])
+    # Sliding buffer of frames [t, t+1, t+2]
+    buf: dict[int, Tensor] = {
+        1: _load_full_lq_tensor(lq_paths[1]),
+        2: _load_full_lq_tensor(lq_paths[2]),
+    }
+    skip_run = 0
+    next_known = False
+    next_d = 0.0
+    next_fade = 0.0
+    next_id = -1
+
+    for t in range(1, n):
+        p_img = buf.pop(t)
+        if t + 2 < n and (t + 2) not in buf:
+            buf[t + 2] = _load_full_lq_tensor(lq_paths[t + 2])
+
+        known = next_known and t == next_id
+        d_ap = next_d
+        f_ap = next_fade
+        next_known = False
+
+        can_skip = False
+        if skip_run < max_run and (t + 2) < n:
+            n1_img = buf[t + 1]
+            n2_img = buf[t + 2]
+            if (
+                anchor_img.shape == p_img.shape
+                and p_img.shape == n1_img.shape
+                and p_img.shape == n2_img.shape
+            ):
+                if not known:
+                    d_ap, f_ap = _held_diff_255(anchor_img, p_img)
+                if d_ap <= tile_thresh and f_ap <= fade_thresh:
+                    ok1, d_an, f_an = _ahead(anchor_img, p_img, d_ap, n1_img)
+                    if ok1:
+                        ok2, _, _ = _ahead(anchor_img, p_img, d_ap, n2_img)
+                        if ok2:
+                            can_skip = True
+                            next_known = True
+                            next_d = d_an
+                            next_fade = f_an
+                            next_id = t + 1
+
+        if can_skip:
+            trace[t] = True
+            skip_run += 1
+        else:
+            anchor_img = p_img
+            skip_run = 0
+            next_known = False
+
+    return trace
+
+
 @dataclass
 class _SlotCursor:
     scene_key: str
     pos: int  # index into scene_indices[scene_key]
-    end_pos: int  # random end bound so all scene quartiles are visited uniformly
+    end_pos: int  # stream end bound
     aug_seed: int
     prev_raw_idx: int | None = None
     needs_reset: bool = True
@@ -165,12 +253,13 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
     a fixed spatial crop / flip / rotation seed per scene.
 
     - Partitions scenes across DDP ranks and mixes ``rank`` into the RNG seed.
-    - Starts new slots / rolls at a random frame with a capped random stream
-      length so scene heads and tails are visited uniformly.
+    - Draws span starts uniformly from ``[-(span-1), n-1]`` clipped to ``[0, n]``
+      (with occasional full-scene spans) for balanced visit frequency across
+      every decile of long scenes.
     - Tracks ``prev_raw_idx`` on the cursor to reset across unpaired frame gaps
       even at window boundaries.
-    - Only rotates ``aug_seed`` together with ``reset=True``.
-    - Includes 2 look-ahead frames past the window end for exact ``core/held`` v2.
+    - Precomputes full-frame ``core/held`` v2 skip traces per scene once at init
+      so holds match inference and cross window boundaries seamlessly.
     """
 
     def __init__(
@@ -187,8 +276,10 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         held_tile_thresh: float = 2.5,
         held_fade_thresh: float = 0.15,
         held_max_run: int = 24,
+        full_scene_prob: float = 0.2,
         batches_per_epoch: int = 1000,
         seed: int = 0,
+        precompute_held_traces: bool = True,
     ) -> None:
         super().__init__()
         valid_scenes: dict[str, list[int]] = {}
@@ -217,6 +308,25 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         }
         self.scene_keys: list[str] = rank_keys
 
+        # Precompute full-frame core/held v2 traces per scene on this rank
+        self.held_traces: dict[str, list[bool]] = {}
+        if precompute_held_traces and held_skip_prob > 0:
+            for k in rank_keys:
+                lq_paths = [lq for lq, _hr in scenes[k]]
+                first = lq_paths[0]
+                if "::" in first or os.path.exists(first):
+                    self.held_traces[k] = compute_held_trace_for_paths(
+                        lq_paths,
+                        tile_thresh=held_tile_thresh,
+                        fade_thresh=held_fade_thresh,
+                        max_run=held_max_run,
+                    )
+                else:
+                    self.held_traces[k] = [False] * len(lq_paths)
+        else:
+            for k in rank_keys:
+                self.held_traces[k] = [False] * len(scenes[k])
+
         self.batch_size = batch_size
         self.window_len = window_len
         self.accum_iters = max(1, accum_iters)
@@ -226,9 +336,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         self.reset_prob = reset_prob
         self.cut_prob = cut_prob
         self.held_skip_prob = held_skip_prob
-        self.held_tile_thresh = held_tile_thresh
-        self.held_fade_thresh = held_fade_thresh
-        self.held_max_run = held_max_run
+        self.full_scene_prob = full_scene_prob
         self.batches_per_epoch = max(1, batches_per_epoch)
         self.seed = seed
         self.epoch = 0
@@ -247,13 +355,21 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         return max(1, self.batches_per_epoch - skip_batches)
 
     def _pick_span(self, key: str, rng: random.Random) -> tuple[int, int]:
-        """Pick a uniform random (start_pos, end_pos) span so scene quartiles are balanced."""
+        """Pick a span with uniform per-frame coverage (including scene ends)
+        plus occasional full-scene spans for long-horizon stability training."""
         n = len(self.scene_indices[key])
+        if rng.random() < self.full_scene_prob:
+            return 0, n
         min_span = min(n, max(self.window_len * 2, 16))
         max_span = min(n, max(self.window_len * 8, 64))
         span = rng.randint(min_span, max_span)
-        start = rng.randint(0, max(0, n - span))
-        return start, min(n, start + span)
+        # Draw raw start from [-(span-1), n-1] and clip to [0, n] for uniform deciles
+        raw_start = rng.randint(-(span - 1), n - 1)
+        start = max(0, raw_start)
+        end = min(n, raw_start + span)
+        if end <= start:
+            end = min(n, start + 1)
+        return start, end
 
     def _new_slot(self, rng: random.Random) -> _SlotCursor:
         key = rng.choice(self.scene_keys)
@@ -283,22 +399,26 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                 slot_id = slot_offset + local_i
                 cur = slots[slot_id]
 
-                # Random cold-start reset at window boundary (rotates aug_seed)
                 if not cur.needs_reset and rng.random() < self.reset_prob:
                     cur.needs_reset = True
                     cur.aug_seed = rng.randint(0, 2**31 - 1)
 
-                # Optional mid-window hard cut inside the graded window
                 cut_step = (
                     rng.randint(1, self.window_len - 1)
                     if (self.window_len > 1 and rng.random() < self.cut_prob)
                     else -1
                 )
 
+                use_held = self.held_skip_prob >= 1.0 or (
+                    self.held_skip_prob > 0 and rng.random() < self.held_skip_prob
+                )
+
                 steps: list[tuple[str, int]] = []
                 aug_seeds: list[int] = []
                 resets: list[bool] = []
                 cuts: list[bool] = []
+                skips: list[bool] = []
+                prev_was_cut = False
 
                 for t in range(self.window_len):
                     is_cut = False
@@ -327,7 +447,6 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                         cur.prev_raw_idx = None
 
                     raw_idx = indices[cur.pos]
-                    # Reset across unpaired frame gaps (including across window boundaries!)
                     if (
                         cur.prev_raw_idx is not None
                         and raw_idx != cur.prev_raw_idx + 1
@@ -336,43 +455,32 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                         cur.needs_reset = True
                         cur.aug_seed = rng.randint(0, 2**31 - 1)
 
+                    step_reset = cur.needs_reset
+                    step_cut = is_cut and not step_reset
+                    if use_held and not step_reset and not step_cut and not prev_was_cut:
+                        step_skip = self.held_traces[cur.scene_key][raw_idx]
+                    else:
+                        step_skip = False
+
                     steps.append((cur.scene_key, raw_idx))
                     aug_seeds.append(cur.aug_seed)
-                    resets.append(cur.needs_reset)
-                    cuts.append(is_cut and not cur.needs_reset)
+                    resets.append(step_reset)
+                    cuts.append(step_cut)
+                    skips.append(step_skip)
+
+                    prev_was_cut = step_cut
                     cur.needs_reset = False
                     cur.prev_raw_idx = raw_idx
                     cur.pos += 1
-
-                # Collect up to 2 contiguous look-ahead frames in the same scene for core/held v2
-                lookahead: list[tuple[str, int]] = []
-                la_indices = self.scene_indices[cur.scene_key]
-                la_pos = cur.pos
-                la_prev = cur.prev_raw_idx
-                for _ in range(2):
-                    if la_pos < len(la_indices):
-                        la_raw = la_indices[la_pos]
-                        if la_prev is None or la_raw == la_prev + 1:
-                            lookahead.append((cur.scene_key, la_raw))
-                            la_prev = la_raw
-                            la_pos += 1
-                        else:
-                            break
-                    else:
-                        break
 
                 batch_specs.append(
                     StreamSpec(
                         slot_id=slot_id,
                         steps=tuple(steps),
-                        lookahead_steps=tuple(lookahead),
                         aug_seeds=tuple(aug_seeds),
                         reset_steps=tuple(resets),
                         cut_steps=tuple(cuts),
-                        held_skip_prob=self.held_skip_prob,
-                        held_tile_thresh=self.held_tile_thresh,
-                        held_fade_thresh=self.held_fade_thresh,
-                        held_max_run=self.held_max_run,
+                        skip_steps=tuple(skips),
                     )
                 )
 

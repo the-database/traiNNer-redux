@@ -172,6 +172,65 @@ def test_stateful_sampler_and_held_skip_mask() -> None:
     assert skips_la.shape == (6,)
     assert skips_la[4].item() is True and skips_la[5].item() is True
 
+    # Per-plane worst tile: a blue-only +7 level change in one 8x8 tile must NOT be skipped
+    # (RGB-averaged would give 7/3 = 2.33 <= 2.5, per-plane gives 7.0 > 2.5)
+    blue_shift = torch.full((8, 3, 32, 32), 0.5)
+    blue_shift[1:, 2, :8, :8] += 7.0 / 255.0
+    assert not compute_held_skip_mask(blue_shift)[1].item()
+
+
+def test_paired_video_dataset_stream_spec(tmp_path: Path) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from traiNNer.data.paired_video_dataset import PairedVideoDataset
+    from traiNNer.utils.redux_options import DatasetOptions
+
+    d_hr = tmp_path / "hr"
+    d_lr = tmp_path / "lr"
+    d_hr.mkdir()
+    d_lr.mkdir()
+    # 10-frame static scene (so full-frame held trace skips frames 1..7)
+    base = np.full((64, 64, 3), 120, dtype=np.uint8)
+    for f in range(10):
+        Image.fromarray(base).save(d_hr / f"s00_{f:04d}.png")
+        Image.fromarray(base[::2, ::2]).save(d_lr / f"s00_{f:04d}.png")
+
+    opt = DatasetOptions(
+        name="test_stream",
+        type="PairedVideoDataset",
+        phase="train",
+        scale=2,
+        dataroot_gt=[str(d_hr)],
+        dataroot_lq=[str(d_lr)],
+        clip_size=1,
+        temporal_window=4,
+        gt_size=32,
+        use_hflip=True,
+        use_rot=True,
+    )
+    ds = PairedVideoDataset(opt)
+    sampler = StatefulVideoBatchSampler(
+        scenes=ds.frames,
+        batch_size=1,
+        window_len=4,
+        accum_iters=1,
+        reset_prob=0.0,
+        cut_prob=0.0,
+        held_skip_prob=1.0,
+        full_scene_prob=1.0,
+        batches_per_epoch=2,
+        seed=0,
+    )
+    batches = list(sampler)
+    sample0 = ds[batches[0][0]]
+    sample1 = ds[batches[1][0]]
+    assert sample0["lq"].shape == (4, 3, 16, 16)
+    assert sample0["gt"].shape == (4, 3, 32, 32)
+    assert sample0["skip_mask"].tolist() == [False, True, True, True]
+    # Hold crosses window boundary cleanly into step 0 of window 1!
+    assert sample1["skip_mask"][0].item() is True
+
 
 def test_gap_reset_across_window_boundary() -> None:
     # Scene with HR gap between frame 3 and frame 5 (frame 4 has hr=None)

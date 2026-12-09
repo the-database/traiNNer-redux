@@ -161,7 +161,15 @@ class SRModel(BaseModel):
         if not self.is_train and isinstance(self.net_g, DIS2):
             self.net_g.switch_to_deploy()
 
-        self.net_g = self.model_to_device(self.net_g, compile=self.opt.use_compile)
+        if getattr(self.net_g, "is_recurrent", False) and self.opt.use_compile:
+            get_root_logger().warning(
+                "use_compile is not supported for recurrent models (%s); disabling compilation.",
+                opt.network_g["type"],
+            )
+            self.use_compile = False
+            self._compile_uses_cudagraphs = False
+
+        self.net_g = self.model_to_device(self.net_g, compile=self.use_compile)
         if (
             self.opt.use_compile
             and opt.network_g["type"].lower() in ARCHS_UNSTABLE_WITH_COMPILE_AND_CHK
@@ -1394,36 +1402,31 @@ class SRModel(BaseModel):
                             and self._recurrent_skip_mask is not None
                             and bool(self._recurrent_skip_mask.any())
                         ):
-                            # Evaluate temporal loss only on contiguous non-skipped runs (len >= 2)
-                            # so skipped steps are excluded rather than substituted with GT.
-                            sm_cpu = self._recurrent_skip_mask.detach().cpu()
-                            b_t, t_t = sm_cpu.shape
-                            run_losses: list[Tensor | dict[str, Tensor]] = []
+                            # Drop skipped steps per slot and concatenate the remaining
+                            # frames into one sequence so the anchor -> post-hold
+                            # transition stays supervised (with velocity, accel, FFT).
+                            sm = self._recurrent_skip_mask
+                            b_t = sm.shape[0]
+                            slot_losses: list[Tensor | dict[str, Tensor]] = []
                             for bi in range(b_t):
-                                run_start: int | None = None
-                                for ti in range(t_t + 1):
-                                    is_valid = ti < t_t and not bool(sm_cpu[bi, ti])
-                                    if is_valid and run_start is None:
-                                        run_start = ti
-                                    elif not is_valid and run_start is not None:
-                                        if ti - run_start >= 2:
-                                            run_losses.append(
-                                                loss(
-                                                    output_seq[bi : bi + 1, run_start:ti],
-                                                    gt[bi : bi + 1, run_start:ti],
-                                                )
-                                            )
-                                        run_start = None
-                            if not run_losses:
+                                kept = ~sm[bi]
+                                if int(kept.sum().item()) >= 2:
+                                    slot_losses.append(
+                                        loss(
+                                            output_seq[bi : bi + 1, kept],
+                                            gt[bi : bi + 1, kept],
+                                        )
+                                    )
+                            if not slot_losses:
                                 l_g_loss = torch.zeros((), device=output_seq.device)
-                            elif isinstance(run_losses[0], dict):
-                                keys = run_losses[0].keys()
+                            elif isinstance(slot_losses[0], dict):
+                                keys = slot_losses[0].keys()
                                 l_g_loss = {
-                                    k: sum(r[k] for r in run_losses) / len(run_losses)  # type: ignore[index,misc]
+                                    k: sum(r[k] for r in slot_losses) / len(slot_losses)  # type: ignore[index,misc]
                                     for k in keys
                                 }
                             else:
-                                l_g_loss = sum(run_losses) / len(run_losses)  # type: ignore[arg-type]
+                                l_g_loss = sum(slot_losses) / len(slot_losses)  # type: ignore[arg-type]
                         else:
                             l_g_loss = loss(output_seq, gt)
                     else:
