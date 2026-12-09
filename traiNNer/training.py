@@ -130,7 +130,10 @@ def create_train_val_dataloader(
                     num_replicas=opt.world_size,
                     rank=opt.rank,
                     batches_per_epoch=max(
-                        len(train_set) * dataset_enlarge_ratio // max(eff_bs, 1), 1
+                        len(train_set)
+                        * dataset_enlarge_ratio
+                        // max(eff_bs * opt.world_size, 1),
+                        1,
                     ),
                     seed=opt.manual_seed or 0,
                 )
@@ -454,17 +457,22 @@ def train_pipeline(root_path: str) -> None:
         opt.val is None or not opt.val.val_freq or opt.val.val_freq < 1
     ):
         raise ValueError("Enabled validation needs a positive val_freq.")
-    assert train_loader.batch_size is not None
+    train_batch_size = (
+        train_loader.batch_size
+        if train_loader.batch_size is not None
+        else getattr(train_sampler, "batch_size", None)
+    )
+    assert train_batch_size is not None
     assert opt.world_size is not None
     assert model.opt.path.models is not None
     batches = training_batches(
         prefetcher,
         train_sampler,
-        train_loader.batch_size,
+        train_batch_size,
         start_epoch,
         model.samples_in_epoch,
     )
-    samples_per_update = train_loader.batch_size * model.accum_iters * opt.world_size
+    samples_per_update = train_batch_size * model.accum_iters * opt.world_size
     start_time = time.monotonic()
     epoch = start_epoch
     last_saved = current_iter

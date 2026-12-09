@@ -99,6 +99,7 @@ EXCLUDE_ARCH_SCALES = {
     "scunet_aaf6aa": [{"scale": 3, "extra_arch_params": {}}],
     "rtmosr_l": [{"scale": 3, "extra_arch_params": {}}],
     "rtmosr_ul": [{"scale": 3, "extra_arch_params": {}}],
+    "recurrent_wrapper": [{"scale": 1, "extra_arch_params": {}}],
     "cascadedgaze": [
         {"scale": 2, "extra_arch_params": {}},
         {"scale": 3, "extra_arch_params": {}},
@@ -283,6 +284,8 @@ class TestArchs:
         loss_fn = L1Loss(1.0)
 
         output = model(lq)
+        if getattr(model, "is_recurrent", False) and output.ndim == 5:
+            gt = gt.unsqueeze(1).expand(-1, output.shape[1], -1, -1, -1)
         assert output.shape == gt.shape
         assert not torch.isnan(output).any(), "NaN detected in model output"
 

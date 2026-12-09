@@ -207,13 +207,13 @@ class PairedVideoDataset(BaseDataset):
         """Load a T-frame stateful TBPTT window with deterministic per-stream crop/aug."""
         scale = self.opt.scale
         assert scale is not None
-        rng = random.Random(spec.aug_seed)
 
         lr_clip: list[torch.Tensor] = []
         hr_clip: list[torch.Tensor] = []
         lq_paths: list[str] = []
         hr_paths: list[str] = []
 
+        last_seed: int | None = None
         force_x: int | None = None
         force_y: int | None = None
         force_hflip: bool | None = None
@@ -229,7 +229,7 @@ class PairedVideoDataset(BaseDataset):
             gt_w, gt_h = patch_wh(self.gt_size)
             lq_w, lq_h = gt_w // scale, gt_h // scale
 
-        for scene_key, frame_idx in spec.steps:
+        for step_idx, (scene_key, frame_idx) in enumerate(spec.steps):
             lq_path, hr_path = self.frames[scene_key][frame_idx]
             assert hr_path is not None
             lq_paths.append(lq_path)
@@ -241,7 +241,10 @@ class PairedVideoDataset(BaseDataset):
             if self.opt.phase == "train":
                 h_lq: int = vips_img_lq.height  # pyright: ignore[reportAssignmentType]
                 w_lq: int = vips_img_lq.width  # pyright: ignore[reportAssignmentType]
-                if force_x is None:
+                step_seed = spec.aug_seeds[step_idx]
+                if force_x is None or step_seed != last_seed:
+                    last_seed = step_seed
+                    rng = random.Random(step_seed)
                     rot90_fits = h_lq >= lq_w and w_lq >= lq_h
                     force_rot90 = (
                         self.opt.use_rot and rot90_fits and rng.random() < 0.5
@@ -262,6 +265,7 @@ class PairedVideoDataset(BaseDataset):
                     force_y = rng.randint(0, h_lq - crop_lq_h)
                     force_x = rng.randint(0, w_lq - crop_lq_w)
 
+                assert force_x is not None and force_y is not None
                 # Clamp crop origin if a mid-window cut jumped to a smaller scene
                 cur_x = min(force_x, max(0, w_lq - crop_lq_w))
                 cur_y = min(force_y, max(0, h_lq - crop_lq_h))
@@ -295,7 +299,8 @@ class PairedVideoDataset(BaseDataset):
             skip_mask = compute_held_skip_mask(
                 lq_tensor,
                 reset_mask=reset_mask,
-                luma_thresh=spec.held_luma_thresh,
+                tile_thresh=spec.held_tile_thresh,
+                fade_thresh=spec.held_fade_thresh,
                 max_run=spec.held_max_run,
             )
         else:

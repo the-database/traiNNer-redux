@@ -1309,20 +1309,34 @@ class SRModel(BaseModel):
                         self.opt.output_pixel_format,
                     )
                     output_seq = out_flat_all.reshape(b_r, t_r, *out_flat_all.shape[1:])
-                    # Last frame for GAN / discriminator (keeps D VRAM O(1) in T)
-                    output = output_seq[:, -1]
-                    gt_spatial = gt_r[:, -1]
-                    # Flatten non-skipped frames for pixel / perceptual losses across all T steps
+                    # Pick the last non-skipped frame per slot for GAN / aux-crop / LDL / neg-weight losses
                     gt_flat_all = gt_r.reshape(b_r * t_r, *gt_r.shape[2:])
-                    if self._recurrent_skip_mask is not None:
-                        keep = ~self._recurrent_skip_mask.reshape(b_r * t_r)
-                        if bool(keep.any()):
-                            rec_flat_out = out_flat_all[keep]
-                            rec_flat_gt = gt_flat_all[keep]
+                    if self._recurrent_skip_mask is not None and bool(
+                        self._recurrent_skip_mask.any()
+                    ):
+                        sm = self._recurrent_skip_mask
+                        keep_2d = ~sm
+                        t_idx = torch.arange(t_r, device=sm.device).unsqueeze(0).expand(b_r, t_r)
+                        last_idx = torch.where(keep_2d, t_idx, torch.zeros_like(t_idx)).max(dim=1).values
+                        b_idx = torch.arange(b_r, device=sm.device)
+                        output = output_seq[b_idx, last_idx]
+                        gt_spatial = gt_r[b_idx, last_idx]
+                        lq_center_rgb = lq_rgb[b_idx, last_idx]
+                        # Mask skipped steps out of temporal losses (zero residual on frozen frames)
+                        output_seq = torch.where(
+                            sm.view(b_r, t_r, 1, 1, 1), gt_r, output_seq
+                        )
+                        keep_flat = keep_2d.reshape(b_r * t_r)
+                        if bool(keep_flat.any()):
+                            rec_flat_out = out_flat_all[keep_flat]
+                            rec_flat_gt = gt_flat_all[keep_flat]
                         else:
                             rec_flat_out = out_flat_all
                             rec_flat_gt = gt_flat_all
                     else:
+                        output = output_seq[:, -1]
+                        gt_spatial = gt_r[:, -1]
+                        lq_center_rgb = lq_rgb[:, -1]
                         rec_flat_out = out_flat_all
                         rec_flat_gt = gt_flat_all
                 # Without a temporal loss only the center frame is used, so the
@@ -1819,9 +1833,10 @@ class SRModel(BaseModel):
                         lq_step = lq[:, mid : mid + 1]
                     else:
                         lq_step = lq
-                    bare_val = self.get_bare_model(net)
-                    y_seq, self._recurrent_val_state = bare_val.forward_sequence(
-                        lq_step, state=self._recurrent_val_state
+                    y_seq, self._recurrent_val_state = net(
+                        lq_step,
+                        state=self._recurrent_val_state,
+                        return_state=True,
                     )
                     tmp_out = y_seq[:, -1]
                 elif self.opt.val.tile_size > 0:

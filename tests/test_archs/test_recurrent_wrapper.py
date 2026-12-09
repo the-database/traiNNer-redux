@@ -116,19 +116,38 @@ def test_stateful_sampler_and_held_skip_mask() -> None:
     batches = list(sampler)
     assert len(batches) == 4
     # Micro-batch 0 uses slots (0, 1), micro-batch 1 uses slots (2, 3), micro-batch 2 resumes (0, 1)
+    assert sampler.num_samples == 8
     assert [s.slot_id for s in batches[0]] == [0, 1]
     assert [s.slot_id for s in batches[1]] == [2, 3]
     assert [s.slot_id for s in batches[2]] == [0, 1]
-    assert batches[0][0].aug_seed == batches[2][0].aug_seed
+    assert batches[0][0].aug_seeds[-1] == batches[2][0].aug_seeds[0]
     assert batches[0][0].reset_steps[0] is True
     assert batches[2][0].reset_steps[0] is False
 
-    # Held skip mask respects max_run and never skips step 0 or reset steps
-    static = torch.full((10, 3, 16, 16), 0.5)
-    reset = torch.zeros(10, dtype=torch.bool)
-    reset[5] = True
-    skips = compute_held_skip_mask(static, reset_mask=reset, luma_thresh=0.004, max_run=3)
-    assert skips.tolist() == [False, True, True, True, False, False, True, True, True, False]
+    # set_epoch(epoch, start_index=...) reduces remaining batches cleanly
+    sampler.set_epoch(1, start_index=4)
+    assert len(sampler) == 2
+
+    # Held skip mask: 2-frame look-ahead never skips last 2 frames, respects max_run and resets
+    static = torch.full((12, 3, 16, 16), 0.5)
+    reset = torch.zeros(12, dtype=torch.bool)
+    reset[6] = True
+    skips = compute_held_skip_mask(static, reset_mask=reset, max_run=3)
+    assert skips[0].item() is False
+    assert skips[6].item() is False
+    assert skips[10].item() is False and skips[11].item() is False  # 2-frame look-ahead
+    assert skips[1:4].tolist() == [True, True, True]
+
+    # Localized 8x8 moving block must NOT be skipped (tile-max catches it)
+    moving = torch.full((8, 3, 32, 32), 0.5)
+    for t in range(8):
+        x0 = (t * 4) % 24
+        moving[t, :, 0:8, x0 : x0 + 8] = 1.0
+    assert not compute_held_skip_mask(moving).any()
+
+    # Slow 0.25-level/frame fade must NOT be skipped (fade guard catches it)
+    fade = torch.stack([torch.full((3, 16, 16), 0.5 + t * (0.25 / 255.0)) for t in range(8)])
+    assert not compute_held_skip_mask(fade).any()
 
 
 def test_onnx_step_export(tmp_path: Path) -> None:

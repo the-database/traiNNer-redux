@@ -68,6 +68,7 @@ train:
     betas: [0.9, 0.99]
   scheduler:
     type: CosineAnnealingLR
+    T_max: 100000
     eta_min: !!float 1e-6
   losses:
     - type: CharbonnierLoss
@@ -76,5 +77,12 @@ train:
       loss_weight: 0.25
 
 val:
+  val_enabled: true
   val_freq: 5000
   save_img: true
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: 5000
+  save_checkpoint_format: safetensors
+  use_tb_logger: true

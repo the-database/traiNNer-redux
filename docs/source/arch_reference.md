@@ -1868,6 +1868,21 @@ dropout: 0
 upsampler: pixelshuffle
 layer_norm: true
 ```
+### RecurrentWrapper
+#### recurrent_wrapper
+
+
+```yaml
+type: recurrent_wrapper
+backbone: ~
+hidden_channels: 32
+flow_base_ch: 32
+gate_kernel_size: 1
+align: 32
+flow_aux_weight: 0.1
+flow_aux_smooth_weight: 0.1
+flow_aux_anneal_iters: 100000
+```
 ### SAFMN
 #### safmn
 

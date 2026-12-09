@@ -1,5 +1,16 @@
 """Export a ``RecurrentWrapper`` single streaming step to a 7-in / 5-out ONNX graph.
 
+Runtime contract:
+    - The caller pads input frames to multiples of ``model.align`` (default 32),
+      supplies ``valid_mask`` (1 inside real trunk region, 0 in padded border),
+      and crops ``y_t`` back to ``(H_orig * scale, W_orig * scale)``.
+    - Cold-start (frame 0 / after seek): pass ``h_prev = 0``; because the step
+      output with ``h_prev = 0`` does not depend on the anchor, passing all-zero
+      ``x_anchor`` and ``pyr_anchor_0..2`` on frame 0 matches ``init_state`` and
+      no separate encode graph is needed.
+    - Held-frame reuse: freeze ``(h_prev, x_anchor, pyr_anchor_0..2)`` unchanged
+      and reuse the previous ``y_t``.
+
 Inputs:
     - x_t:          (1, 3, H, W)
     - x_anchor:     (1, 3, H, W)
@@ -20,11 +31,15 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+import copy
 from pathlib import Path
 
 import torch
+import yaml
+from safetensors.torch import load_file as load_safetensors
 from torch import Tensor, nn
 
+from traiNNer.archs import build_network
 from traiNNer.archs.recurrent_wrapper_arch import RecurrentWrapper
 
 
@@ -58,7 +73,10 @@ def export_recurrent_step_onnx(
     opset: int = 20,
     device: str = "cuda",
 ) -> Path:
-    """Trace and export ``RecurrentWrapper.forward_step`` to a 7-in / 5-out ONNX file."""
+    """Trace and export ``RecurrentWrapper.forward_step`` to a 7-in / 5-out ONNX file.
+
+    Copies ``model`` before casting so the caller's module is not mutated in place.
+    """
     if height % model.align != 0 or width % model.align != 0:
         raise ValueError(
             f"Export height/width ({height}x{width}) must be multiples of {model.align}"
@@ -67,11 +85,12 @@ def export_recurrent_step_onnx(
     dev = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
     dtype = torch.float16 if (fp16 and dev.type == "cuda") else torch.float32
 
-    export_mod = _RecurrentStepExport(model).eval().to(device=dev, dtype=dtype)
-    s = model.trunk_stride
-    c1 = model.flow_net.enc1[0].out_channels
-    c2 = model.flow_net.enc2[0].out_channels
-    c3 = model.flow_net.enc3[0].out_channels
+    model_copy = copy.deepcopy(model).eval().to(device=dev, dtype=dtype)
+    export_mod = _RecurrentStepExport(model_copy).eval()
+    s = model_copy.trunk_stride
+    c1 = model_copy.flow_net.enc1[0].out_channels
+    c2 = model_copy.flow_net.enc2[0].out_channels
+    c3 = model_copy.flow_net.enc3[0].out_channels
 
     dummy = (
         torch.randn(1, 3, height, width, device=dev, dtype=dtype),
@@ -79,7 +98,7 @@ def export_recurrent_step_onnx(
         torch.randn(1, c1, height // 2, width // 2, device=dev, dtype=dtype),
         torch.randn(1, c2, height // 4, width // 4, device=dev, dtype=dtype),
         torch.randn(1, c3, height // 8, width // 8, device=dev, dtype=dtype),
-        torch.zeros(1, model.hidden_channels, height // s, width // s, device=dev, dtype=dtype),
+        torch.zeros(1, model_copy.hidden_channels, height // s, width // s, device=dev, dtype=dtype),
         torch.ones(1, 1, height // s, width // s, device=dev, dtype=dtype),
     )
 
@@ -124,9 +143,21 @@ def export_recurrent_step_onnx(
     return out_p
 
 
+def _load_checkpoint_sd(path: str) -> dict[str, Tensor]:
+    if path.lower().endswith(".safetensors"):
+        return load_safetensors(path, device="cpu")
+    sd = torch.load(path, map_location="cpu", weights_only=True)
+    if "params_ema" in sd:
+        return sd["params_ema"]
+    if "params" in sd:
+        return sd["params"]
+    return sd
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export RecurrentWrapper forward_step to ONNX")
-    parser.add_argument("--checkpoint", type=str, default=None, help="Optional .pth/.safetensors checkpoint")
+    parser.add_argument("--opt", type=str, default=None, help="Training YAML config defining network_g")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Optional .pth or .safetensors checkpoint")
     parser.add_argument("--out", type=str, required=True, help="Output ONNX path")
     parser.add_argument("--scale", type=int, default=2)
     parser.add_argument("--hidden-channels", type=int, default=32)
@@ -137,19 +168,26 @@ def main() -> None:
     parser.add_argument("--opset", type=int, default=20)
     args = parser.parse_args()
 
-    model = RecurrentWrapper(
-        scale=args.scale,
-        hidden_channels=args.hidden_channels,
-        gate_kernel_size=args.gate_kernel_size,
-    )
+    if args.opt:
+        with open(args.opt, encoding="utf-8") as f:
+            raw_cfg = yaml.safe_load(f)
+        net_opt = raw_cfg["network_g"]
+        if "scale" in raw_cfg and "scale" not in net_opt:
+            net_opt = {**net_opt, "scale": raw_cfg["scale"]}
+        net = build_network(net_opt)
+        assert isinstance(net, RecurrentWrapper), f"Expected RecurrentWrapper, got {type(net)}"
+        model = net
+    else:
+        model = RecurrentWrapper(
+            scale=args.scale,
+            hidden_channels=args.hidden_channels,
+            gate_kernel_size=args.gate_kernel_size,
+        )
+
     if args.checkpoint:
-        sd = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-        if "params_ema" in sd:
-            sd = sd["params_ema"]
-        elif "params" in sd:
-            sd = sd["params"]
+        sd = _load_checkpoint_sd(args.checkpoint)
         sd = model.map_state_dict(sd)
-        model.load_state_dict(sd, strict=False)
+        model.load_state_dict(sd, strict=True)
 
     out_p = export_recurrent_step_onnx(
         model,

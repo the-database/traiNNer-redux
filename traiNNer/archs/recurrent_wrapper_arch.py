@@ -421,31 +421,38 @@ class RecurrentWrapper(nn.Module):
 
         for t in range(t_len):
             x_pad, valid_mask, _, _ = self.pad_frame(x[:, t])
+            rm_t: Tensor | None = (
+                reset_mask[:, t] if reset_mask is not None else None
+            )
 
             if state is None:
                 state = self.init_state(x_pad)
-            elif reset_mask is not None:
-                rm = reset_mask[:, t]
-                if bool(rm.any()):
-                    fresh = self.init_state(x_pad)
-                    rm4 = rm.view(b, 1, 1, 1)
-                    state = RecurrentState(
-                        x_anchor=torch.where(rm4, fresh.x_anchor, state.x_anchor),
-                        pyr_anchor=(
-                            torch.where(rm4, fresh.pyr_anchor[0], state.pyr_anchor[0]),
-                            torch.where(rm4, fresh.pyr_anchor[1], state.pyr_anchor[1]),
-                            torch.where(rm4, fresh.pyr_anchor[2], state.pyr_anchor[2]),
-                        ),
-                        h=torch.where(rm4, fresh.h, state.h),
-                        y_prev=state.y_prev,
-                    )
+                is_reset = torch.ones(b, dtype=torch.bool, device=x.device)
+            elif rm_t is not None and bool(rm_t.any()):
+                fresh = self.init_state(x_pad)
+                rm4 = rm_t.view(b, 1, 1, 1)
+                state = RecurrentState(
+                    x_anchor=torch.where(rm4, fresh.x_anchor, state.x_anchor),
+                    pyr_anchor=(
+                        torch.where(rm4, fresh.pyr_anchor[0], state.pyr_anchor[0]),
+                        torch.where(rm4, fresh.pyr_anchor[1], state.pyr_anchor[1]),
+                        torch.where(rm4, fresh.pyr_anchor[2], state.pyr_anchor[2]),
+                    ),
+                    h=torch.where(rm4, fresh.h, state.h),
+                    y_prev=None if bool(rm_t.all()) else state.y_prev,
+                )
+                is_reset = rm_t
+            else:
+                is_reset = torch.zeros(b, dtype=torch.bool, device=x.device)
+
+            # Enforce: never skip a slot on a reset step (or when y_prev is None)
+            if skip_mask is not None and state.y_prev is not None:
+                eff_skip = skip_mask[:, t] & (~is_reset)
+            else:
+                eff_skip = torch.zeros(b, dtype=torch.bool, device=x.device)
 
             # Fast path when all slots in the batch are held-skipped
-            if (
-                skip_mask is not None
-                and state.y_prev is not None
-                and bool(skip_mask[:, t].all())
-            ):
+            if state.y_prev is not None and bool(eff_skip.all()):
                 outputs.append(state.y_prev)
                 continue
 
@@ -469,33 +476,34 @@ class RecurrentWrapper(nn.Module):
 
             y_crop = y_full[:, :, :out_h, :out_w]
 
+            # Compute auxiliary flow loss only on unpadded region and active
+            # (non-reset, non-skipped) slots
             if compute_aux:
-                err = (x_warped - x_pad).abs().mean()
-                smooth = flow_smoothness(flow_full, x_pad)
-                step_aux = err + self.flow_aux_smooth_weight * smooth
-                aux_sum = step_aux if aux_sum is None else aux_sum + step_aux
-                aux_count += 1
+                active = (~is_reset) & (~eff_skip)
+                if bool(active.any()):
+                    xw_u = x_warped[active, :, :orig_h, :orig_w]
+                    xp_u = x_pad[active, :, :orig_h, :orig_w]
+                    fl_u = flow_full[active, :, :orig_h, :orig_w]
+                    err = (xw_u - xp_u).abs().mean()
+                    smooth = flow_smoothness(fl_u, xp_u)
+                    step_aux = err + self.flow_aux_smooth_weight * smooth
+                    aux_sum = step_aux if aux_sum is None else aux_sum + step_aux
+                    aux_count += 1
 
             # Per-slot held-frame freeze when only a subset of slots are skipped
-            if skip_mask is not None and state.y_prev is not None:
-                sm = skip_mask[:, t]
-                if bool(sm.any()):
-                    sm4 = sm.view(b, 1, 1, 1)
-                    y_crop = torch.where(sm4, state.y_prev, y_crop)
-                    state = RecurrentState(
-                        x_anchor=torch.where(sm4, state.x_anchor, x_pad),
-                        pyr_anchor=(
-                            torch.where(sm4, state.pyr_anchor[0], pyr_t[0]),
-                            torch.where(sm4, state.pyr_anchor[1], pyr_t[1]),
-                            torch.where(sm4, state.pyr_anchor[2], pyr_t[2]),
-                        ),
-                        h=torch.where(sm4, state.h, h_next),
-                        y_prev=y_crop,
-                    )
-                else:
-                    state = RecurrentState(
-                        x_anchor=x_pad, pyr_anchor=pyr_t, h=h_next, y_prev=y_crop
-                    )
+            if state.y_prev is not None and bool(eff_skip.any()):
+                sm4 = eff_skip.view(b, 1, 1, 1)
+                y_crop = torch.where(sm4, state.y_prev, y_crop)
+                state = RecurrentState(
+                    x_anchor=torch.where(sm4, state.x_anchor, x_pad),
+                    pyr_anchor=(
+                        torch.where(sm4, state.pyr_anchor[0], pyr_t[0]),
+                        torch.where(sm4, state.pyr_anchor[1], pyr_t[1]),
+                        torch.where(sm4, state.pyr_anchor[2], pyr_t[2]),
+                    ),
+                    h=torch.where(sm4, state.h, h_next),
+                    y_prev=y_crop,
+                )
             else:
                 state = RecurrentState(
                     x_anchor=x_pad, pyr_anchor=pyr_t, h=h_next, y_prev=y_crop
