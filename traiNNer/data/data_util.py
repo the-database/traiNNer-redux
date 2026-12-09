@@ -508,9 +508,13 @@ def paired_paths_from_folder(
                     stem = osp.splitext(rel)[0]
                     # when an image shares its stem with another file, such as
                     # 0001.png and 0001.xmp, the image is the one that pairs;
-                    # otherwise the later name wins, as before
+                    # otherwise the later name in sorted order wins, so the
+                    # result doesn't depend on the order the folder is listed in
                     held = mapping.get(stem)
-                    if held is None or is_image_name(raw) or not is_image_name(held):
+                    if held is None or (is_image_name(raw), raw) > (
+                        is_image_name(held),
+                        held,
+                    ):
                         mapping[stem] = raw
                 stem_maps[key] = mapping
             return stem_maps[key]

@@ -77,6 +77,21 @@ calc_type: regular
 z_norm: false
 loss_weight: 1.0
 ```
+## convnextperceptualloss
+
+
+```yaml
+type: convnextperceptualloss
+backbone: convnext_tiny
+layer_weights: ~
+dense_stem: true
+dists_weight: 1.0
+cosine_weight: 1.0
+feature_weight: 0.0
+wavelet_weight: 2.0
+verbose_logging: false
+loss_weight: 1.0
+```
 ## cosimloss
 
 
@@ -94,6 +109,21 @@ as_loss: true
 load_weights: true
 use_input_norm: true
 clip_min: 0
+loss_weight: 1.0
+```
+## fdlloss
+
+
+```yaml
+type: fdlloss
+backbone: convnext_tiny
+layer_weights: ~
+num_proj: 256
+patch_size: 1
+phase_weight: 1.0
+spatial_weight: 0.0
+seed: 42
+verbose_logging: false
 loss_weight: 1.0
 ```
 ## ffloss
@@ -132,6 +162,10 @@ type: ganloss
 gan_type: vanilla
 real_label_val: 1.0
 fake_label_val: 0.0
+drift_weight: 0.001
+r1_weight: ~
+r2_weight: ~
+reg_interval: 16
 loss_weight: 1.0
 ```
 ## gradientvarianceloss
@@ -230,6 +264,10 @@ type: multiscaleganloss
 gan_type: vanilla
 real_label_val: 1.0
 fake_label_val: 0.0
+drift_weight: 0.001
+r1_weight: ~
+r2_weight: ~
+reg_interval: 16
 loss_weight: 1.0
 ```
 ## nccloss
@@ -237,6 +275,23 @@ loss_weight: 1.0
 
 ```yaml
 type: nccloss
+loss_weight: 1.0
+```
+## oklabwaveletloss
+
+
+```yaml
+type: oklabwaveletloss
+levels: 3
+pixel_weight: 0.5
+base_weight: 8.0
+detail_weight: 3.5
+chroma_weight: 2.0
+halo_weight: 0.5
+halo_kernel_size: 3
+halo_margin: 0.005
+eps: 1e-12
+verbose_logging: false
 loss_weight: 1.0
 ```
 ## psnrloss
@@ -275,6 +330,22 @@ antialiased: false
 verbose_logging: false
 loss_weight: 1.0
 ```
+## resnetperceptualloss
+
+
+```yaml
+type: resnetperceptualloss
+backbone: resnet50
+antialiased: true
+dense_stem: false
+layer_weights: ~
+feature_weight: 0.0
+dists_weight: 1.0
+structure_blur: 0
+wavelet_weight: 0.0
+verbose_logging: false
+loss_weight: 1.0
+```
 ## ssimloss
 
 
@@ -292,6 +363,20 @@ loss_weight: 1.0
 
 ```yaml
 type: sobeledgeloss
+loss_weight: 1.0
+```
+## spatiotemporalloss
+
+
+```yaml
+type: spatiotemporalloss
+velocity_weight: 1.0
+accel_weight: 1.0
+fft_weight: 0.25
+hf_energy_weight: 0.5
+hf_kernel_size: 7
+eps: 1e-12
+verbose_logging: false
 loss_weight: 1.0
 ```
 ## structuretextureloss
