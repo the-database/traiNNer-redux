@@ -227,8 +227,10 @@ class FDAT(nn.Module):
             group_block_pattern = ["spatial", "channel"]
         super().__init__()
         self.img_range, self.upscale = img_range, scale
+        self.embed_dim = embed_dim
         self.mean = torch.zeros(1, 1, 1, 1)
         self.pad = 0
+        self.trunk_stride = 1
         if unshuffle_mod and scale < 3:
             unshuffle = 4 // scale
             scale = 4
@@ -237,6 +239,7 @@ class FDAT(nn.Module):
                 nn.Conv2d(num_in_ch * unshuffle**2, embed_dim, 3, 1, 1, bias=True),
             )
             self.pad = unshuffle
+            self.trunk_stride = unshuffle
         else:
             self.conv_first = nn.Conv2d(num_in_ch, embed_dim, 3, 1, 1, bias=True)
         ad = depth_per_group * len(group_block_pattern)
@@ -296,14 +299,25 @@ class FDAT(nn.Module):
         mod_pad_w = (self.pad - w % self.pad) % self.pad
         return F.pad(x, (0, mod_pad_w, 0, mod_pad_h), "reflect")
 
-    def forward(self, x: Tensor) -> Tensor:
+    def extract_features(self, x: Tensor) -> Tensor:
         _b, _c, h, w = x.shape
         x = self.check_img_size(x, h, w)
-        x_shallow = self.conv_first(x)
+        return self.conv_first(x)
+
+    def forward_body(self, x_shallow: Tensor) -> Tensor:
         x_deep = self.groups(x_shallow)
         x_deep = self.conv_after(x_deep)
-        x_out = self.upsampler(x_deep + x_shallow)
+        return x_deep + x_shallow
+
+    def upsample(self, feat: Tensor, x: Tensor) -> Tensor:
+        _b, _c, h, w = x.shape
+        x_out = self.upsampler(feat)
         return x_out[:, :, : h * self.upscale, : w * self.upscale]
+
+    def forward(self, x: Tensor) -> Tensor:
+        x_shallow = self.extract_features(x)
+        x_deep = self.forward_body(x_shallow)
+        return self.upsample(x_deep, x)
 
 
 @ARCH_REGISTRY.register()

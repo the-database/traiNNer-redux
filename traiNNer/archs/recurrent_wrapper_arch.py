@@ -1,0 +1,556 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn.functional as F  # noqa: N812
+from spandrel.__helpers.model_descriptor import StateDict
+from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
+
+from traiNNer.utils.registry import ARCH_REGISTRY
+
+
+def warp_frame(x: Tensor, flow: Tensor) -> Tensor:
+    """Warp frame/features x according to backward optical flow (in pixel units).
+
+    Gather-based bilinear interpolation (DirectML/ONNX/fp16-safe).
+    """
+    b, c, h, w = x.shape
+
+    yy = torch.arange(h, device=x.device).view(1, 1, h, 1).expand(b, 1, h, w)
+    xx = torch.arange(w, device=x.device).view(1, 1, 1, w).expand(b, 1, h, w)
+
+    fx = flow[:, 0:1]
+    fy = flow[:, 1:2]
+    fx0 = fx.floor()
+    fy0 = fy.floor()
+    dx = fx - fx0
+    dy = fy - fy0
+
+    x0 = xx + fx0.long()
+    y0 = yy + fy0.long()
+    x1 = x0 + 1
+    y1 = y0 + 1
+
+    zero = torch.zeros(1, dtype=torch.long, device=x.device)
+    max_x = torch.full((1,), w - 1, dtype=torch.long, device=x.device)
+    max_y = torch.full((1,), h - 1, dtype=torch.long, device=x.device)
+    x0 = torch.minimum(torch.maximum(x0, zero), max_x)
+    x1 = torch.minimum(torch.maximum(x1, zero), max_x)
+    y0 = torch.minimum(torch.maximum(y0, zero), max_y)
+    y1 = torch.minimum(torch.maximum(y1, zero), max_y)
+
+    x_flat = x.reshape(b, c, h * w)
+    idx_00 = (y0 * w + x0).view(b, 1, h * w).expand(b, c, h * w)
+    idx_01 = (y0 * w + x1).view(b, 1, h * w).expand(b, c, h * w)
+    idx_10 = (y1 * w + x0).view(b, 1, h * w).expand(b, c, h * w)
+    idx_11 = (y1 * w + x1).view(b, 1, h * w).expand(b, c, h * w)
+
+    p00 = x_flat.gather(-1, idx_00).view(b, c, h, w)
+    p01 = x_flat.gather(-1, idx_01).view(b, c, h, w)
+    p10 = x_flat.gather(-1, idx_10).view(b, c, h, w)
+    p11 = x_flat.gather(-1, idx_11).view(b, c, h, w)
+
+    w00 = (1 - dx) * (1 - dy)
+    w01 = dx * (1 - dy)
+    w10 = (1 - dx) * dy
+    w11 = dx * dy
+
+    return w00 * p00 + w01 * p01 + w10 * p10 + w11 * p11
+
+
+def flow_smoothness(flow: Tensor, img: Tensor, edge_lambda: float = 10.0) -> Tensor:
+    """Edge-aware first-order smoothness prior for auxiliary flow supervision."""
+    fdx = (flow[:, :, :, 1:] - flow[:, :, :, :-1]).abs().mean(1, keepdim=True)
+    fdy = (flow[:, :, 1:, :] - flow[:, :, :-1, :]).abs().mean(1, keepdim=True)
+    idx = (img[:, :, :, 1:] - img[:, :, :, :-1]).abs().mean(1, keepdim=True)
+    idy = (img[:, :, 1:, :] - img[:, :, :-1, :]).abs().mean(1, keepdim=True)
+    return (fdx * torch.exp(-edge_lambda * idx)).mean() + (
+        fdy * torch.exp(-edge_lambda * idy)
+    ).mean()
+
+
+def _flow_head(in_ch: int, hidden_ch: int) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Conv2d(in_ch, hidden_ch, 3, 1, 1),
+        nn.LeakyReLU(0.2, inplace=True),
+        nn.Conv2d(hidden_ch, hidden_ch, 3, 1, 1),
+        nn.LeakyReLU(0.2, inplace=True),
+        nn.Conv2d(hidden_ch, 2, 3, 1, 1),
+    )
+
+
+class FlowPyramidNet(nn.Module):
+    """Self-contained 3-level coarse-to-fine optical flow (copied from tfdatv2_arch).
+
+    Exposes ``encode(frame)`` so each frame's pyramid is computed once and cached,
+    and ``forward(pyr_src, pyr_tgt)`` returning ``(flow_full, flow1)`` where
+    ``flow1`` is already at 1/2 resolution in 1/2-res pixel units.
+    """
+
+    def __init__(self, in_ch: int = 3, base_ch: int = 32) -> None:
+        super().__init__()
+        c1, c2, c3 = base_ch, base_ch * 2, base_ch * 3
+        self.enc1 = nn.Sequential(
+            nn.Conv2d(in_ch, c1, 3, 2, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(c1, c1, 3, 1, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+        self.enc2 = nn.Sequential(
+            nn.Conv2d(c1, c2, 3, 2, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(c2, c2, 3, 1, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+        self.enc3 = nn.Sequential(
+            nn.Conv2d(c2, c3, 3, 2, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(c3, c3, 3, 1, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+        self.dec3 = _flow_head(c3 * 2, c3)
+        self.dec2 = _flow_head(c2 * 2 + 2, c2)
+        self.dec1 = _flow_head(c1 * 2 + 2, c1)
+        self.zero_init_flow_heads()
+
+    def zero_init_flow_heads(self) -> None:
+        for dec in (self.dec1, self.dec2, self.dec3):
+            nn.init.zeros_(dec[-1].weight)
+            nn.init.zeros_(dec[-1].bias)
+
+    def encode(self, frame: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        f1 = self.enc1(frame)
+        f2 = self.enc2(f1)
+        f3 = self.enc3(f2)
+        return f1, f2, f3
+
+    @staticmethod
+    def _up2(flow: Tensor) -> Tensor:
+        return (
+            F.interpolate(flow, scale_factor=2, mode="bilinear", align_corners=False)
+            * 2.0
+        )
+
+    def forward(
+        self,
+        pyr_src: tuple[Tensor, Tensor, Tensor],
+        pyr_tgt: tuple[Tensor, Tensor, Tensor],
+    ) -> tuple[Tensor, Tensor]:
+        f1s, f2s, f3s = pyr_src
+        f1t, f2t, f3t = pyr_tgt
+
+        flow3 = self.dec3(torch.cat([f3s, f3t], dim=1))
+
+        up2 = self._up2(flow3)
+        f2s_w = warp_frame(f2s, up2)
+        flow2 = up2 + self.dec2(torch.cat([f2s_w, f2t, up2], dim=1))
+
+        up1 = self._up2(flow2)
+        f1s_w = warp_frame(f1s, up1)
+        flow1 = up1 + self.dec1(torch.cat([f1s_w, f1t, up1], dim=1))
+
+        return self._up2(flow1), flow1
+
+
+@dataclass
+class RecurrentState:
+    """Carried GPU state for causal recurrent VSR."""
+
+    x_anchor: Tensor  # (B, 3, H_pad, W_pad)
+    pyr_anchor: tuple[Tensor, Tensor, Tensor]  # cached FlowPyramidNet.encode(x_anchor)
+    h: Tensor  # (B, C_h, H_trunk, W_trunk)
+    y_prev: Tensor | None = None  # (B, 3, H_out, W_out), used when skip_mask freezes a hold
+
+    def detach(self) -> RecurrentState:
+        return RecurrentState(
+            x_anchor=self.x_anchor.detach(),
+            pyr_anchor=(
+                self.pyr_anchor[0].detach(),
+                self.pyr_anchor[1].detach(),
+                self.pyr_anchor[2].detach(),
+            ),
+            h=self.h.detach(),
+            y_prev=self.y_prev.detach() if self.y_prev is not None else None,
+        )
+
+
+class RecurrentWrapper(nn.Module):
+    """Feature-space causal recurrent VSR wrapper around any SISR backbone.
+
+    Uses ``FlowPyramidNet`` coarse-to-fine alignment (with cached anchor pyramid
+    and direct ``flow1`` at LR/2), per-channel occlusion-aware ConvGRU gating,
+    and deep pre-upsampler feature state at the backbone's native trunk
+    resolution.
+
+    Backbones that implement ``extract_features(x)``, ``forward_body(feat)``,
+    and ``upsample(feat_deep, x)`` run in full feature-space mode with exact
+    step-0 SISR warm-start equivalence (via zero-initialized ``fuse_in`` and
+    ``map_state_dict``).
+    """
+
+    is_recurrent: bool = True
+
+    def __init__(
+        self,
+        backbone: dict[str, Any] | None = None,
+        scale: int = 2,
+        hidden_channels: int = 32,
+        flow_base_ch: int = 32,
+        gate_kernel_size: int = 1,
+        align: int = 32,
+        flow_aux_weight: float = 0.1,
+        flow_aux_smooth_weight: float = 0.1,
+        flow_aux_anneal_iters: int = 100000,
+    ) -> None:
+        super().__init__()
+        from traiNNer.archs import build_network
+
+        if backbone is None:
+            backbone = {
+                "type": "fdat_tiny",
+                "scale": scale,
+                "embed_dim": 96,
+                "num_groups": 2,
+                "depth_per_group": 2,
+                "num_heads": 3,
+                "ffn_expansion_ratio": 2.0,
+                "unshuffle_mod": True,
+            }
+        else:
+            backbone = dict(backbone)
+            backbone.setdefault("scale", scale)
+
+        self.backbone: nn.Module = build_network(backbone)
+        self.upscale = scale
+        self.hidden_channels = hidden_channels
+        self.align = align
+        self.gate_kernel_size = gate_kernel_size
+
+        for attr in ("extract_features", "forward_body", "upsample"):
+            if not callable(getattr(self.backbone, attr, None)):
+                raise TypeError(
+                    f"RecurrentWrapper backbone {type(self.backbone).__name__} "
+                    f"must implement extract_features, forward_body, and upsample."
+                )
+
+        self.feat_channels = int(getattr(self.backbone, "embed_dim", 96))
+        self.trunk_stride = int(getattr(self.backbone, "trunk_stride", 1))
+        if self.trunk_stride not in (1, 2):
+            raise ValueError(
+                f"RecurrentWrapper supports trunk_stride 1 or 2, got {self.trunk_stride}"
+            )
+
+        self.flow_net = FlowPyramidNet(in_ch=3, base_ch=flow_base_ch)
+
+        k = gate_kernel_size
+        p = k // 2
+        c_f = self.feat_channels
+        c_h = hidden_channels
+
+        # Per-channel occlusion-aware reset gate
+        self.reset_gate = nn.Conv2d(c_f + 3 + c_h, c_h, k, 1, p)
+        # Zero-init fusion into trunk -> exact step-0 SISR warm-start equivalence
+        self.fuse_in = nn.Conv2d(c_f + c_h, c_f, k, 1, p)
+        nn.init.zeros_(self.fuse_in.weight)
+        nn.init.zeros_(self.fuse_in.bias)
+
+        # ConvGRU candidate & convex update gate on re-synthesised deep features
+        self.state_cand = nn.Conv2d(c_f + c_h, c_h, k, 1, p)
+        self.update_gate = nn.Conv2d(c_f + c_h, c_h, k, 1, p)
+
+        # Auxiliary photometric flow supervision (prevents zero-grad deadlock on flow_net)
+        self.flow_aux_weight = flow_aux_weight
+        self.flow_aux_smooth_weight = flow_aux_smooth_weight
+        self.flow_aux_anneal_iters = flow_aux_anneal_iters
+        self.flow_aux_loss: Tensor | None = None
+        self._flow_aux_ended: bool = False
+
+    def map_state_dict(self, state_dict: StateDict) -> StateDict:
+        """Map an unprefixed SISR checkpoint into ``backbone.*`` keys for warm-start."""
+        if not state_dict:
+            return state_dict
+        if any(k.startswith(("backbone.", "flow_net.", "fuse_in.")) for k in state_dict):
+            return state_dict
+        backbone_keys = set(self.backbone.state_dict().keys())
+        if backbone_keys & set(state_dict.keys()):
+            return {f"backbone.{k}": v for k, v in state_dict.items()}
+        return state_dict
+
+    def get_aux_losses(self, current_iter: int | None = None) -> dict[str, Tensor]:
+        if self.flow_aux_loss is None or self.flow_aux_weight <= 0:
+            return {}
+        if current_iter is not None and self.flow_aux_anneal_iters > 0:
+            if current_iter >= self.flow_aux_anneal_iters:
+                self._flow_aux_ended = True
+                return {}
+            factor = 1.0 - current_iter / self.flow_aux_anneal_iters
+        else:
+            factor = 1.0
+        return {"l_g_flow_aux": self.flow_aux_loss * (self.flow_aux_weight * factor)}
+
+    def pad_frame(self, x: Tensor) -> tuple[Tensor, Tensor, int, int]:
+        """Pad (B, 3, H, W) to multiple of ``self.align`` and build trunk ``valid_mask``."""
+        b, _c, h, w = x.shape
+        pad_h = (self.align - h % self.align) % self.align
+        pad_w = (self.align - w % self.align) % self.align
+        if pad_h > 0 or pad_w > 0:
+            pad_mode = "reflect" if pad_h < h and pad_w < w else "replicate"
+            x_pad = F.pad(x, (0, pad_w, 0, pad_h), mode=pad_mode)
+        else:
+            x_pad = x
+        h_pad, w_pad = h + pad_h, w + pad_w
+        h_tr = h_pad // self.trunk_stride
+        w_tr = w_pad // self.trunk_stride
+        h_valid = (h + self.trunk_stride - 1) // self.trunk_stride
+        w_valid = (w + self.trunk_stride - 1) // self.trunk_stride
+        valid_mask = torch.zeros(
+            (b, 1, h_tr, w_tr), device=x.device, dtype=x.dtype
+        )
+        valid_mask[:, :, :h_valid, :w_valid] = 1.0
+        return x_pad, valid_mask, h, w
+
+    def init_state(self, x_pad: Tensor) -> RecurrentState:
+        """Create a cold-start state (h = 0, anchor = x_pad) for a padded frame."""
+        b, _c, h_pad, w_pad = x_pad.shape
+        h_tr = h_pad // self.trunk_stride
+        w_tr = w_pad // self.trunk_stride
+        h0 = torch.zeros(
+            (b, self.hidden_channels, h_tr, w_tr), device=x_pad.device, dtype=x_pad.dtype
+        )
+        pyr0 = self.flow_net.encode(x_pad)
+        return RecurrentState(x_anchor=x_pad, pyr_anchor=pyr0, h=h0, y_prev=None)
+
+    def forward_step(
+        self,
+        x_t: Tensor,
+        x_anchor: Tensor,
+        pyr_anchor: tuple[Tensor, Tensor, Tensor],
+        h_prev: Tensor,
+        valid_mask: Tensor,
+    ) -> tuple[Tensor, Tensor, tuple[Tensor, Tensor, Tensor], Tensor, Tensor]:
+        """Single aligned recurrent step (static-graph / ONNX export target).
+
+        Returns:
+            ``(y_t, h_next, pyr_t, x_warped, flow_full)``
+        """
+        pyr_t = self.flow_net.encode(x_t)
+        flow_full, flow1 = self.flow_net(pyr_anchor, pyr_t)
+
+        x_warped = warp_frame(x_anchor, flow_full)
+        occ_res = (x_t - x_warped).abs()
+        flow_trunk = flow1 if self.trunk_stride == 2 else flow_full
+        h_warped = warp_frame(h_prev, flow_trunk) * valid_mask
+
+        feat_shallow = self.backbone.extract_features(x_t)
+        if self.trunk_stride == 2:
+            occ_trunk = F.interpolate(
+                occ_res,
+                size=feat_shallow.shape[-2:],
+                mode="bilinear",
+                align_corners=False,
+            )
+        else:
+            occ_trunk = occ_res
+
+        r_gate = torch.sigmoid(
+            self.reset_gate(torch.cat([feat_shallow, occ_trunk, h_warped], dim=1))
+        )
+        h_reset = r_gate * h_warped
+
+        feat_fused = feat_shallow + self.fuse_in(
+            torch.cat([feat_shallow, h_reset], dim=1)
+        )
+        feat_deep = self.backbone.forward_body(feat_fused)
+        y_t = self.backbone.upsample(feat_deep, x_t)
+
+        h_cand = torch.tanh(self.state_cand(torch.cat([feat_deep, h_reset], dim=1)))
+        z_gate = torch.sigmoid(self.update_gate(torch.cat([feat_deep, h_reset], dim=1)))
+        h_next = ((1.0 - z_gate) * h_reset + z_gate * h_cand) * valid_mask
+
+        return y_t, h_next, pyr_t, x_warped, flow_full
+
+    def _step_for_ckpt(
+        self,
+        x_t: Tensor,
+        x_anchor: Tensor,
+        p0: Tensor,
+        p1: Tensor,
+        p2: Tensor,
+        h_prev: Tensor,
+        valid_mask: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        y_t, h_next, pyr_t, x_warped, flow_full = self.forward_step(
+            x_t, x_anchor, (p0, p1, p2), h_prev, valid_mask
+        )
+        return y_t, h_next, pyr_t[0], pyr_t[1], pyr_t[2], x_warped, flow_full
+
+    def forward_sequence(
+        self,
+        x: Tensor,
+        state: RecurrentState | None = None,
+        reset_mask: Tensor | None = None,
+        skip_mask: Tensor | None = None,
+        use_checkpoint: bool = False,
+    ) -> tuple[Tensor, RecurrentState]:
+        """Unroll ``forward_step`` over a 5D clip ``(B, T, 3, H, W)``.
+
+        Args:
+            x: Input sequence ``(B, T, 3, H, W)``.
+            state: Optional carried ``RecurrentState`` from the previous window.
+            reset_mask: Optional bool tensor ``(B, T)`` resetting individual
+                batch slots to ``h = 0`` before step ``t``.
+            skip_mask: Optional bool tensor ``(B, T)`` freezing state and
+                reusing ``y_prev`` on held frames.
+            use_checkpoint: Apply per-step gradient checkpointing during training.
+        """
+        b, t_len, _c, orig_h, orig_w = x.shape
+        out_h = orig_h * self.upscale
+        out_w = orig_w * self.upscale
+
+        compute_aux = (
+            self.training and self.flow_aux_weight > 0 and not self._flow_aux_ended
+        )
+        aux_sum: Tensor | None = None
+        aux_count = 0
+        self.flow_aux_loss = None
+
+        outputs: list[Tensor] = []
+
+        for t in range(t_len):
+            x_pad, valid_mask, _, _ = self.pad_frame(x[:, t])
+
+            if state is None:
+                state = self.init_state(x_pad)
+            elif reset_mask is not None:
+                rm = reset_mask[:, t]
+                if bool(rm.any()):
+                    fresh = self.init_state(x_pad)
+                    rm4 = rm.view(b, 1, 1, 1)
+                    state = RecurrentState(
+                        x_anchor=torch.where(rm4, fresh.x_anchor, state.x_anchor),
+                        pyr_anchor=(
+                            torch.where(rm4, fresh.pyr_anchor[0], state.pyr_anchor[0]),
+                            torch.where(rm4, fresh.pyr_anchor[1], state.pyr_anchor[1]),
+                            torch.where(rm4, fresh.pyr_anchor[2], state.pyr_anchor[2]),
+                        ),
+                        h=torch.where(rm4, fresh.h, state.h),
+                        y_prev=state.y_prev,
+                    )
+
+            # Fast path when all slots in the batch are held-skipped
+            if (
+                skip_mask is not None
+                and state.y_prev is not None
+                and bool(skip_mask[:, t].all())
+            ):
+                outputs.append(state.y_prev)
+                continue
+
+            if use_checkpoint and self.training and torch.is_grad_enabled():
+                y_full, h_next, p0, p1, p2, x_warped, flow_full = grad_checkpoint(
+                    self._step_for_ckpt,
+                    x_pad,
+                    state.x_anchor,
+                    state.pyr_anchor[0],
+                    state.pyr_anchor[1],
+                    state.pyr_anchor[2],
+                    state.h,
+                    valid_mask,
+                    use_reentrant=False,
+                )
+                pyr_t = (p0, p1, p2)
+            else:
+                y_full, h_next, pyr_t, x_warped, flow_full = self.forward_step(
+                    x_pad, state.x_anchor, state.pyr_anchor, state.h, valid_mask
+                )
+
+            y_crop = y_full[:, :, :out_h, :out_w]
+
+            if compute_aux:
+                err = (x_warped - x_pad).abs().mean()
+                smooth = flow_smoothness(flow_full, x_pad)
+                step_aux = err + self.flow_aux_smooth_weight * smooth
+                aux_sum = step_aux if aux_sum is None else aux_sum + step_aux
+                aux_count += 1
+
+            # Per-slot held-frame freeze when only a subset of slots are skipped
+            if skip_mask is not None and state.y_prev is not None:
+                sm = skip_mask[:, t]
+                if bool(sm.any()):
+                    sm4 = sm.view(b, 1, 1, 1)
+                    y_crop = torch.where(sm4, state.y_prev, y_crop)
+                    state = RecurrentState(
+                        x_anchor=torch.where(sm4, state.x_anchor, x_pad),
+                        pyr_anchor=(
+                            torch.where(sm4, state.pyr_anchor[0], pyr_t[0]),
+                            torch.where(sm4, state.pyr_anchor[1], pyr_t[1]),
+                            torch.where(sm4, state.pyr_anchor[2], pyr_t[2]),
+                        ),
+                        h=torch.where(sm4, state.h, h_next),
+                        y_prev=y_crop,
+                    )
+                else:
+                    state = RecurrentState(
+                        x_anchor=x_pad, pyr_anchor=pyr_t, h=h_next, y_prev=y_crop
+                    )
+            else:
+                state = RecurrentState(
+                    x_anchor=x_pad, pyr_anchor=pyr_t, h=h_next, y_prev=y_crop
+                )
+
+            outputs.append(y_crop)
+
+        if aux_sum is not None and aux_count > 0:
+            self.flow_aux_loss = aux_sum / aux_count
+
+        assert state is not None
+        return torch.stack(outputs, dim=1), state
+
+    def forward(
+        self,
+        x: Tensor,
+        state: RecurrentState | None = None,
+        reset_mask: Tensor | None = None,
+        skip_mask: Tensor | None = None,
+        use_checkpoint: bool = False,
+        return_state: bool = False,
+    ) -> Tensor | tuple[Tensor, RecurrentState]:
+        """Unrolling 5D forward ``(B, T, 3, H, W) -> (B, T, 3, sH, sW)``."""
+        y_seq, next_state = self.forward_sequence(
+            x,
+            state=state,
+            reset_mask=reset_mask,
+            skip_mask=skip_mask,
+            use_checkpoint=use_checkpoint,
+        )
+        if return_state:
+            return y_seq, next_state
+        return y_seq
+
+
+@ARCH_REGISTRY.register()
+def recurrent_wrapper(
+    backbone: dict[str, Any] | None = None,
+    scale: int = 2,
+    hidden_channels: int = 32,
+    flow_base_ch: int = 32,
+    gate_kernel_size: int = 1,
+    align: int = 32,
+    flow_aux_weight: float = 0.1,
+    flow_aux_smooth_weight: float = 0.1,
+    flow_aux_anneal_iters: int = 100000,
+) -> RecurrentWrapper:
+    return RecurrentWrapper(
+        backbone=backbone,
+        scale=scale,
+        hidden_channels=hidden_channels,
+        flow_base_ch=flow_base_ch,
+        gate_kernel_size=gate_kernel_size,
+        align=align,
+        flow_aux_weight=flow_aux_weight,
+        flow_aux_smooth_weight=flow_aux_smooth_weight,
+        flow_aux_anneal_iters=flow_aux_anneal_iters,
+    )

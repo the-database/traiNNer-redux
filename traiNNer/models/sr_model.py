@@ -274,6 +274,17 @@ class SRModel(BaseModel):
                 "Fast matrix multiplication and convolution operations (fast_matmul) enabled, trading precision for performance."
             )
 
+        self.is_recurrent: bool = bool(
+            getattr(self.get_bare_model(self.net_g), "is_recurrent", False)
+        )
+        self._recurrent_train_states: dict[tuple[int, ...], Any] = {}
+        self._recurrent_val_state: Any = None
+        self._recurrent_val_scene: str | None = None
+        self._recurrent_reset_mask: Tensor | None = None
+        self._recurrent_skip_mask: Tensor | None = None
+        self._recurrent_slot_key: tuple[int, ...] | None = None
+        self._recurrent_scene_key: str | None = None
+
         if self.is_train and self.opt.train:
             # define network net_d if GAN is enabled
             self.has_gan = False
@@ -909,7 +920,11 @@ class SRModel(BaseModel):
                 else torch.preserve_format,
                 non_blocking=True,
             )
-            if self.net_g_teacher is not None and not self._eco_enabled:
+            if (
+                self.net_g_teacher is not None
+                and not self._eco_enabled
+                and self.lq.ndim == 4
+            ):
                 with torch.inference_mode():
                     teacher_out = self.net_g_teacher(self.lq)
                 # Cloned outside inference_mode, as the ECO path does: an inference
@@ -927,8 +942,40 @@ class SRModel(BaseModel):
                     non_blocking=True,
                 )
 
-        # moa
-        if self.is_train and self.batch_augment and self.gt is not None:
+        # Optional recurrent metadata (per-step reset/skip masks, stream slot, scene key)
+        if self.is_recurrent:
+            rm = data.get("reset_mask")
+            sm = data.get("skip_mask")
+            self._recurrent_reset_mask = (
+                rm.to(self.device, non_blocking=True) if isinstance(rm, Tensor) else None
+            )
+            self._recurrent_skip_mask = (
+                sm.to(self.device, non_blocking=True) if isinstance(sm, Tensor) else None
+            )
+            slot_field = data.get("stream_slot")
+            if isinstance(slot_field, Tensor):
+                self._recurrent_slot_key = tuple(int(x) for x in slot_field.tolist())
+            elif isinstance(slot_field, list | tuple):
+                self._recurrent_slot_key = tuple(int(x) for x in slot_field)
+            elif isinstance(slot_field, int):
+                self._recurrent_slot_key = (slot_field,)
+            else:
+                self._recurrent_slot_key = None
+            sk = data.get("scene_key")
+            if isinstance(sk, list | tuple):
+                self._recurrent_scene_key = str(sk[0]) if sk else None
+            elif sk is not None:
+                self._recurrent_scene_key = str(sk)
+            else:
+                self._recurrent_scene_key = None
+
+        # moa (4D-only)
+        if (
+            self.is_train
+            and self.batch_augment
+            and self.gt is not None
+            and self.lq.ndim == 4
+        ):
             self.gt, self.lq = self.batch_augment(self.gt, self.lq)
 
         # ECO post-process (no-op if disabled). Must be the last step.
@@ -1237,9 +1284,50 @@ class SRModel(BaseModel):
         ):
             if self.optimizer_g is not None:
                 output_seq: Tensor | None = None
+                rec_flat_out: Tensor | None = None
+                rec_flat_gt: Tensor | None = None
+                # Sequential-unroll branch for causal recurrent VSR
+                if self.is_recurrent and lq.ndim == 5:
+                    slot_key = self._recurrent_slot_key or (0,)
+                    prev_state = self._recurrent_train_states.get(slot_key)
+                    if prev_state is not None and prev_state.h.shape[0] != lq.shape[0]:
+                        prev_state = None
+                    raw_seq, next_state = self.net_g(
+                        lq,
+                        state=prev_state,
+                        reset_mask=self._recurrent_reset_mask,
+                        skip_mask=self._recurrent_skip_mask,
+                        use_checkpoint=True,
+                        return_state=True,
+                    )
+                    self._recurrent_train_states[slot_key] = next_state.detach()
+                    b_r, t_r = raw_seq.shape[0], raw_seq.shape[1]
+                    gt_r = gt if gt.ndim == 5 else gt.unsqueeze(1).expand(-1, t_r, -1, -1, -1)
+                    out_flat_all = pixelformat2rgb_pt(
+                        raw_seq.reshape(b_r * t_r, *raw_seq.shape[2:]),
+                        gt_r.reshape(b_r * t_r, *gt_r.shape[2:]),
+                        self.opt.output_pixel_format,
+                    )
+                    output_seq = out_flat_all.reshape(b_r, t_r, *out_flat_all.shape[1:])
+                    # Last frame for GAN / discriminator (keeps D VRAM O(1) in T)
+                    output = output_seq[:, -1]
+                    gt_spatial = gt_r[:, -1]
+                    # Flatten non-skipped frames for pixel / perceptual losses across all T steps
+                    gt_flat_all = gt_r.reshape(b_r * t_r, *gt_r.shape[2:])
+                    if self._recurrent_skip_mask is not None:
+                        keep = ~self._recurrent_skip_mask.reshape(b_r * t_r)
+                        if bool(keep.any()):
+                            rec_flat_out = out_flat_all[keep]
+                            rec_flat_gt = gt_flat_all[keep]
+                        else:
+                            rec_flat_out = out_flat_all
+                            rec_flat_gt = gt_flat_all
+                    else:
+                        rec_flat_out = out_flat_all
+                        rec_flat_gt = gt_flat_all
                 # Without a temporal loss only the center frame is used, so the
                 # generator runs on its window alone, not on all k_frames windows.
-                if is_temporal_seq and not self.has_temporal_loss:
+                elif is_temporal_seq and not self.has_temporal_loss:
                     output = pixelformat2rgb_pt(
                         self.net_g(lq_center_window),
                         gt_spatial,
@@ -1371,6 +1459,8 @@ class SRModel(BaseModel):
                                 apply_window(output, window),
                                 apply_window(target, window),
                             )
+                        elif rec_flat_out is not None and rec_flat_gt is not None:
+                            l_g_loss = loss(rec_flat_out, rec_flat_gt)
                         else:
                             l_g_loss = loss(output, target)
 
@@ -1718,7 +1808,23 @@ class SRModel(BaseModel):
 
             assert self.opt.val is not None
             with torch.inference_mode(), self._inference_cache(net):
-                if self.opt.val.tile_size > 0:
+                if self.is_recurrent:
+                    if self._recurrent_scene_key != self._recurrent_val_scene:
+                        self._recurrent_val_state = None
+                        self._recurrent_val_scene = self._recurrent_scene_key
+                    if lq.ndim == 4:
+                        lq_step = lq.unsqueeze(1)
+                    elif lq.shape[1] > 1:
+                        mid = lq.shape[1] // 2
+                        lq_step = lq[:, mid : mid + 1]
+                    else:
+                        lq_step = lq
+                    bare_val = self.get_bare_model(net)
+                    y_seq, self._recurrent_val_state = bare_val.forward_sequence(
+                        lq_step, state=self._recurrent_val_state
+                    )
+                    tmp_out = y_seq[:, -1]
+                elif self.opt.val.tile_size > 0:
                     tmp_out = self.infer_tiled(net, lq)
                 else:
                     tmp_out = net(lq)
@@ -1757,6 +1863,8 @@ class SRModel(BaseModel):
         save_img: bool,
         multi_val_datasets: bool,
     ) -> None:
+        self._recurrent_val_state = None
+        self._recurrent_val_scene = None
         # The weights don't change during a validation pass, so DIS2 fuses its
         # blocks once for every image instead of once per test() call.
         with self._inference_cache(self._inference_net()):

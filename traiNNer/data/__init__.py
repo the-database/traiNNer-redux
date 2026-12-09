@@ -69,6 +69,7 @@ def build_dataloader(
     dist: bool = False,
     sampler: EnlargedSampler | None = None,
     seed: int | None = None,
+    batch_sampler: torch.utils.data.Sampler | None = None,
 ) -> PrefetchDataLoader | torch.utils.data.DataLoader:
     """Build dataloader.
 
@@ -97,16 +98,23 @@ def build_dataloader(
             multiplier = 1 if num_gpu == 0 else num_gpu
             batch_size = dataset_opt.batch_size_per_gpu * multiplier
             num_workers = dataset_opt.num_worker_per_gpu * multiplier
-        dataloader_args: DataLoaderArgs = {
-            "dataset": dataset,
-            "batch_size": batch_size,
-            "shuffle": False,
-            "num_workers": num_workers,
-            "sampler": sampler,
-            "drop_last": True,
-        }
-        if sampler is None:
-            dataloader_args["shuffle"] = True
+        if batch_sampler is not None:
+            dataloader_args = {
+                "dataset": dataset,
+                "batch_sampler": batch_sampler,
+                "num_workers": num_workers,
+            }
+        else:
+            dataloader_args = {
+                "dataset": dataset,
+                "batch_size": batch_size,
+                "shuffle": False,
+                "num_workers": num_workers,
+                "sampler": sampler,
+                "drop_last": True,
+            }
+            if sampler is None:
+                dataloader_args["shuffle"] = True
         dataloader_args["worker_init_fn"] = partial(
             worker_init_fn,
             num_workers=num_workers,

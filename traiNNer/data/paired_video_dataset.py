@@ -7,6 +7,7 @@ import torch
 
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.data_util import select_wrapper_prefixes, strip_wrapper
+from traiNNer.data.stateful_video_sampler import StreamSpec, compute_held_skip_mask
 from traiNNer.data.transforms import (
     augment_np,
     augment_np_pair,
@@ -202,7 +203,118 @@ class PairedVideoDataset(BaseDataset):
     def __len__(self) -> int:
         return len(self.clips)
 
-    def __getitem__(self, idx: int) -> DataFeed:
+    def _getitem_stream(self, spec: StreamSpec) -> DataFeed:
+        """Load a T-frame stateful TBPTT window with deterministic per-stream crop/aug."""
+        scale = self.opt.scale
+        assert scale is not None
+        rng = random.Random(spec.aug_seed)
+
+        lr_clip: list[torch.Tensor] = []
+        hr_clip: list[torch.Tensor] = []
+        lq_paths: list[str] = []
+        hr_paths: list[str] = []
+
+        force_x: int | None = None
+        force_y: int | None = None
+        force_hflip: bool | None = None
+        force_vflip: bool | None = None
+        force_rot90: bool | None = None
+        crop_lq_w, crop_lq_h = 0, 0
+        crop_gt_w, crop_gt_h = 0, 0
+        lq_w, lq_h = 0, 0
+        gt_w, gt_h = 0, 0
+
+        if self.opt.phase == "train":
+            assert self.gt_size is not None
+            gt_w, gt_h = patch_wh(self.gt_size)
+            lq_w, lq_h = gt_w // scale, gt_h // scale
+
+        for scene_key, frame_idx in spec.steps:
+            lq_path, hr_path = self.frames[scene_key][frame_idx]
+            assert hr_path is not None
+            lq_paths.append(lq_path)
+            hr_paths.append(hr_path)
+
+            vips_img_lq = vipsimfrompath(lq_path)
+            vips_img_gt = vipsimfrompath(hr_path)
+
+            if self.opt.phase == "train":
+                h_lq: int = vips_img_lq.height  # pyright: ignore[reportAssignmentType]
+                w_lq: int = vips_img_lq.width  # pyright: ignore[reportAssignmentType]
+                if force_x is None:
+                    rot90_fits = h_lq >= lq_w and w_lq >= lq_h
+                    force_rot90 = (
+                        self.opt.use_rot and rot90_fits and rng.random() < 0.5
+                    )
+                    force_hflip = self.opt.use_hflip and rng.random() < 0.5
+                    force_vflip = self.opt.use_rot and rng.random() < 0.5
+                    if force_rot90:
+                        crop_lq_w, crop_lq_h = lq_h, lq_w
+                        crop_gt_w, crop_gt_h = gt_h, gt_w
+                    else:
+                        crop_lq_w, crop_lq_h = lq_w, lq_h
+                        crop_gt_w, crop_gt_h = gt_w, gt_h
+                    if h_lq < crop_lq_h or w_lq < crop_lq_w:
+                        raise ValueError(
+                            f"LQ ({h_lq}, {w_lq}) is smaller than patch size "
+                            f"({crop_lq_h}, {crop_lq_w}). Please remove {lq_path}."
+                        )
+                    force_y = rng.randint(0, h_lq - crop_lq_h)
+                    force_x = rng.randint(0, w_lq - crop_lq_w)
+
+                # Clamp crop origin if a mid-window cut jumped to a smaller scene
+                cur_x = min(force_x, max(0, w_lq - crop_lq_w))
+                cur_y = min(force_y, max(0, h_lq - crop_lq_h))
+                img_gt, img_lq = paired_random_crop_vips(
+                    vips_img_gt,
+                    vips_img_lq,
+                    (crop_gt_w, crop_gt_h),
+                    scale,
+                    lq_path,
+                    hr_path,
+                    cur_x,
+                    cur_y,
+                )
+                img_gt, img_lq = augment_np_pair(
+                    (img_gt, img_lq),
+                    force_hflip=force_hflip,
+                    force_vflip=force_vflip,
+                    force_rot90=force_rot90,
+                )
+            else:
+                img_lq = img2rgb(vips_img_lq.numpy())
+                img_gt = img2rgb(vips_img_gt.numpy())
+
+            lr_clip.append(img2tensor(img_lq, from_bgr=False, float32=True))
+            hr_clip.append(img2tensor(img_gt, from_bgr=False, float32=True))
+
+        lq_tensor = torch.stack(lr_clip)
+        gt_tensor = torch.stack(hr_clip)
+        reset_mask = torch.tensor(spec.reset_steps, dtype=torch.bool)
+        if spec.held_skip_prob > 0 and random.random() < spec.held_skip_prob:
+            skip_mask = compute_held_skip_mask(
+                lq_tensor,
+                reset_mask=reset_mask,
+                luma_thresh=spec.held_luma_thresh,
+                max_run=spec.held_max_run,
+            )
+        else:
+            skip_mask = torch.zeros(len(spec.steps), dtype=torch.bool)
+
+        return {
+            "lq": lq_tensor,
+            "gt": gt_tensor,
+            "reset_mask": reset_mask,
+            "skip_mask": skip_mask,
+            "stream_slot": spec.slot_id,
+            "scene_key": spec.steps[0][0],
+            "gt_path": hr_paths[0],
+            "lq_path": lq_paths[0],
+        }
+
+    def __getitem__(self, idx: int | StreamSpec) -> DataFeed:
+        if isinstance(idx, StreamSpec):
+            return self._getitem_stream(idx)
         scale = self.opt.scale
         assert scale is not None
         assert self.clip_size > 0
@@ -335,9 +447,11 @@ class PairedVideoDataset(BaseDataset):
         center_hr_idx = self.temporal_window // 2
         center_lr_idx = half_clip + center_hr_idx
 
+        scene_key = self.index_mapping[idx][0]
         return {
             "lq": torch.stack(lr_clip),
             "gt": gt_tensor,
+            "scene_key": scene_key,
             "gt_path": hr_paths[center_hr_idx],
             "lq_path": lr_paths[center_lr_idx],
         }

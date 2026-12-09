@@ -23,6 +23,7 @@ from traiNNer.data import build_dataloader, build_dataset
 from traiNNer.data.data_sampler import EnlargedSampler
 from traiNNer.data.paired_image_dataset import PairedImageDataset
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
+from traiNNer.data.stateful_video_sampler import StatefulVideoBatchSampler
 from traiNNer.data.prefetch_dataloader import CPUPrefetcher, CUDAPrefetcher
 from traiNNer.metrics.net_cache import metric_net_cache
 from traiNNer.models import build_model
@@ -108,26 +109,63 @@ def create_train_val_dataloader(
                 dataset_enlarge_ratio = max(
                     2000 * dataset_opt.batch_size_per_gpu // len(train_set), 1
                 )
-            train_sampler = EnlargedSampler(
-                train_set, opt.world_size, opt.rank, dataset_enlarge_ratio
+            use_stateful_video = (
+                opt.network_g is not None
+                and str(opt.network_g.get("type", "")).lower() == "recurrent_wrapper"
+                and isinstance(train_set, PairedVideoDataset)
             )
-            train_loader = build_dataloader(
-                train_set,
-                dataset_opt,
-                num_gpu=opt.num_gpu,
-                dist=opt.dist,
-                sampler=train_sampler,
-                seed=opt.manual_seed,
-            )
+            if use_stateful_video:
+                assert dataset_opt.batch_size_per_gpu is not None
+                eff_bs = (
+                    dataset_opt.batch_size_per_gpu
+                    if opt.dist
+                    else dataset_opt.batch_size_per_gpu * max(opt.num_gpu, 1)
+                )
+                window_len = max(dataset_opt.temporal_window, 2)
+                stateful_sampler = StatefulVideoBatchSampler(
+                    scenes=train_set.frames,
+                    batch_size=eff_bs,
+                    window_len=window_len,
+                    accum_iters=dataset_opt.accum_iter,
+                    num_replicas=opt.world_size,
+                    rank=opt.rank,
+                    batches_per_epoch=max(
+                        len(train_set) * dataset_enlarge_ratio // max(eff_bs, 1), 1
+                    ),
+                    seed=opt.manual_seed or 0,
+                )
+                train_sampler = stateful_sampler  # type: ignore[assignment]
+                train_loader = build_dataloader(
+                    train_set,
+                    dataset_opt,
+                    num_gpu=opt.num_gpu,
+                    dist=opt.dist,
+                    batch_sampler=stateful_sampler,
+                    seed=opt.manual_seed,
+                )
+                effective_batch_size = eff_bs
+            else:
+                train_sampler = EnlargedSampler(
+                    train_set, opt.world_size, opt.rank, dataset_enlarge_ratio
+                )
+                train_loader = build_dataloader(
+                    train_set,
+                    dataset_opt,
+                    num_gpu=opt.num_gpu,
+                    dist=opt.dist,
+                    sampler=train_sampler,
+                    seed=opt.manual_seed,
+                )
+                assert train_loader.batch_size is not None
+                effective_batch_size = train_loader.batch_size
 
             batches_per_epoch = len(train_loader)
             if batches_per_epoch == 0:
                 raise ValueError("Training needs at least one full batch per rank.")
             if dataset_opt.accum_iter < 1:
                 raise ValueError("accum_iter must be positive.")
-            assert train_loader.batch_size is not None
             opt.switch_iter_per_epoch = len(train_set) // (
-                train_loader.batch_size * dataset_opt.accum_iter * opt.world_size
+                effective_batch_size * dataset_opt.accum_iter * opt.world_size
             )
             total_iters = int(opt.train.total_iter)
             total_epochs = math.ceil(

@@ -1,0 +1,80 @@
+# Phase 2 SD Pilot: 2x Causal Recurrent FDAT-Tiny (LR/2 trunk, 1x1 ConvGRU gates)
+name: 2x_SD_Recurrent_FDAT_Tiny_Pilot
+scale: 2
+use_amp: true
+amp_bf16: true
+use_channels_last: false
+fast_matmul: true
+num_gpu: auto
+
+datasets:
+  train:
+    name: SD_Video_Train
+    type: PairedVideoDataset
+    dataroot_gt: [datasets/sd_video/hr]
+    dataroot_lq: [datasets/sd_video/lr]
+    clip_size: 1
+    temporal_window: 6
+    lq_size: 128
+    use_hflip: true
+    use_rot: false
+    batch_size_per_gpu: 4
+    accum_iter: 2
+    num_worker_per_gpu: 4
+
+  val:
+    name: SD_Video_Val
+    type: PairedVideoDataset
+    dataroot_gt: [datasets/sd_video_val/hr]
+    dataroot_lq: [datasets/sd_video_val/lr]
+    clip_size: 1
+    temporal_window: 1
+
+network_g:
+  type: recurrent_wrapper
+  scale: 2
+  hidden_channels: 32
+  flow_base_ch: 32
+  gate_kernel_size: 1
+  align: 32
+  flow_aux_weight: 0.1
+  flow_aux_smooth_weight: 0.1
+  flow_aux_anneal_iters: 100000
+  backbone:
+    type: fdat_tiny
+    scale: 2
+    embed_dim: 96
+    num_groups: 2
+    depth_per_group: 2
+    num_heads: 3
+    window_size: 8
+    ffn_expansion_ratio: 2.0
+    unshuffle_mod: true
+
+path:
+  # Optional warm-start from a pretrained 3-ch 2x FDAT-Tiny SISR checkpoint
+  # (RecurrentWrapper.map_state_dict automatically prepends 'backbone.')
+  pretrain_network_g: ~
+  strict_load_g: false
+
+train:
+  ema_decay: 0.999
+  total_iter: 100000
+  warmup_iter: 1000
+  optim_g:
+    type: AdamW
+    lr: !!float 2e-4
+    weight_decay: 0.01
+    betas: [0.9, 0.99]
+  scheduler:
+    type: CosineAnnealingLR
+    eta_min: !!float 1e-6
+  losses:
+    - type: CharbonnierLoss
+      loss_weight: 1.0
+    - type: SpatioTemporalLoss
+      loss_weight: 0.25
+
+val:
+  val_freq: 5000
+  save_img: true
