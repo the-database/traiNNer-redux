@@ -1301,6 +1301,7 @@ class SRModel(BaseModel):
                 output_seq: Tensor | None = None
                 rec_flat_out: Tensor | None = None
                 rec_flat_gt: Tensor | None = None
+                rec_all_skipped: bool = False
                 # Sequential-unroll branch for causal recurrent VSR
                 if self.is_recurrent and lq.ndim == 5:
                     slot_key = self._recurrent_slot_key or (0,)
@@ -1325,26 +1326,41 @@ class SRModel(BaseModel):
                         self.opt.output_pixel_format,
                     )
                     output_seq = out_flat_all.reshape(b_r, t_r, *out_flat_all.shape[1:])
-                    # Pick the last non-skipped frame per slot for GAN / aux-crop / LDL / neg-weight losses
+                    # Pick the last non-skipped frame per slot for GAN / aux-crop / neg-weight losses,
+                    # excluding slots that have zero kept frames in this window.
                     gt_flat_all = gt_r.reshape(b_r * t_r, *gt_r.shape[2:])
                     if self._recurrent_skip_mask is not None and bool(
                         self._recurrent_skip_mask.any()
                     ):
                         sm = self._recurrent_skip_mask
                         keep_2d = ~sm
-                        t_idx = torch.arange(t_r, device=sm.device).unsqueeze(0).expand(b_r, t_r)
-                        last_idx = torch.where(keep_2d, t_idx, torch.zeros_like(t_idx)).max(dim=1).values
-                        b_idx = torch.arange(b_r, device=sm.device)
-                        output = output_seq[b_idx, last_idx]
-                        gt_spatial = gt_r[b_idx, last_idx]
-                        lq_center_rgb = lq_rgb[b_idx, last_idx]
-                        keep_flat = keep_2d.reshape(b_r * t_r)
-                        if bool(keep_flat.any()):
+                        slot_has_kept = keep_2d.any(dim=1)
+                        if not bool(slot_has_kept.any()):
+                            rec_all_skipped = True
+                            skip_d_update = True
+                            output = output_seq[:, -1]
+                            gt_spatial = gt_r[:, -1]
+                            lq_center_rgb = lq_rgb[:, -1]
+                        else:
+                            t_idx = (
+                                torch.arange(t_r, device=sm.device)
+                                .unsqueeze(0)
+                                .expand(b_r, t_r)
+                            )
+                            last_idx = (
+                                torch.where(keep_2d, t_idx, torch.zeros_like(t_idx))
+                                .max(dim=1)
+                                .values
+                            )
+                            valid_slots = torch.nonzero(
+                                slot_has_kept, as_tuple=False
+                            ).squeeze(1)
+                            output = output_seq[valid_slots, last_idx[valid_slots]]
+                            gt_spatial = gt_r[valid_slots, last_idx[valid_slots]]
+                            lq_center_rgb = lq_rgb[valid_slots, last_idx[valid_slots]]
+                            keep_flat = keep_2d.reshape(b_r * t_r)
                             rec_flat_out = out_flat_all[keep_flat]
                             rec_flat_gt = gt_flat_all[keep_flat]
-                        else:
-                            rec_flat_out = out_flat_all
-                            rec_flat_gt = gt_flat_all
                     else:
                         output = output_seq[:, -1]
                         gt_spatial = gt_r[:, -1]
@@ -1387,7 +1403,7 @@ class SRModel(BaseModel):
 
                 lq_target = None
 
-                for label, loss in self.losses.items():
+                for label, loss in ([] if rec_all_skipped else self.losses.items()):
                     is_temporal_loss = bool(getattr(loss, "is_temporal", False))
 
                     if is_temporal_loss:
@@ -1582,7 +1598,11 @@ class SRModel(BaseModel):
                 assert not reuse_fake or l_g_gan_term is not None, (
                     "reuse_d_fake_forward needs l_g_gan to return a tensor"
                 )
-                if l_g_gan_term is not None:
+                if rec_all_skipped or not l_g_backward.requires_grad:
+                    loss_dict["rec_skipped_batch"] = torch.tensor(
+                        1.0, device=output.device
+                    )
+                elif l_g_gan_term is not None:
                     assert d_fake_in is not None and l_g_rest is not None
                     # The same gradients as backward() of the guarded total, in two
                     # parts. autograd.grad takes the GAN term only down to the
@@ -1613,29 +1633,39 @@ class SRModel(BaseModel):
                     self.scaler_g.scale(l_g_backward).backward()
 
                 if apply_gradient:
-                    if self.grad_sync is not None:
-                        self.grad_sync.all_reduce_grads(self.get_bare_model(self.net_g))
-                    self.scaler_g.unscale_(self.optimizer_g)
-                    # compute the norm once with foreach kernels and reuse it for clipping
-                    grad_norm_g = get_total_norm(
-                        [p.grad for p in self.net_g.parameters() if p.grad is not None],
-                        foreach=True,
-                    ).detach()
-
-                    loss_dict["grad_norm_g"] = grad_norm_g
-
-                    if self.grad_clip:
-                        clip_grads_with_norm_(
-                            self.net_g.parameters(),
-                            self.grad_clip_max_norm,
-                            grad_norm_g,
+                    g_grads = [
+                        p.grad for p in self.net_g.parameters() if p.grad is not None
+                    ]
+                    if g_grads:
+                        if self.grad_sync is not None:
+                            self.grad_sync.all_reduce_grads(
+                                self.get_bare_model(self.net_g)
+                            )
+                        self.scaler_g.unscale_(self.optimizer_g)
+                        # compute the norm once with foreach kernels and reuse it for clipping
+                        grad_norm_g = get_total_norm(
+                            g_grads,
                             foreach=True,
-                        )
+                        ).detach()
 
-                    self.scaler_g.step(self.optimizer_g)
-                    update_grad_scaler(self.scaler_g, self.use_loss_scaling)
-                    loss_dict["scale_g"] = grad_scaler_scale(self.scaler_g)
-                    self.optimizer_g.zero_grad(set_to_none=set_to_none)
+                        loss_dict["grad_norm_g"] = grad_norm_g
+
+                        if self.grad_clip:
+                            clip_grads_with_norm_(
+                                self.net_g.parameters(),
+                                self.grad_clip_max_norm,
+                                grad_norm_g,
+                                foreach=True,
+                            )
+
+                        self.scaler_g.step(self.optimizer_g)
+                        update_grad_scaler(self.scaler_g, self.use_loss_scaling)
+                        loss_dict["scale_g"] = grad_scaler_scale(self.scaler_g)
+                        self.optimizer_g.zero_grad(set_to_none=set_to_none)
+                    else:
+                        loss_dict["grad_norm_g"] = torch.tensor(
+                            0.0, device=output.device
+                        )
             else:
                 with torch.inference_mode():
                     output = self.net_g(

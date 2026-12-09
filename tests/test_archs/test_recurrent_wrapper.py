@@ -230,6 +230,9 @@ def test_paired_video_dataset_stream_spec(tmp_path: Path) -> None:
     assert sample0["skip_mask"].tolist() == [False, True, True, True]
     # Hold crosses window boundary cleanly into step 0 of window 1!
     assert sample1["skip_mask"][0].item() is True
+    # Disk cache file was written under lr/.held_traces_v2/
+    cache_files = list((d_lr / ".held_traces_v2").glob("*.json"))
+    assert len(cache_files) == 1
 
 
 def test_gap_reset_across_window_boundary() -> None:

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import random
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -235,6 +239,86 @@ def compute_held_trace_for_paths(
     return trace
 
 
+def _held_trace_cache_path(
+    scene_key: str,
+    lq_paths: list[str],
+    tile_thresh: float,
+    fade_thresh: float,
+    max_run: int,
+) -> Path | None:
+    """Compute a deterministic cache file path keyed by paths, sizes, mtimes and params."""
+    first = lq_paths[0]
+    h = hashlib.sha256()
+    h.update(f"v2|T={tile_thresh}|F={fade_thresh}|M={max_run}|".encode())
+    if "::" in first:
+        zip_file = first.split("::", 1)[0]
+        if not os.path.exists(zip_file):
+            return None
+        st = os.stat(zip_file)
+        h.update(f"{zip_file}|{st.st_size}|{st.st_mtime_ns}|".encode())
+        for p in lq_paths:
+            h.update(p.encode("utf-8", errors="replace"))
+            h.update(b"\n")
+        cache_dir = Path(zip_file).parent / ".held_traces_v2"
+    else:
+        if not os.path.exists(first):
+            return None
+        for p in lq_paths:
+            try:
+                st = os.stat(p)
+                h.update(f"{p}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8", errors="replace"))
+            except OSError:
+                return None
+        cache_dir = Path(first).parent / ".held_traces_v2"
+
+    safe_key = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in scene_key[-40:])
+    return cache_dir / f"{safe_key}_{h.hexdigest()[:16]}.json"
+
+
+def load_or_compute_held_trace(
+    scene_key: str,
+    lq_paths: list[str],
+    tile_thresh: float = 2.5,
+    fade_thresh: float = 0.15,
+    max_run: int = 24,
+) -> list[bool]:
+    """Load a cached per-scene held trace if valid, else compute and persist it."""
+    cache_path = _held_trace_cache_path(
+        scene_key, lq_paths, tile_thresh, fade_thresh, max_run
+    )
+    if cache_path is None:
+        logging.getLogger("traiNNer").warning(
+            "Held trace skipped for scene '%s': first LQ path '%s' does not exist.",
+            scene_key,
+            lq_paths[0],
+        )
+        return [False] * len(lq_paths)
+
+    if cache_path.exists():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            trace = data.get("trace")
+            if isinstance(trace, list) and len(trace) == len(lq_paths):
+                return [bool(x) for x in trace]
+        except Exception:
+            pass
+
+    trace = compute_held_trace_for_paths(
+        lq_paths,
+        tile_thresh=tile_thresh,
+        fade_thresh=fade_thresh,
+        max_run=max_run,
+    )
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"trace": trace}), encoding="utf-8")
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+    return trace
+
+
 @dataclass
 class _SlotCursor:
     scene_key: str
@@ -242,6 +326,8 @@ class _SlotCursor:
     end_pos: int  # stream end bound
     aug_seed: int
     prev_raw_idx: int | None = None
+    prev_was_cut: bool = False
+    is_full_scene: bool = False
     needs_reset: bool = True
 
 
@@ -308,21 +394,34 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         }
         self.scene_keys: list[str] = rank_keys
 
-        # Precompute full-frame core/held v2 traces per scene on this rank
+        # Precompute (with disk cache + thread pool) full-frame core/held v2 traces per scene
         self.held_traces: dict[str, list[bool]] = {}
         if precompute_held_traces and held_skip_prob > 0:
-            for k in rank_keys:
-                lq_paths = [lq for lq, _hr in scenes[k]]
-                first = lq_paths[0]
-                if "::" in first or os.path.exists(first):
-                    self.held_traces[k] = compute_held_trace_for_paths(
-                        lq_paths,
+            max_workers = min(8, max(1, os.cpu_count() or 4), len(rank_keys))
+            if max_workers > 1 and len(rank_keys) > 1:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = {
+                        k: pool.submit(
+                            load_or_compute_held_trace,
+                            k,
+                            [lq for lq, _hr in scenes[k]],
+                            held_tile_thresh,
+                            held_fade_thresh,
+                            held_max_run,
+                        )
+                        for k in rank_keys
+                    }
+                    for k, fut in futures.items():
+                        self.held_traces[k] = fut.result()
+            else:
+                for k in rank_keys:
+                    self.held_traces[k] = load_or_compute_held_trace(
+                        k,
+                        [lq for lq, _hr in scenes[k]],
                         tile_thresh=held_tile_thresh,
                         fade_thresh=held_fade_thresh,
                         max_run=held_max_run,
                     )
-                else:
-                    self.held_traces[k] = [False] * len(lq_paths)
         else:
             for k in rank_keys:
                 self.held_traces[k] = [False] * len(scenes[k])
@@ -354,12 +453,15 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         skip_batches = self.start_index // self.batch_size
         return max(1, self.batches_per_epoch - skip_batches)
 
-    def _pick_span(self, key: str, rng: random.Random) -> tuple[int, int]:
+    def _pick_span(self, key: str, rng: random.Random) -> tuple[int, int, bool]:
         """Pick a span with uniform per-frame coverage (including scene ends)
-        plus occasional full-scene spans for long-horizon stability training."""
+        plus occasional long/full-scene spans for long-horizon stability training."""
         n = len(self.scene_indices[key])
         if rng.random() < self.full_scene_prob:
-            return 0, n
+            # Start at a random frame in the first half and run to the scene end
+            # (exempt from mid-window cut_prob so tails aren't abandoned early)
+            start = rng.randint(0, max(0, n // 2))
+            return start, n, True
         min_span = min(n, max(self.window_len * 2, 16))
         max_span = min(n, max(self.window_len * 8, 64))
         span = rng.randint(min_span, max_span)
@@ -369,17 +471,19 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         end = min(n, raw_start + span)
         if end <= start:
             end = min(n, start + 1)
-        return start, end
+        return start, end, False
 
     def _new_slot(self, rng: random.Random) -> _SlotCursor:
         key = rng.choice(self.scene_keys)
-        start, end = self._pick_span(key, rng)
+        start, end, is_full = self._pick_span(key, rng)
         return _SlotCursor(
             scene_key=key,
             pos=start,
             end_pos=end,
             aug_seed=rng.randint(0, 2**31 - 1),
             prev_raw_idx=None,
+            prev_was_cut=False,
+            is_full_scene=is_full,
             needs_reset=True,
         )
 
@@ -405,7 +509,11 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
 
                 cut_step = (
                     rng.randint(1, self.window_len - 1)
-                    if (self.window_len > 1 and rng.random() < self.cut_prob)
+                    if (
+                        self.window_len > 1
+                        and not cur.is_full_scene
+                        and rng.random() < self.cut_prob
+                    )
                     else -1
                 )
 
@@ -418,16 +526,16 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                 resets: list[bool] = []
                 cuts: list[bool] = []
                 skips: list[bool] = []
-                prev_was_cut = False
 
                 for t in range(self.window_len):
                     is_cut = False
                     if t == cut_step:
                         next_key = rng.choice(self.scene_keys)
-                        start, end = self._pick_span(next_key, rng)
+                        start, end, is_full = self._pick_span(next_key, rng)
                         cur.scene_key = next_key
                         cur.pos = start
                         cur.end_pos = end
+                        cur.is_full_scene = is_full
                         cur.prev_raw_idx = None
                         is_cut = True
 
@@ -435,9 +543,10 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                     if cur.pos >= cur.end_pos or cur.pos >= len(indices):
                         cur.scene_key = rng.choice(self.scene_keys)
                         indices = self.scene_indices[cur.scene_key]
-                        start, end = self._pick_span(cur.scene_key, rng)
+                        start, end, is_full = self._pick_span(cur.scene_key, rng)
                         cur.pos = start
                         cur.end_pos = end
+                        cur.is_full_scene = is_full
                         do_reset = rng.random() < 0.5
                         cur.needs_reset = cur.needs_reset or do_reset
                         if cur.needs_reset:
@@ -457,7 +566,12 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
 
                     step_reset = cur.needs_reset
                     step_cut = is_cut and not step_reset
-                    if use_held and not step_reset and not step_cut and not prev_was_cut:
+                    if (
+                        use_held
+                        and not step_reset
+                        and not step_cut
+                        and not cur.prev_was_cut
+                    ):
                         step_skip = self.held_traces[cur.scene_key][raw_idx]
                     else:
                         step_skip = False
@@ -468,7 +582,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                     cuts.append(step_cut)
                     skips.append(step_skip)
 
-                    prev_was_cut = step_cut
+                    cur.prev_was_cut = step_cut
                     cur.needs_reset = False
                     cur.prev_raw_idx = raw_idx
                     cur.pos += 1
