@@ -149,6 +149,69 @@ def test_stateful_sampler_and_held_skip_mask() -> None:
     fade = torch.stack([torch.full((3, 16, 16), 0.5 + t * (0.25 / 255.0)) for t in range(8)])
     assert not compute_held_skip_mask(fade).any()
 
+    # Regional 16x16 fade (0.4 level/frame in one quadrant) must NOT be skipped (4x4 luma grid)
+    reg_fade = torch.full((24, 3, 64, 64), 0.5)
+    for t in range(24):
+        reg_fade[t, :, :16, :16] = 0.5 + t * (0.4 / 255.0)
+    assert int(compute_held_skip_mask(reg_fade).sum().item()) == 0
+
+    # Noisy holds on threes (~1-level uniform noise) SHOULD skip most held frames
+    gen = torch.Generator().manual_seed(7)
+    base_draws = [torch.full((3, 32, 32), 0.2 + 0.08 * i) for i in range(8)]
+    noisy_threes = []
+    for t in range(24):
+        noise = (torch.rand((3, 32, 32), generator=gen) - 0.5) * (1.0 / 255.0)
+        noisy_threes.append((base_draws[t // 3] + noise).clamp(0.0, 1.0))
+    noisy_seq = torch.stack(noisy_threes)
+    noisy_skips = int(compute_held_skip_mask(noisy_seq).sum().item())
+    assert noisy_skips >= 10, f"Expected noisy holds on threes to skip >= 10, got {noisy_skips}"
+
+    # Look-ahead frames past out_len allow skipping the last steps of a window
+    static_with_la = torch.full((8, 3, 16, 16), 0.5)
+    skips_la = compute_held_skip_mask(static_with_la, out_len=6)
+    assert skips_la.shape == (6,)
+    assert skips_la[4].item() is True and skips_la[5].item() is True
+
+
+def test_gap_reset_across_window_boundary() -> None:
+    # Scene with HR gap between frame 3 and frame 5 (frame 4 has hr=None)
+    frames = [
+        (f"lq_{j}.png", None if j == 4 else f"hr_{j}.png") for j in range(12)
+    ]
+    sampler = StatefulVideoBatchSampler(
+        scenes={"s0": frames},
+        batch_size=1,
+        window_len=4,
+        accum_iters=1,
+        reset_prob=0.0,
+        cut_prob=0.0,
+        batches_per_epoch=20,
+        seed=0,
+    )
+    prev_step: tuple[str, int] | None = None
+    saw_gap = False
+    for batch in sampler:
+        spec = batch[0]
+        for idx, cur_step in enumerate(spec.steps):
+            if prev_step is not None and not spec.cut_steps[idx]:
+                s_prev, f_prev = prev_step
+                s_cur, f_cur = cur_step
+                if s_cur == s_prev and f_cur != f_prev + 1:
+                    saw_gap = True
+                    assert spec.reset_steps[idx] is True
+            prev_step = cur_step
+    assert saw_gap
+
+
+def test_cut_mask_excludes_flow_aux_loss() -> None:
+    torch.manual_seed(5)
+    rec = recurrent_wrapper(scale=2, hidden_channels=16, gate_kernel_size=1).train()
+    x = torch.randn(1, 2, 3, 64, 64)
+    cut_mask = torch.tensor([[False, True]])
+    rec.forward_sequence(x, cut_mask=cut_mask)
+    # Step 0 is cold-start (excluded) and step 1 is a cut (excluded) -> no flow aux loss
+    assert rec.get_aux_losses(0) == {}
+
 
 def test_onnx_step_export(tmp_path: Path) -> None:
     rec = recurrent_wrapper(scale=2, hidden_channels=32, gate_kernel_size=1).eval()

@@ -282,6 +282,7 @@ class SRModel(BaseModel):
         self._recurrent_val_scene: str | None = None
         self._recurrent_reset_mask: Tensor | None = None
         self._recurrent_skip_mask: Tensor | None = None
+        self._recurrent_cut_mask: Tensor | None = None
         self._recurrent_slot_key: tuple[int, ...] | None = None
         self._recurrent_scene_key: str | None = None
 
@@ -771,6 +772,8 @@ class SRModel(BaseModel):
         return self.cuda_graph_step is not None and self.cuda_graph_step.enabled
 
     def _cuda_graph_unsupported_reason(self) -> str | None:
+        if self.is_recurrent:
+            return "recurrent models keep Python-side state and per-step masks"
         if self.device.type != "cuda":
             return "it needs a CUDA device"
         if not self.opt.dist and (
@@ -942,15 +945,19 @@ class SRModel(BaseModel):
                     non_blocking=True,
                 )
 
-        # Optional recurrent metadata (per-step reset/skip masks, stream slot, scene key)
+        # Optional recurrent metadata (per-step reset/skip/cut masks, stream slot, scene key)
         if self.is_recurrent:
             rm = data.get("reset_mask")
             sm = data.get("skip_mask")
+            cm = data.get("cut_mask")
             self._recurrent_reset_mask = (
                 rm.to(self.device, non_blocking=True) if isinstance(rm, Tensor) else None
             )
             self._recurrent_skip_mask = (
                 sm.to(self.device, non_blocking=True) if isinstance(sm, Tensor) else None
+            )
+            self._recurrent_cut_mask = (
+                cm.to(self.device, non_blocking=True) if isinstance(cm, Tensor) else None
             )
             slot_field = data.get("stream_slot")
             if isinstance(slot_field, Tensor):
@@ -1297,6 +1304,7 @@ class SRModel(BaseModel):
                         state=prev_state,
                         reset_mask=self._recurrent_reset_mask,
                         skip_mask=self._recurrent_skip_mask,
+                        cut_mask=self._recurrent_cut_mask,
                         use_checkpoint=True,
                         return_state=True,
                     )
@@ -1322,10 +1330,6 @@ class SRModel(BaseModel):
                         output = output_seq[b_idx, last_idx]
                         gt_spatial = gt_r[b_idx, last_idx]
                         lq_center_rgb = lq_rgb[b_idx, last_idx]
-                        # Mask skipped steps out of temporal losses (zero residual on frozen frames)
-                        output_seq = torch.where(
-                            sm.view(b_r, t_r, 1, 1, 1), gt_r, output_seq
-                        )
                         keep_flat = keep_2d.reshape(b_r * t_r)
                         if bool(keep_flat.any()):
                             rec_flat_out = out_flat_all[keep_flat]
@@ -1385,7 +1389,43 @@ class SRModel(BaseModel):
                                 "(B, T, C, H, W). For PairedVideoDataset, set "
                                 "datasets.train.temporal_window >= 2."
                             )
-                        l_g_loss = loss(output_seq, gt)
+                        if (
+                            self.is_recurrent
+                            and self._recurrent_skip_mask is not None
+                            and bool(self._recurrent_skip_mask.any())
+                        ):
+                            # Evaluate temporal loss only on contiguous non-skipped runs (len >= 2)
+                            # so skipped steps are excluded rather than substituted with GT.
+                            sm_cpu = self._recurrent_skip_mask.detach().cpu()
+                            b_t, t_t = sm_cpu.shape
+                            run_losses: list[Tensor | dict[str, Tensor]] = []
+                            for bi in range(b_t):
+                                run_start: int | None = None
+                                for ti in range(t_t + 1):
+                                    is_valid = ti < t_t and not bool(sm_cpu[bi, ti])
+                                    if is_valid and run_start is None:
+                                        run_start = ti
+                                    elif not is_valid and run_start is not None:
+                                        if ti - run_start >= 2:
+                                            run_losses.append(
+                                                loss(
+                                                    output_seq[bi : bi + 1, run_start:ti],
+                                                    gt[bi : bi + 1, run_start:ti],
+                                                )
+                                            )
+                                        run_start = None
+                            if not run_losses:
+                                l_g_loss = torch.zeros((), device=output_seq.device)
+                            elif isinstance(run_losses[0], dict):
+                                keys = run_losses[0].keys()
+                                l_g_loss = {
+                                    k: sum(r[k] for r in run_losses) / len(run_losses)  # type: ignore[index,misc]
+                                    for k in keys
+                                }
+                            else:
+                                l_g_loss = sum(run_losses) / len(run_losses)  # type: ignore[arg-type]
+                        else:
+                            l_g_loss = loss(output_seq, gt)
                     else:
                         target = gt_spatial
 
@@ -1458,6 +1498,10 @@ class SRModel(BaseModel):
                                 self.l_g_gan_ema = l_g_gan_ema
 
                         elif label == "l_g_ldl":
+                            if self.is_recurrent:
+                                raise ValueError(
+                                    "LDL loss (l_g_ldl) is not supported with recurrent models."
+                                )
                             assert self.net_g_ema is not None, (
                                 "ema_decay must be enabled for LDL loss"
                             )
@@ -1473,7 +1517,11 @@ class SRModel(BaseModel):
                                 apply_window(output, window),
                                 apply_window(target, window),
                             )
-                        elif rec_flat_out is not None and rec_flat_gt is not None:
+                        elif (
+                            rec_flat_out is not None
+                            and rec_flat_gt is not None
+                            and loss.loss_weight >= 0
+                        ):
                             l_g_loss = loss(rec_flat_out, rec_flat_gt)
                         else:
                             l_g_loss = loss(output, target)

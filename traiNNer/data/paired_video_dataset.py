@@ -295,13 +295,48 @@ class PairedVideoDataset(BaseDataset):
         lq_tensor = torch.stack(lr_clip)
         gt_tensor = torch.stack(hr_clip)
         reset_mask = torch.tensor(spec.reset_steps, dtype=torch.bool)
-        if spec.held_skip_prob > 0 and random.random() < spec.held_skip_prob:
+        cut_mask = torch.tensor(spec.cut_steps, dtype=torch.bool)
+
+        if spec.held_skip_prob > 0 and (
+            spec.held_skip_prob >= 1.0 or random.random() < spec.held_skip_prob
+        ):
+            # Load up to 2 look-ahead LQ frames (same crop/aug as last step) so
+            # core/held v2 can evaluate holds across window boundaries.
+            if spec.lookahead_steps:
+                la_clip: list[torch.Tensor] = []
+                for la_scene, la_idx in spec.lookahead_steps:
+                    la_lq_path, _ = self.frames[la_scene][la_idx]
+                    vips_la = vipsimfrompath(la_lq_path)
+                    if self.opt.phase == "train":
+                        assert force_x is not None and force_y is not None
+                        la_h: int = vips_la.height  # pyright: ignore[reportAssignmentType]
+                        la_w: int = vips_la.width  # pyright: ignore[reportAssignmentType]
+                        cur_x = min(force_x, max(0, la_w - crop_lq_w))
+                        cur_y = min(force_y, max(0, la_h - crop_lq_h))
+                        img_la = single_crop_vips(
+                            vips_la, (crop_lq_w, crop_lq_h), cur_x, cur_y, la_lq_path
+                        )
+                        img_la = augment_np(
+                            img_la,
+                            force_hflip=force_hflip,
+                            force_vflip=force_vflip,
+                            force_rot90=force_rot90,
+                            randomize=False,
+                        )
+                    else:
+                        img_la = img2rgb(vips_la.numpy())
+                    la_clip.append(img2tensor(img_la, from_bgr=False, float32=True))
+                lq_for_held = torch.cat([lq_tensor, torch.stack(la_clip)], dim=0)
+            else:
+                lq_for_held = lq_tensor
+
             skip_mask = compute_held_skip_mask(
-                lq_tensor,
+                lq_for_held,
                 reset_mask=reset_mask,
                 tile_thresh=spec.held_tile_thresh,
                 fade_thresh=spec.held_fade_thresh,
                 max_run=spec.held_max_run,
+                out_len=len(spec.steps),
             )
         else:
             skip_mask = torch.zeros(len(spec.steps), dtype=torch.bool)
@@ -311,6 +346,7 @@ class PairedVideoDataset(BaseDataset):
             "gt": gt_tensor,
             "reset_mask": reset_mask,
             "skip_mask": skip_mask,
+            "cut_mask": cut_mask,
             "stream_slot": spec.slot_id,
             "scene_key": spec.steps[0][0],
             "gt_path": hr_paths[0],

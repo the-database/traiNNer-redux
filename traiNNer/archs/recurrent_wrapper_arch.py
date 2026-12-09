@@ -187,8 +187,8 @@ class RecurrentWrapper(nn.Module):
 
     Backbones that implement ``extract_features(x)``, ``forward_body(feat)``,
     and ``upsample(feat_deep, x)`` run in full feature-space mode with exact
-    step-0 SISR warm-start equivalence (via zero-initialized ``fuse_in`` and
-    ``map_state_dict``).
+    step-0 SISR warm-start equivalence at sizes divisible by ``align`` (32)
+    (non-multiples of 32 differ slightly near the bottom/right padded border).
     """
 
     is_recurrent: bool = True
@@ -393,6 +393,7 @@ class RecurrentWrapper(nn.Module):
         state: RecurrentState | None = None,
         reset_mask: Tensor | None = None,
         skip_mask: Tensor | None = None,
+        cut_mask: Tensor | None = None,
         use_checkpoint: bool = False,
     ) -> tuple[Tensor, RecurrentState]:
         """Unroll ``forward_step`` over a 5D clip ``(B, T, 3, H, W)``.
@@ -477,9 +478,14 @@ class RecurrentWrapper(nn.Module):
             y_crop = y_full[:, :, :out_h, :out_w]
 
             # Compute auxiliary flow loss only on unpadded region and active
-            # (non-reset, non-skipped) slots
+            # (non-reset, non-skipped, non-cut) slots
             if compute_aux:
-                active = (~is_reset) & (~eff_skip)
+                is_cut = (
+                    cut_mask[:, t]
+                    if cut_mask is not None
+                    else torch.zeros(b, dtype=torch.bool, device=x.device)
+                )
+                active = (~is_reset) & (~eff_skip) & (~is_cut)
                 if bool(active.any()):
                     xw_u = x_warped[active, :, :orig_h, :orig_w]
                     xp_u = x_pad[active, :, :orig_h, :orig_w]
@@ -523,6 +529,7 @@ class RecurrentWrapper(nn.Module):
         state: RecurrentState | None = None,
         reset_mask: Tensor | None = None,
         skip_mask: Tensor | None = None,
+        cut_mask: Tensor | None = None,
         use_checkpoint: bool = False,
         return_state: bool = False,
     ) -> Tensor | tuple[Tensor, RecurrentState]:
@@ -532,6 +539,7 @@ class RecurrentWrapper(nn.Module):
             state=state,
             reset_mask=reset_mask,
             skip_mask=skip_mask,
+            cut_mask=cut_mask,
             use_checkpoint=use_checkpoint,
         )
         if return_state:
