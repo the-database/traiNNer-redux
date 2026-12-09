@@ -91,6 +91,59 @@ class DatasetOptions(StrictStruct):
             description="Number of consecutive center HR frames returned per training sample by `PairedVideoDataset` (default 1). Set to 3 or more when training with temporal losses such as `spatiotemporalloss`; the dataset loads `clip_size + temporal_window - 1` LR frames and `temporal_window` HR frames with identical crop and augmentation, and the generator runs once per HR frame, so an iteration costs about `temporal_window` times as much. Without a temporal loss only the center frame is trained on, so leave it at 1. Training only: validation and test datasets always use 1.",
         ),
     ] = 1
+    recurrent_reset_prob: Annotated[
+        float,
+        Meta(
+            ge=0.0,
+            le=1.0,
+            description="Probability of resetting a recurrent stream slot to h=0 at a window boundary (StatefulVideoBatchSampler).",
+        ),
+    ] = 0.1
+    recurrent_cut_prob: Annotated[
+        float,
+        Meta(
+            ge=0.0,
+            le=1.0,
+            description="Probability of injecting an unreset mid-window scene cut in a recurrent training window (StatefulVideoBatchSampler).",
+        ),
+    ] = 0.05
+    recurrent_held_skip_prob: Annotated[
+        float,
+        Meta(
+            ge=0.0,
+            le=1.0,
+            description="Probability of applying precomputed full-frame core/held v2 skip traces to a recurrent training window (default 1.0).",
+        ),
+    ] = 1.0
+    recurrent_full_scene_prob: Annotated[
+        float,
+        Meta(
+            ge=0.0,
+            le=1.0,
+            description="Probability of drawing a full-length (cut-exempt) span for long-horizon recurrent stability training.",
+        ),
+    ] = 0.2
+    recurrent_held_tile_thresh: Annotated[
+        float,
+        Meta(
+            ge=0.0,
+            description="Held-frame 8x8 tile-max diff threshold T in 8-bit levels (core/held v2 default 2.5).",
+        ),
+    ] = 2.5
+    recurrent_held_fade_thresh: Annotated[
+        float,
+        Meta(
+            ge=0.0,
+            description="Held-frame 4x4 luma-region fade guard threshold F in 8-bit levels (core/held v2 default 0.15).",
+        ),
+    ] = 0.15
+    recurrent_held_max_run: Annotated[
+        int,
+        Meta(
+            ge=0,
+            description="Maximum consecutive held-frame skips before forcing an upscale (core/held v2 default 24).",
+        ),
+    ] = 24
 
     dataroot_gt: Annotated[
         str | list[str] | None,

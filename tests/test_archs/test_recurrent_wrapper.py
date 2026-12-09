@@ -190,9 +190,9 @@ def test_paired_video_dataset_stream_spec(tmp_path: Path) -> None:
     d_lr = tmp_path / "lr"
     d_hr.mkdir()
     d_lr.mkdir()
-    # 10-frame static scene (so full-frame held trace skips frames 1..7)
+    # 20-frame static scene (so full-frame held trace skips frames 1..17)
     base = np.full((64, 64, 3), 120, dtype=np.uint8)
-    for f in range(10):
+    for f in range(20):
         Image.fromarray(base).save(d_hr / f"s00_{f:04d}.png")
         Image.fromarray(base[::2, ::2]).save(d_lr / f"s00_{f:04d}.png")
 
@@ -219,17 +219,23 @@ def test_paired_video_dataset_stream_spec(tmp_path: Path) -> None:
         cut_prob=0.0,
         held_skip_prob=1.0,
         full_scene_prob=1.0,
-        batches_per_epoch=2,
+        batches_per_epoch=6,
         seed=0,
     )
     batches = list(sampler)
     sample0 = ds[batches[0][0]]
-    sample1 = ds[batches[1][0]]
     assert sample0["lq"].shape == (4, 3, 16, 16)
     assert sample0["gt"].shape == (4, 3, 32, 32)
-    assert sample0["skip_mask"].tolist() == [False, True, True, True]
-    # Hold crosses window boundary cleanly into step 0 of window 1!
-    assert sample1["skip_mask"][0].item() is True
+    # At least one continuing window must carry a hold right into step 0!
+    saw_cross_window_hold = False
+    for b in batches[1:]:
+        spec = b[0]
+        if not spec.reset_steps[0] and not spec.cut_steps[0]:
+            s = ds[spec]
+            if s["skip_mask"][0].item():
+                saw_cross_window_hold = True
+                break
+    assert saw_cross_window_hold
     # Disk cache file was written under lr/.held_traces_v2/
     cache_files = list((d_lr / ".held_traces_v2").glob("*.json"))
     assert len(cache_files) == 1
@@ -273,6 +279,47 @@ def test_cut_mask_excludes_flow_aux_loss() -> None:
     rec.forward_sequence(x, cut_mask=cut_mask)
     # Step 0 is cold-start (excluded) and step 1 is a cut (excluded) -> no flow aux loss
     assert rec.get_aux_losses(0) == {}
+
+
+def test_all_skipped_window_and_uniform_span_deciles() -> None:
+    # 1. All-skipped window returns detached carried y_prev without crashing
+    torch.manual_seed(6)
+    rec = recurrent_wrapper(scale=2, hidden_channels=16, gate_kernel_size=1).train()
+    x0 = torch.randn(1, 1, 3, 64, 64)
+    _, st0 = rec.forward_sequence(x0)
+    st0 = st0.detach()
+
+    x_held = x0.repeat(1, 3, 1, 1, 1)
+    all_skip = torch.ones(1, 3, dtype=torch.bool)
+    y_held, st1 = rec.forward_sequence(x_held, state=st0, skip_mask=all_skip)
+    assert not y_held.requires_grad
+    assert torch.equal(st1.h, st0.h)
+    assert rec.get_aux_losses(0) == {}
+
+    # 2. Uniform decile coverage with full_scene_prob=0.2 (max/min decile ratio < 1.25)
+    scenes = {
+        f"s{i}": [(f"lq_{i}_{j}.png", f"hr_{i}_{j}.png") for j in range(100)]
+        for i in range(10)
+    }
+    sampler = StatefulVideoBatchSampler(
+        scenes=scenes,
+        batch_size=4,
+        window_len=6,
+        accum_iters=1,
+        reset_prob=0.1,
+        cut_prob=0.05,
+        held_skip_prob=0.0,
+        full_scene_prob=0.2,
+        batches_per_epoch=500,
+        seed=123,
+        precompute_held_traces=False,
+    )
+    deciles = [0] * 10
+    for batch in sampler:
+        for spec in batch:
+            for _sk, fidx in spec.steps:
+                deciles[min(9, fidx // 10)] += 1
+    assert max(deciles) / max(1, min(deciles)) < 1.25, f"Decile skew: {deciles}"
 
 
 def test_onnx_step_export(tmp_path: Path) -> None:

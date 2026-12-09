@@ -326,6 +326,41 @@
   Number of consecutive center HR frames returned per training sample by `PairedVideoDataset` (default 1). Set to 3 or more when training with temporal losses such as `spatiotemporalloss`; the dataset loads `clip_size + temporal_window - 1` LR frames and `temporal_window` HR frames with identical crop and augmentation, and the generator runs once per HR frame, so an iteration costs about `temporal_window` times as much. Without a temporal loss only the center frame is trained on, so leave it at 1. Training only: validation and test datasets always use 1.
 
   Type: int
+### recurrent_reset_prob
+
+  Probability of resetting a recurrent stream slot to h=0 at a window boundary (StatefulVideoBatchSampler).
+
+  Type: float
+### recurrent_cut_prob
+
+  Probability of injecting an unreset mid-window scene cut in a recurrent training window (StatefulVideoBatchSampler).
+
+  Type: float
+### recurrent_held_skip_prob
+
+  Probability of applying precomputed full-frame core/held v2 skip traces to a recurrent training window (default 1.0).
+
+  Type: float
+### recurrent_full_scene_prob
+
+  Probability of drawing a full-length (cut-exempt) span for long-horizon recurrent stability training.
+
+  Type: float
+### recurrent_held_tile_thresh
+
+  Held-frame 8x8 tile-max diff threshold T in 8-bit levels (core/held v2 default 2.5).
+
+  Type: float
+### recurrent_held_fade_thresh
+
+  Held-frame 4x4 luma-region fade guard threshold F in 8-bit levels (core/held v2 default 0.15).
+
+  Type: float
+### recurrent_held_max_run
+
+  Maximum consecutive held-frame skips before forcing an upscale (core/held v2 default 24).
+
+  Type: int
 ### dataroot_gt
 
   Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.)

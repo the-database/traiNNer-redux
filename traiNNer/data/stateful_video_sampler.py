@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import random
+import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -311,11 +312,15 @@ def load_or_compute_held_trace(
     )
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_suffix(".tmp")
+        tmp = cache_path.with_name(
+            f"{cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
         tmp.write_text(json.dumps({"trace": trace}), encoding="utf-8")
         os.replace(tmp, cache_path)
-    except OSError:
-        pass
+    except OSError as exc:
+        logging.getLogger("traiNNer").warning(
+            "Failed to write held trace cache '%s': %s", cache_path, exc
+        )
     return trace
 
 
@@ -454,24 +459,23 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         return max(1, self.batches_per_epoch - skip_batches)
 
     def _pick_span(self, key: str, rng: random.Random) -> tuple[int, int, bool]:
-        """Pick a span with uniform per-frame coverage (including scene ends)
-        plus occasional long/full-scene spans for long-horizon stability training."""
+        """Pick a span with uniform per-frame coverage across every decile,
+        plus occasional long/full-scene spans exempt from mid-window cuts."""
         n = len(self.scene_indices[key])
-        if rng.random() < self.full_scene_prob:
-            # Start at a random frame in the first half and run to the scene end
-            # (exempt from mid-window cut_prob so tails aren't abandoned early)
-            start = rng.randint(0, max(0, n // 2))
-            return start, n, True
-        min_span = min(n, max(self.window_len * 2, 16))
-        max_span = min(n, max(self.window_len * 8, 64))
-        span = rng.randint(min_span, max_span)
-        # Draw raw start from [-(span-1), n-1] and clip to [0, n] for uniform deciles
+        is_full = rng.random() < self.full_scene_prob
+        if is_full:
+            span = n
+        else:
+            min_span = min(n, max(self.window_len * 2, 16))
+            max_span = min(n, max(self.window_len * 8, 64))
+            span = rng.randint(min_span, max_span)
+        # Draw raw start from [-(span-1), n-1] and clip to [0, n]: uniform per frame!
         raw_start = rng.randint(-(span - 1), n - 1)
         start = max(0, raw_start)
         end = min(n, raw_start + span)
         if end <= start:
             end = min(n, start + 1)
-        return start, end, False
+        return start, end, is_full
 
     def _new_slot(self, rng: random.Random) -> _SlotCursor:
         key = rng.choice(self.scene_keys)

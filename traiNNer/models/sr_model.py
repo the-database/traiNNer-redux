@@ -1602,6 +1602,17 @@ class SRModel(BaseModel):
                     loss_dict["rec_skipped_batch"] = torch.tensor(
                         1.0, device=output.device
                     )
+                    if self.opt.dist:
+                        # Keep DDP gradient all-reduce collectives in lockstep across ranks
+                        zero_g = sum(
+                            (
+                                p.sum() * 0.0
+                                for p in self.net_g.parameters()
+                                if p.requires_grad
+                            ),
+                            torch.zeros((), device=output.device),
+                        )
+                        self.scaler_g.scale(zero_g).backward()
                 elif l_g_gan_term is not None:
                     assert d_fake_in is not None and l_g_rest is not None
                     # The same gradients as backward() of the guarded total, in two
@@ -1777,6 +1788,44 @@ class SRModel(BaseModel):
                 self.optimizer_d.zero_grad(set_to_none=set_to_none)
                 # adaptive_d may have skipped the previous D update
                 self.optimizers_skipped[-1] = False
+        elif self.net_d is not None and rec_all_skipped:
+            if self.opt.dist:
+                for p in self.net_d.parameters():
+                    p.requires_grad = True
+                zero_d = sum(
+                    (
+                        p.sum() * 0.0
+                        for p in self.net_d.parameters()
+                        if p.requires_grad
+                    ),
+                    torch.zeros((), device=output.device),
+                )
+                self.scaler_d.scale(zero_d).backward()
+            if apply_gradient:
+                assert self.optimizer_d is not None
+                d_grads = [
+                    p.grad for p in self.net_d.parameters() if p.grad is not None
+                ]
+                if d_grads:
+                    if self.grad_sync is not None:
+                        self.grad_sync.all_reduce_grads(
+                            self.get_bare_model(self.net_d)
+                        )
+                    self.scaler_d.unscale_(self.optimizer_d)
+                    grad_norm_d = get_total_norm(d_grads, foreach=True).detach()
+                    loss_dict["grad_norm_d"] = grad_norm_d
+                    if self.grad_clip:
+                        clip_grads_with_norm_(
+                            self.net_d.parameters(),
+                            self.grad_clip_max_norm,
+                            grad_norm_d,
+                            foreach=True,
+                        )
+                    self.scaler_d.step(self.optimizer_d)
+                    update_grad_scaler(self.scaler_d, self.use_loss_scaling)
+                    loss_dict["scale_d"] = grad_scaler_scale(self.scaler_d)
+                    self.optimizer_d.zero_grad(set_to_none=set_to_none)
+                    self.optimizers_skipped[-1] = False
 
         # detached, so the autograd graph of this step is freed now
         loss_dict = {
