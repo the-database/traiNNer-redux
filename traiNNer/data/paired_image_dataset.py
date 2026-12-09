@@ -11,6 +11,7 @@ from traiNNer.data.data_util import (
     paired_paths_from_lmdb,
     paired_paths_from_meta_info_file,
 )
+from traiNNer.data.manifest import log_manifest, read_manifest
 from traiNNer.data.transforms import (
     augment_np_pair,
     get_vips_dtype,
@@ -30,12 +31,13 @@ class PairedImageDataset(BaseDataset):
 
     Read LQ (Low Quality, e.g. LR (Low Resolution), blurry, noisy, etc) and GT image pairs.
 
-    There are three modes:
+    There are four modes:
 
     1. **lmdb**: Use lmdb files. If opt['io_backend'] == lmdb.
     2. **meta_info_file**: Use meta information file to generate paths. \
         If opt['io_backend'] != lmdb and opt['meta_info_file'] is not None.
     3. **folder**: Scan folders to generate paths. The rest.
+    4. **manifest**: Read weighted pairs from a manifest file. If opt['manifest'] is set.
 
     Args:
         opt (dict): Config for train datasets. It contains the following keys:
@@ -62,6 +64,10 @@ class PairedImageDataset(BaseDataset):
         self.mean = opt.mean
         self.std = opt.std
         self.color = opt.color != "y"
+
+        if opt.manifest is not None:
+            self._init_manifest(opt)
+            return
 
         assert isinstance(opt.dataroot_lq, list), (
             f"dataroot_lq must be defined for dataset {opt.name}"
@@ -90,6 +96,30 @@ class PairedImageDataset(BaseDataset):
             self.paths = paired_paths_from_folder(
                 (self.lq_folder, self.gt_folder), ("lq", "gt"), self.filename_tmpl
             )
+
+    def _init_manifest(self, opt: DatasetOptions) -> None:
+        assert opt.manifest is not None
+        if opt.phase != "train":
+            raise ValueError(
+                f"Dataset {opt.name}: manifest is supported for training datasets "
+                "only. Use dataroot_gt and dataroot_lq for validation."
+            )
+        if opt.dataroot_gt is not None or opt.dataroot_lq is not None:
+            raise ValueError(
+                f"Dataset {opt.name}: set either manifest or dataroot_gt/dataroot_lq, not both."
+            )
+        if opt.meta_info is not None:
+            raise ValueError(
+                f"Dataset {opt.name}: manifest and meta_info can't be used together."
+            )
+        if self.io_backend_opt["type"] != "disk":
+            raise ValueError(
+                f"Dataset {opt.name}: manifest needs io_backend type disk, "
+                f"not {self.io_backend_opt['type']}."
+            )
+        self.filename_tmpl = opt.filename_tmpl
+        self.paths = read_manifest(opt.manifest)
+        log_manifest(self.paths, opt.manifest)
 
     def __getstate__(self) -> dict[str, Any]:
         # Spawned workers open their own handles and fill their own cache.

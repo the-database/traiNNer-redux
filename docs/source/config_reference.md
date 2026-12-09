@@ -342,6 +342,11 @@
 
   Options: bilinear, bicubic, nearest-exact, lanczos, area
 
+### manifest
+
+  Path to a manifest file listing the training pairs of `PairedImageDataset`, used instead of `dataroot_gt` and `dataroot_lq`. Each line is `count<TAB>lq_path<TAB>gt_path`, with an optional fourth `group` column; the pair is used `count` times per epoch, so the counts set each category's share without a folder of symlinks. Relative paths are resolved against the manifest's folder, and lines starting with `#` are skipped. Training only, with the default `disk` io_backend. `scripts/data_preparation/symlinks_to_manifest.py` converts an existing symlink dataset.
+
+  Type: str
 ### filename_tmpl
 
   Filename template to use for LR images. Commonly used values might be `{}x2` or `{}x4`, which should be used if the HR dataset filename is in the format `filename.png` while the LR dataset filename is in the format `filenamex2.png` or `filenamex4.png`. This is common on some research datasets such as DIV2K or DF2K. With a template other than `{}`, HR files with no matching LR file are skipped with one warning, unless none pair or a wrapper folder is the likely cause, which raises an error. Sidecar files such as Thumbs.db, readme.txt or a caption next to each image are left out on both sides.
