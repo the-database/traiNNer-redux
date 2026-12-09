@@ -184,6 +184,17 @@ class ConvNeXtPerceptualLoss(nn.Module):
        (``LH, HL, HH`` subbands) to supervise 1-2px micro-edges and detail below
        the ConvNeXt stem stride.
 
+    On flat content it weighs tiny differences heavily, as ``resnetperceptualloss``
+    does, for two reasons: the statistics' gradient scales with one over the
+    feature variance, which is small on a nearly blank target, and the ConvNeXt
+    stages themselves react 2-6x more to the same one-level pixel changes on flat
+    content than on texture. On a near-white crop whose prediction was one 8-bit
+    level off at 1.4% of the pixels, the input gradient was about 5x that of
+    textured crops ten or more times farther from their targets (VGG19
+    ``perceptualloss`` and DISTS: under 0.5x). Datasets with large flat areas,
+    such as illustrations, put more of the gradient into matching flat areas
+    exactly.
+
     Args:
         loss_weight: Overall weight of the loss.
         backbone: Pretrained ConvNeXt variant: ``'convnext_tiny'``,

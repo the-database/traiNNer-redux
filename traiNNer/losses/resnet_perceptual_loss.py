@@ -189,6 +189,15 @@ class ResNetPerceptualLoss(nn.Module):
     close to uniform over the 4x4 pixel phases that a ``PixelShuffle(4)``
     generator can turn into a grid.
 
+    On flat content the statistics weigh tiny differences heavily. The covariance
+    term's gradient scales with one over the feature variance, and a nearly blank
+    target has 5-10x less variance at the deep taps than a textured one. On a
+    near-white crop whose prediction was one 8-bit level off at 1.4% of the
+    pixels, the input gradient was about 5x that of textured crops ten or more
+    times farther from their targets (VGG19 ``perceptualloss`` and DISTS: under
+    0.5x). Datasets with large flat areas, such as illustrations, put more of
+    the gradient into matching flat areas exactly.
+
     The backbone follows fp16 AMP and runs in float32 otherwise (bf16 included);
     the statistics are always computed in float32. Like ``perceptualloss``, it
     is compiled by default on CUDA (``compile_losses``), where it costs about
