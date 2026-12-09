@@ -51,7 +51,8 @@ def conv2d_as_matmul(conv: nn.Conv2d, x: Tensor) -> Tensor:
     cols = F.unfold(x, (kh, kw), padding=(ph, pw), stride=(sh, sw))
     out = conv.weight.flatten(1) @ cols
     if conv.bias is not None:
-        out = out + conv.bias[:, None]
+        # Cast so fp16 autocast keeps the output fp16, as the conv did.
+        out = out + conv.bias[:, None].to(out.dtype)
     return out.view(n, -1, ho, wo)
 
 

@@ -720,17 +720,32 @@ class TestResNetPerceptualBehavior:
         loss_fn, first_conv = _loss_and_first_conv(cls)
         loss_fn = loss_fn.cuda()
         seen: list[torch.dtype] = []
-        handle = first_conv.register_forward_hook(
-            lambda _m, _i, out: seen.append(out.dtype)
-        )
+        handles = [
+            first_conv.register_forward_hook(lambda _m, _i, out: seen.append(out.dtype))
+        ]
+        stem_seen: list[torch.dtype] = []
+        if cls is ConvNeXtPerceptualLoss:
+            # The stem runs as a matmul, so check what reaches the stem norm.
+            ext = loss_fn.extractor
+            assert isinstance(ext, nn.Module)
+            stem_norm = ext.stem_norm
+            assert isinstance(stem_norm, nn.Module)
+            handles.append(
+                stem_norm.register_forward_pre_hook(
+                    lambda _m, args: stem_seen.append(args[0].dtype)
+                )
+            )
         gt = torch.rand(1, 3, 64, 64, device="cuda")
         pred = torch.rand(1, 3, 64, 64, device="cuda")
         with torch.autocast("cuda", dtype=torch.float16):
             assert loss_fn(pred, gt).dtype == torch.float32
         with torch.autocast("cuda", dtype=torch.bfloat16):
             assert loss_fn(pred, gt).dtype == torch.float32
-        handle.remove()
+        for handle in handles:
+            handle.remove()
         assert seen == [torch.float16] * 2 + [torch.float32] * 2
+        if cls is ConvNeXtPerceptualLoss:
+            assert stem_seen == [torch.float16] * 2 + [torch.float32] * 2
 
     @pytest.mark.parametrize("cls", [ResNetPerceptualLoss, ConvNeXtPerceptualLoss])
     def test_small_patches_warn_once_and_keep_the_scale(
