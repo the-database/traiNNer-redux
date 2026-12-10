@@ -6,10 +6,10 @@ traiNNer-redux trains PyTorch models for image/video super-resolution and restor
 
 ## Commands
 
-Activate the venv first: `source venv/Scripts/activate` (Git Bash on Windows).
+Activate the venv first: `source venv/bin/activate` (Linux, macOS), `source venv/Scripts/activate` (Git Bash on Windows) or `venv\Scripts\activate` (cmd, PowerShell).
 
 ```bash
-pip install -e .[dev]          # add ,onnx for ONNX export deps
+pip install -e .[dev,onnx,scripts,segmentation]   # what the CI jobs install; pyright needs onnx and scripts
 
 ruff format && ruff check --fix
 pyright
@@ -18,9 +18,14 @@ pytest tests/test_archs/test_archs.py -k "span"
 
 python train.py --new span_s --scale 2 --name 2x_test   # creates options/train/SPAN/2x_test.yml from a template
 python train.py -opt options/train/SPAN/2x_test.yml
+# test and onnx configs: copy the template out of options/_templates first (loading a template is rejected)
+cp options/_templates/test/SPAN/SPAN_S.yml options/test/SPAN/SPAN_S.yml
 python test.py -opt options/test/SPAN/SPAN_S.yml
+cp options/_templates/onnx/SPAN/SPAN_S.yml options/onnx/SPAN/SPAN_S.yml
 python convert_to_onnx.py -opt options/onnx/SPAN/SPAN_S.yml
 ```
+
+`scripts/README.md` lists every helper script with its status and how to run it.
 
 The checked-in sample dataset in `datasets/` lets shipped configs run without any data prep. Output is written to `experiments/<name>/` (train) or `results/<name>/` (test).
 
@@ -47,3 +52,10 @@ Don't hand-edit these. Change the inputs, then run `python scripts/options/gener
 | `options/_templates/{train,test,onnx}/<ARCH>/*.yml` | `scripts/options/generate_default_options.py` | `scripts/options/*_default_options*.yml`, `arch_info.py` |
 | `schemas/redux-config.schema.json` | `scripts/options/generate_schema.py` | `redux_options.py` |
 | Reference docs in `docs/source/` | `scripts/options/generate_docs_from_{archs,losses,msgspec}.py` | registries, `redux_options.py` |
+
+These are generated too, but not by `generate_all.py` or CI: they need a manual GPU run.
+
+| Output | Generator | Inputs |
+|---|---|---|
+| `docs/source/benchmarks.md`, `docs/source/resources/benchmark*x.csv` | `scripts/benchmarking/benchmark_archs.py` (CUDA GPU) | arch registries, `arch_info.py` |
+| `docs/source/resources/benchmark*x_*.png` | `scripts/benchmarking/generate_charts.py` | `docs/source/resources/benchmark{2,3,4}x.csv` |

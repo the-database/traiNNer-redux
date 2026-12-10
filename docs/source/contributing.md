@@ -6,9 +6,12 @@ This repo includes a tiny test dataset so it's ready to run the training pipelin
 
 To set up your environment, do the following:
 1. [Fork and clone the repository](https://docs.github.com/en/get-started/quickstart/fork-a-repo).
-2. [Install PyTorch](https://pytorch.org/get-started/locally/) with CUDA or whatever is most suitable for your hardware.
-3. Install other project dependencies including dev dependencies:
-  `pip install -e .[dev]`
+2. Create and activate a virtual environment (`python -m venv venv`, then `source venv/bin/activate` on Linux and macOS or `venv\Scripts\activate` on Windows).
+3. [Install PyTorch](https://pytorch.org/get-started/locally/) with CUDA or whatever is most suitable for your hardware.
+4. Install the project in editable mode with the extras the CI jobs use:
+  `pip install -e .[dev,onnx,scripts,segmentation]`
+
+   `dev` has ruff, pyright and pytest. Pyright checks the whole project, including `convert_to_onnx.py` and the scripts, so it needs `onnx` and `scripts` too, and some tests need `onnx` and `segmentation`. With only `.[dev]`, pyright reports missing imports that CI doesn't.
 
 ## Launch training code
 
@@ -26,11 +29,24 @@ To set up your environment, do the following:
 
 ## PR Requirements
 
-All PRs have the following build checks. To save time, you can run these tests locally to ensure your code passes these tests.
-- Formatting and linting checks with Ruff
-  - `ruff format`
-  - `ruff check --fix`
-- Static type checks with Pyright
-  - `pyright`
-- Unit tests with pytest
-  - `pytest tests/` or use the [VS Code test runner](https://code.visualstudio.com/docs/python/testing#_run-tests).
+All PRs run the checks in `.github/workflows/lint.yml` and `.github/workflows/test.yml` on Ubuntu with Python 3.14. To save time, run the same checks locally from the repo root before you push:
+
+| CI job | Local command |
+|---|---|
+| formatting | `ruff format --check` (`ruff format` fixes it) |
+| lint | `ruff check` (`ruff check --fix` fixes what it can) |
+| pyright | `pyright` |
+| generated-files | `python scripts/options/generate_all.py`, then `git status` must show no changes |
+| tests | `pytest ./tests`, or the [VS Code test runner](https://code.visualstudio.com/docs/python/testing#_run-tests) |
+
+CI runners have no GPU, so tests that need CUDA are skipped there. To check that your change passes without a GPU, run the tests with CUDA hidden: `CUDA_VISIBLE_DEVICES= pytest ./tests` on Linux and macOS, or `set CUDA_VISIBLE_DEVICES=` and then `pytest ./tests` in a Windows Command Prompt.
+
+### Generated files
+
+Some files are generated, so don't edit them by hand: change their inputs and run `python scripts/options/generate_all.py` from the repo root, then commit what it produces. The generated-files job runs the same command and fails if anything changes.
+
+- The config templates in `options/_templates/{train,test,onnx}/`, from `scripts/options/*_default_options*.yml` and `traiNNer/archs/arch_info.py`.
+- `schemas/redux-config.schema.json`, from `traiNNer/utils/redux_options.py`.
+- `docs/source/config_reference.md`, `arch_reference.md` and `loss_reference.md`, from the option structs and the arch and loss registries.
+
+The benchmark pages are generated too, but not by `generate_all.py` or CI, because they need a GPU: `docs/source/benchmarks.md` and `docs/source/resources/benchmark*x.csv` come from `scripts/benchmarking/benchmark_archs.py`, and the charts in `docs/source/resources/benchmark*x_*.png` from `scripts/benchmarking/generate_charts.py`. See [Scripts](scripts.md) for the other scripts in the repo.
