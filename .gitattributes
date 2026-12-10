@@ -1,1 +1,3 @@
 *        text=auto
+# cmd needs CRLF to find batch labels reliably, also in zip downloads.
+*.bat text eol=crlf
