@@ -295,6 +295,9 @@ def _dry_run_writes_nothing(
     )
     monkeypatch.setattr(Config, "_config", None)
     monkeypatch.setattr(Config, "_args", None)
+    # `python train.py` has the repo folder first on sys.path, and training
+    # imports from scripts/ there; the `pytest` command doesn't add it.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
     # Set the traiNNer logger up again inside train_pipeline, as in a fresh
     # process: otherwise get_root_logger returns the logger an earlier test set
     # up and never gets to open a log file. caplog's handler sits on the logger
