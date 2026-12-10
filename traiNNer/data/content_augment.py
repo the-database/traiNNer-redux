@@ -156,9 +156,17 @@ def sample_pattern(rng: np.random.Generator) -> tuple[PatternSquare, ...]:
                 period = 8.0
             else:
                 period = float(np.exp(rng.uniform(np.log(4.0), np.log(24.0))))
-            blur = float(
-                rng.uniform(0.0, 0.5) if rng.random() < 0.6 else rng.uniform(0.8, 1.4)
-            )
+            # softness as in allscanlines.png: of its ten squares one is hard,
+            # four light (0.4-0.5), one medium (0.7) and four soft (1.1-1.15)
+            kind = rng.random()
+            if kind < 0.1:
+                blur = 0.0
+            elif kind < 0.5:
+                blur = float(rng.uniform(0.35, 0.55))
+            elif kind < 0.6:
+                blur = float(rng.uniform(0.6, 0.8))
+            else:
+                blur = float(rng.uniform(1.0, 1.25))
             squares.append(
                 PatternSquare(
                     cx=float((c + 0.5) * cw / cols + rng.uniform(-jx, jx)),
