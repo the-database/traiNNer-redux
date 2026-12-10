@@ -1,5 +1,7 @@
 # Performance Tuning
 
+This page covers making training faster once a config works: finding out whether the data loader or the GPU sets the pace, dataset formats and caching, and measurements of the trainer's speed settings. For choosing losses and their cost, see [Choosing a Training Recipe](choosing_a_recipe.md); for the training process itself, see [Training Guidelines](training_guidelines.md).
+
 ## Training throughput
 
 On SPAN and SPANF3, `network_g.fused_training: true` composes the three convolution kernels and the skip connection on each forward pass. Only one convolution operates on the image. Autograd still updates the original branch weights, and existing checkpoints load with the same keys. Composition changes floating-point rounding. The option defaults to false.

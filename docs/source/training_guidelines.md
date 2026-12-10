@@ -1,6 +1,8 @@
 # Training Guidelines
 This page includes a summary of suggested guidelines to follow for training, and best practices based on research and community testing. Note these guidelines may not be optimal for every single architecture, where each may have their own individual quirks.
 
+For training speed, data loading and the measurements behind the speed settings, see [Performance Tuning](performance_tuning.md).
+
 
 ## Background
 Super resolution methods generally fall into two categories: fidelity oriented and perceptual oriented.
