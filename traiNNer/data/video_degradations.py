@@ -14,7 +14,8 @@ The chain mirrors how a DVD was mastered and played back:
 7. A real MPEG-2 encode (fixed non-linear quantisers per picture type,
    2 B-frames, 10-bit DC), sometimes followed by an H.264 re-encode (web
    rips), then decode.
-8. Chroma upsampling back to RGB.
+8. Chroma upsampling back to RGB with libaji's Spline36 (what the player
+   feeds the model: coded-size 720x480 NV12, BT.601, left siting).
 
 Every parameter is drawn once per stream from its seed and held for the whole
 stream; only noise is drawn per frame. Each GOP is encoded by its own encoder
@@ -56,7 +57,7 @@ DOWN_FILTERS = ("box", "triangle", "cubic", "lanczos")
 class DVDParams:
     clean: bool
     down_filter: str  # one of DOWN_FILTERS (all antialiased)
-    pre_blur: float  # mastering softness, gaussian sigma in HR px, 0 = off
+    pre_blur: float  # mastering softness, gaussian sigma in LR px, 0 = off
     soft_x: float  # extra horizontal softness, sigma in LR px, 0 = off
     halo_radius: float  # LR-pixel sigma of the unsharp blur, 0 = off
     halo_amount: float
@@ -98,7 +99,8 @@ def sample_dvd_params(seed: int, clean_prob: float = 0.1) -> DVDParams:
             x264_crf=0.0,
         )
     # Fitted against the Seiken no Blacksmith DVD/BD pair: the DVD is softer
-    # than any plain downscale (about 1.5-2 HR px of extra gaussian blur),
+    # than any plain downscale (about 1.5-2 px of extra gaussian blur at 1080p,
+    # 0.6-0.9 px on the 720x480 grid),
     # with a wide, weak halo (radius 3-4 LR px, amount ~0.3; 13% overshoot)
     # and 1-2 code values of noise in flat areas.
     halo = rng.random() < 0.6
@@ -110,7 +112,7 @@ def sample_dvd_params(seed: int, clean_prob: float = 0.1) -> DVDParams:
     return DVDParams(
         clean=False,
         down_filter=down_filter,
-        pre_blur=rng.uniform(0.8, 2.5) if rng.random() < 0.8 else 0.0,
+        pre_blur=rng.uniform(0.3, 1.0) if rng.random() < 0.8 else 0.0,
         soft_x=rng.uniform(0.3, 1.0) if rng.random() < 0.4 else 0.0,
         halo_radius=rng.uniform(1.0, 4.0) if halo else 0.0,
         halo_amount=rng.uniform(0.15, 0.6) if halo else 0.0,
@@ -182,6 +184,8 @@ def resample(img: np.ndarray, size: tuple[int, int], name: str) -> np.ndarray:
     """Antialiased separable resample of (H, W, C) float32 to size (w, h)."""
     w, h = size
     hh, ww, ch = img.shape
+    if name == "box" and w <= ww and h <= hh:  # identical to the box matrix
+        return cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
     ry = _resample_matrix(hh, h, name)
     rx = _resample_matrix(ww, w, name)
     t = ry @ img.reshape(hh, ww * ch)  # (h, W*C)
@@ -196,17 +200,19 @@ def resample(img: np.ndarray, size: tuple[int, int], name: str) -> np.ndarray:
 
 _KR, _KB = 0.299, 0.114
 _KG = 1.0 - _KR - _KB
+_RGB2YCC = np.array(
+    [
+        [219 * _KR, 219 * _KG, 219 * _KB, 16],
+        [-112 * _KR / (1 - _KB), -112 * _KG / (1 - _KB), 112, 128],
+        [112, -112 * _KG / (1 - _KR), -112 * _KB / (1 - _KR), 128],
+    ],
+    dtype=np.float32,
+)
 
 
 def rgb_to_ycbcr601(rgb: np.ndarray) -> np.ndarray:
     """RGB in [0, 1] -> limited-range BT.601 Y'CbCr code values (float32)."""
-    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    y = _KR * r + _KG * g + _KB * b
-    cb = (b - y) / (2 * (1 - _KB))
-    cr = (r - y) / (2 * (1 - _KR))
-    return np.stack((16 + 219 * y, 128 + 224 * cb, 128 + 224 * cr), -1).astype(
-        np.float32
-    )
+    return cv2.transform(np.ascontiguousarray(rgb, dtype=np.float32), _RGB2YCC)
 
 
 def ycbcr601_to_rgb(ycc: np.ndarray) -> np.ndarray:
@@ -252,28 +258,51 @@ def subsample_420_left(c: np.ndarray) -> np.ndarray:
     return 0.5 * (hz[0::2] + hz[1::2])
 
 
+def _spline36(x: np.ndarray) -> np.ndarray:
+    x = np.abs(x)
+    a = ((13 / 11 * x - 453 / 209) * x - 3 / 209) * x + 1
+    t = x - 1
+    b = ((-6 / 11 * t + 270 / 209) * t - 156 / 209) * t
+    t = x - 2
+    c = ((1 / 11 * t - 45 / 209) * t + 26 / 209) * t
+    return np.where(x < 1, a, np.where(x < 2, b, np.where(x < 3, c, 0.0)))
+
+
+@functools.lru_cache(maxsize=64)
+def _aji_matrix(n_src: int, n_dst: int, shift: float) -> sparse.csr_matrix:
+    """libaji's ``resample.h`` ``compute()`` Spline36 weights (zimg tap
+    placement, edge-clamped reads), as an (n_dst, n_src) matrix."""
+    scale = n_dst / n_src
+    step = min(scale, 1.0)
+    taps = math.ceil(3.0 / step) * 2
+    rows, cols, vals = [], [], []
+    for i in range(n_dst):
+        pos = (i + 0.5) / scale + shift
+        begin = math.floor(pos - taps / 2 + 0.5) + 0.5
+        centres = begin + np.arange(taps)
+        wts = _spline36((centres - pos) * step)
+        wts = wts / wts.sum()
+        rows += [i] * taps
+        cols += np.clip((centres - 0.5).astype(np.int64), 0, n_src - 1).tolist()
+        vals += wts.tolist()
+    m = sparse.coo_matrix((vals, (rows, cols)), shape=(n_dst, n_src))
+    return sparse.csr_matrix(m, dtype=np.float32)
+
+
 def upsample_420_left(c: np.ndarray, h: int, w: int) -> np.ndarray:
-    """Bilinear chroma upsampling for left-sited 4:2:0."""
+    """Spline36 chroma upsampling for MPEG-2 left-sited 4:2:0, exactly as
+    libaji's pre-processing does it for the model input (zimg shifts: +0.25
+    horizontally for left siting, 0 vertically)."""
     ch, cw = c.shape
-    # vertical: centre-sited, linear
-    ys = (np.arange(h, dtype=np.float32) + 0.5) / 2 - 0.5
-    ys = np.clip(ys, 0, ch - 1)
-    y0 = np.floor(ys).astype(np.int64)
-    y1 = np.minimum(y0 + 1, ch - 1)
-    fy = (ys - y0)[:, None]
-    v = c[y0] * (1 - fy) + c[y1] * fy
-    # horizontal: co-sited with even luma columns
-    xs = np.clip(np.arange(w, dtype=np.float32) / 2, 0, cw - 1)
-    x0 = np.floor(xs).astype(np.int64)
-    x1 = np.minimum(x0 + 1, cw - 1)
-    fx = (xs - x0)[None, :]
-    return (v[:, x0] * (1 - fx) + v[:, x1] * fx).astype(np.float32)
+    my = _aji_matrix(ch, h, 0.0)
+    mx = _aji_matrix(cw, w, 0.25)
+    return np.ascontiguousarray((mx @ (my @ c).T).T, dtype=np.float32)
 
 
 # --- analog -------------------------------------------------------------------
 
 
-@functools.lru_cache(maxsize=16)
+@functools.lru_cache(maxsize=256)
 def _carrier(h: int, w: int, phase0: float, odd: bool) -> tuple[np.ndarray, ...]:
     xs = np.arange(w, dtype=np.float64)[None, :] * _FSC_PER_PX
     ys = np.arange(h, dtype=np.float64)[:, None] * 0.5
@@ -428,7 +457,12 @@ def encode_gop(
             {
                 "crf": f"{x264_crf:.1f}",
                 "preset": "fast",
-                "x264-params": f"keyint={gop}:min-keyint={gop}:scenecut=0:bframes=3",
+                # causal settings: a 3k+1-frame prefix of a GOP encodes
+                # identically to the full GOP (no lookahead, no mbtree)
+                "x264-params": (
+                    f"keyint={gop}:min-keyint={gop}:scenecut=0:bframes=2"
+                    ":b-adapt=0:rc-lookahead=0:mbtree=0:sync-lookahead=0"
+                ),
             },
         )
     return out
@@ -453,11 +487,10 @@ def master_frame(
     """HR RGB float32 [0,1] (H, W, 3) -> 8-bit 4:2:0 planes at lr_size (w, h)."""
     w, h = lr_size
     img = resample(hr, (w, h), p.down_filter)
-    # Mastering softness, applied on the LR grid: an HR-px sigma becomes
-    # anisotropic in LR px (anamorphic scale), plus optional extra horizontal.
-    sx = p.pre_blur * w / hr.shape[1]
-    sy = p.pre_blur * h / hr.shape[0]
-    sx = math.hypot(sx, p.soft_x)
+    # Mastering softness on the LR grid (independent of the HR crop size),
+    # plus optional extra horizontal softness.
+    sy = p.pre_blur
+    sx = math.hypot(p.pre_blur, p.soft_x)
     if sx > 0 or sy > 0:
         img = cv2.GaussianBlur(
             img,
