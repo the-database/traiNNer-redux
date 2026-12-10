@@ -170,6 +170,8 @@ class _FakeModel:
         self.d_r1_weight = 1.0 if penalty else 0.0
         self.d_r2_weight = 0.0
         self.d_reg_interval = 16
+        self.nonfinite = False
+        self.logs_read = 0
 
     @property
     def auto_trial(self) -> object | None:
@@ -188,6 +190,13 @@ class _FakeModel:
 
     def update_learning_rate(self, update: int, warmup_iter: int) -> None:
         pass
+
+    def get_current_log(self) -> dict[str, float]:
+        # SRModel's check_nonfinite_losses raises after too many NaN/Inf losses
+        if self.nonfinite:
+            raise RuntimeError("Training failed: NaN/Inf found in loss.")
+        self.logs_read += 1
+        return {}
 
 
 def _batches() -> Any:
@@ -384,3 +393,16 @@ def test_penalty_warmup_is_capped(monkeypatch: MonkeyPatch) -> None:
     result = _run(_FakeModel(penalty=True))
     assert result.warmup_updates == 40
     assert result.penalty_unsettled
+
+
+def test_reads_the_losses_once() -> None:
+    model = _FakeModel()
+    _run(model)
+    assert model.logs_read == 1
+
+
+def test_nonfinite_losses_stop_the_dry_run() -> None:
+    model = _FakeModel()
+    model.nonfinite = True
+    with pytest.raises(RuntimeError, match="NaN/Inf"):
+        _run(model)

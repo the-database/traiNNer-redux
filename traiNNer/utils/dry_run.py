@@ -155,6 +155,9 @@ def run_dry_run(
             run_update()
         _sync(model.device)
         measured_s = time.perf_counter() - measure_start
+        # outside the timing, as at a training log line: reads the losses back,
+        # which warns about NaN/Inf losses and raises after too many in a row
+        model.get_current_log()
     except torch.OutOfMemoryError:
         logger.error(
             out_of_memory_message(update, model.device), extra={"markup": False}
