@@ -12,6 +12,7 @@ import pytest
 import torch
 import yaml
 from pytest import MonkeyPatch
+from traiNNer.utils import logger as logger_module
 from traiNNer.utils.config import Config
 from traiNNer.utils.dry_run import (
     GB,
@@ -232,6 +233,12 @@ def _dry_run_writes_nothing(
     )
     monkeypatch.setattr(Config, "_config", None)
     monkeypatch.setattr(Config, "_args", None)
+    # Set the traiNNer logger up again inside train_pipeline, as in a fresh
+    # process: otherwise get_root_logger returns the logger an earlier test set
+    # up and never gets to open a log file. caplog's handler sits on the logger
+    # itself, since the set-up logger doesn't propagate.
+    monkeypatch.setattr(logger_module, "initialized_logger", {})
+    monkeypatch.setattr(logging.getLogger("traiNNer"), "handlers", [caplog.handler])
     with caplog.at_level(logging.INFO, logger="traiNNer"):
         train_pipeline(str(tmp_path))
 
