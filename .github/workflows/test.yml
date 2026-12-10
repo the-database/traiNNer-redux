@@ -40,8 +40,9 @@ jobs:
             - run: pytest ./tests
 
     # Windows on CPU, for what only shows up there: spawn-started worker
-    # processes and Windows paths. Hosted runners have no GPU, so the CUDA
-    # tests skip themselves as they do on the Linux job.
+    # processes and Windows paths. PyPI's Windows torch wheels are CPU builds,
+    # and hosted runners have no GPU, so the CUDA tests skip themselves as
+    # they do on the Linux job.
     tests-windows:
         runs-on: windows-latest
         steps:
@@ -50,8 +51,5 @@ jobs:
               with:
                   python-version: '3.14'
                   cache: 'pip'
-            # CPU wheels first, so the install below keeps them instead of
-            # downloading the CUDA builds.
-            - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
             - run: pip install -e .[dev,onnx,segmentation]
             - run: pytest ./tests
