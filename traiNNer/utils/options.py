@@ -164,8 +164,29 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
             help="With --new, use the template with on-the-fly degradations, "
             "which only needs HR images, instead of a paired HR/LR dataset.",
         )
+        parser.add_argument(
+            "--dry-run",
+            nargs="?",
+            const=DRY_RUN_UPDATES,
+            type=positive_int,
+            metavar="UPDATES",
+            help="Build everything a training run builds, time UPDATES training "
+            f"updates (default {DRY_RUN_UPDATES}) after a warmup, print the speed, "
+            "the data wait and the peak VRAM, then exit. Nothing is written to "
+            "experiments or tb_logger, and validation isn't run.",
+        )
 
     return parser
+
+
+DRY_RUN_UPDATES = 50
+
+
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {number}")
+    return number
 
 
 def parse_options(

@@ -20,6 +20,7 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard.writer import SummaryWriter
 
 from traiNNer.data import build_dataloader, build_dataset
+from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.data_sampler import EnlargedSampler
 from traiNNer.data.paired_image_dataset import PairedImageDataset
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
@@ -42,6 +43,7 @@ from traiNNer.utils.config import Config
 from traiNNer.utils.config_lint import lint_training_config
 from traiNNer.utils.data_wait import DataWaitMeter, describe_loader, disk_crop
 from traiNNer.utils.dist_util import any_rank
+from traiNNer.utils.dry_run import format_dry_run_report, run_dry_run
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import (
     free_space_gb_str,
@@ -257,6 +259,15 @@ def load_resume_state(opt: ReduxOptions) -> Any | None:
     return resume_state
 
 
+def require_cuda() -> None:
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA is not available. Please ensure that you have a GPU with CUDA support "
+            "and that you have installed the correct CUDA-enabled version of PyTorch. "
+            "You can check the installation guide at https://pytorch.org/get-started/locally/"
+        )
+
+
 def train_pipeline(root_path: str) -> None:
     disable_power_throttling()
     install()
@@ -265,12 +276,7 @@ def train_pipeline(root_path: str) -> None:
     if create_config_from_args(root_path):
         return
 
-    if not torch.cuda.is_available():
-        raise RuntimeError(
-            "CUDA is not available. Please ensure that you have a GPU with CUDA support "
-            "and that you have installed the correct CUDA-enabled version of PyTorch. "
-            "You can check the installation guide at https://pytorch.org/get-started/locally/"
-        )
+    require_cuda()
 
     # parse options, set distributed setting, set random seed
     opt, args = Config.load_config_from_file(root_path, is_train=True)
@@ -282,6 +288,12 @@ def train_pipeline(root_path: str) -> None:
     assert opt.rank is not None
     assert opt.path.experiments_root is not None
     assert opt.path.log is not None
+
+    dry_run: int | None = args.dry_run
+    if dry_run is not None and opt.dist:
+        raise ValueError(
+            "--dry-run measures a single GPU. Run it without --launcher and torchrun."
+        )
 
     torch.cuda.set_per_process_memory_fraction(fraction=1.0)
 
@@ -297,20 +309,29 @@ def train_pipeline(root_path: str) -> None:
     assert opt.manual_seed is not None
     set_random_seed(opt.manual_seed + opt.rank)
 
-    # load resume states if necessary
-    resume_state = load_resume_state(opt)
-    make_exp_dirs(opt, resume_state is not None)
-    # mkdir for experiments and logger
-    if resume_state is None and opt.logger.use_tb_logger and opt.rank == 0:
-        mkdir_and_rename(osp.join(opt.root_path, "tb_logger", opt.name))
+    # A dry run writes nothing: it starts from scratch, and makes no experiment or
+    # tb_logger folder (nor archives an existing one), config copy or log file.
+    resume_state = None
+    log_file = None
+    if dry_run is None:
+        # load resume states if necessary
+        resume_state = load_resume_state(opt)
+        make_exp_dirs(opt, resume_state is not None)
+        # mkdir for experiments and logger
+        if resume_state is None and opt.logger.use_tb_logger and opt.rank == 0:
+            mkdir_and_rename(osp.join(opt.root_path, "tb_logger", opt.name))
 
-    # copy the yml file to the experiment root
-    copy_opt_file(args.opt, opt.path.experiments_root)
+        # copy the yml file to the experiment root
+        copy_opt_file(args.opt, opt.path.experiments_root)
+        log_file = osp.join(opt.path.log, f"train_{opt.name}_{get_time_str()}.log")
 
     # WARNING: should not use get_root_logger in the above codes, including the called functions
     # Otherwise the logger will not be properly initialized
-    log_file = osp.join(opt.path.log, f"train_{opt.name}_{get_time_str()}.log")
     logger = get_root_logger(logger_name="traiNNer", log_file=log_file)
+    if dry_run is not None and (opt.auto_resume or opt.path.resume_state):
+        logger.info(
+            "Dry run: the resume state isn't loaded; the dry run starts from update 0."
+        )
     logger.info(get_env_info())
     logger.debug(opt.contents)
     opt.contents = None
@@ -330,7 +351,7 @@ def train_pipeline(root_path: str) -> None:
         )
 
     # initialize wandb and tb loggers
-    tb_logger = init_tb_loggers(opt)
+    tb_logger = None if dry_run is not None else init_tb_loggers(opt)
 
     # create train and validation dataloaders
     val_enabled = False
@@ -427,6 +448,21 @@ def train_pipeline(root_path: str) -> None:
         model.samples_in_epoch,
     )
     samples_per_update = train_loader.batch_size * model.accum_iters * opt.world_size
+    if dry_run is not None:
+        assert isinstance(train_loader.dataset, BaseDataset)
+        with closing(batches):
+            result = run_dry_run(
+                model,
+                batches,
+                dry_run,
+                opt.train.warmup_iter,
+                samples_per_update,
+                train_loader.dataset.label,
+                total_iters,
+                logger,
+            )
+        logger.info(format_dry_run_report(result), extra={"markup": False})
+        return
     start_time = time.monotonic()
     epoch = start_epoch
     last_saved = current_iter
