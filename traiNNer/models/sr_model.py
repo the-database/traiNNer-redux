@@ -1669,7 +1669,10 @@ class SRModel(BaseModel):
                 output[:, :, out_y0:out_y1, out_x0:out_x1] += out_patch * w_patch
                 weight_map[:, :, out_y0:out_y1, out_x0:out_x1] += w_patch
 
-        out_final = output / weight_map.clamp(min=1e-6)
+        # Every output pixel is covered by at least one tile, with a weight of
+        # at least 1 / hr_tile**2, so no clamp is needed (a clamp at a fixed
+        # floor would darken tile corners once hr_tile reaches 1024).
+        out_final = output / weight_map
         return out_final[:, :, : h * scale, : w * scale]
 
     def _inference_net(self) -> nn.Module:

@@ -34,7 +34,17 @@ def _infer_tiled(net: nn.Module, lq: Tensor, tile: int, overlap: int) -> Tensor:
 
 @pytest.mark.parametrize(
     ("h", "w", "tile", "overlap"),
-    [(64, 64, 32, 8), (64, 64, 32, 0), (17, 23, 8, 4), (100, 100, 32, 16)],
+    [
+        (64, 64, 32, 8),
+        (64, 64, 32, 0),
+        (17, 23, 8, 4),
+        (100, 100, 32, 16),
+        # smaller than a tile in one dimension only
+        (5, 20, 8, 4),
+        (20, 5, 8, 0),
+        # hr_tile 2048: corner weights are below 1e-6
+        (1030, 3, 1024, 0),
+    ],
 )
 def test_tiled_output_matches_the_whole_image_everywhere(
     h: int, w: int, tile: int, overlap: int
