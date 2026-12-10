@@ -35,7 +35,7 @@ from traiNNer.utils.zip_util import (
     make_zip_path,
 )
 
-_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".v")
+_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".v")
 
 
 def _list_video_files(root: str, is_zip: bool) -> list[str]:
@@ -348,6 +348,9 @@ class PairedVideoDataset(BaseDataset):
                 self.opt.use_hflip and random.Random(f"dvd-flip|{aug}").random() < 0.5
             )
             cache: dict[tuple[str, int], np.ndarray] = {}
+            # only window frames are kept for the GT; lead frames of a GOP
+            # are mastered once and dropped
+            keep = set(spec.steps[t:u])
 
             def origin(scene_key: str, aug: int = aug) -> tuple[int, int]:
                 w, h = self._scene_size(scene_key)
@@ -364,6 +367,7 @@ class PairedVideoDataset(BaseDataset):
                 scene_key: str,
                 idx: int,
                 cache: dict[tuple[str, int], np.ndarray] = cache,
+                keep: set[tuple[str, int]] = keep,
                 origin=origin,  # noqa: ANN001
             ) -> np.ndarray:
                 hit = cache.get((scene_key, idx))
@@ -375,7 +379,8 @@ class PairedVideoDataset(BaseDataset):
                 arr = img2rgb(img.numpy())
                 peak = 65535.0 if arr.dtype == np.uint16 else 255.0
                 out = np.ascontiguousarray(arr, dtype=np.float32) / peak
-                cache[(scene_key, idx)] = out
+                if (scene_key, idx) in keep:
+                    cache[(scene_key, idx)] = out
                 return out
 
             def run_end(scene_key: str, _idx: int) -> int:
@@ -415,8 +420,9 @@ class PairedVideoDataset(BaseDataset):
             t = u
 
         # Held-frame skips come from a clean proxy; drop a skip when the
-        # synthetic crop visibly changed (the crop's difference is a lower
-        # bound of the full frame's, so a veto is always right).
+        # synthetic crop visibly changed from the previous frame. Tile
+        # differences on a crop roughly bound the full frame's; the fade test
+        # on a small crop can over-veto (fine at gt_size >= 256).
         skips = list(spec.skip_steps)
         for k in range(n_steps):
             if not skips[k]:

@@ -155,7 +155,8 @@ def test_window_output_shape_range_and_degradation() -> None:
     assert len(out) == 8
     for f in out:
         assert f.shape == (H, W, 3) and f.dtype == np.float32
-        assert 0.0 <= f.min() and f.max() <= 1.0
+        # unclamped like the player's input; overshoots stay modest
+        assert -0.3 <= f.min() and f.max() <= 1.3
     # frames differ from each other (fresh noise, motion)
     assert not np.array_equal(out[0], out[1])
 
@@ -322,3 +323,25 @@ def test_hold_noise_repeats_across_a_hold() -> None:
 
     fresh, held = run(False), run(True)
     assert np.abs(fresh[1] - fresh[2]).mean() > 3 * np.abs(held[1] - held[2]).mean()
+
+
+def test_aji_matrix_mirrors_edges_like_libaji() -> None:
+    from traiNNer.data.video_degradations import _aji_matrix
+
+    m = _aji_matrix(8, 16, 0.25).toarray()
+    np.testing.assert_allclose(m.sum(1), 1.0, atol=1e-6)
+    # an upsampled ramp near the left edge reflects, it does not flatten
+    ramp = np.arange(8, dtype=np.float32)
+    out = m @ ramp
+    assert out[0] == pytest.approx(0.0, abs=0.06)
+    np.testing.assert_allclose(out[4:11], np.arange(16)[4:11] / 2, atol=1e-4)
+
+
+def test_lr_is_unclamped_on_overshoots() -> None:
+    from traiNNer.data.video_degradations import planes_to_rgb
+
+    y = np.full((8, 8), 235, np.uint8)
+    u = np.full((4, 4), 128, np.uint8)
+    v = np.full((4, 4), 128, np.uint8)
+    y[:, 4:] = 250  # super-white, as halos produce
+    assert planes_to_rgb(y, u, v).max() > 1.0

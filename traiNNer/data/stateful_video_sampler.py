@@ -577,7 +577,9 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
 
         # Precompute (with disk cache + thread pool) full-frame core/held v2 traces per scene
         self.held_traces: dict[str, list[bool]] = {}
-        if precompute_held_traces and held_skip_prob > 0:
+        # proxy traces also key hold noise in on-the-fly datasets, so build
+        # them even without skips (workers would otherwise decode whole scenes)
+        if precompute_held_traces and (held_skip_prob > 0 or held_proxy_scale):
             max_workers = min(8, max(1, os.cpu_count() or 4), len(rank_keys))
             if max_workers > 1 and len(rank_keys) > 1:
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:

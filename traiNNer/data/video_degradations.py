@@ -275,7 +275,8 @@ def _spline36(x: np.ndarray) -> np.ndarray:
 @functools.lru_cache(maxsize=64)
 def _aji_matrix(n_src: int, n_dst: int, shift: float) -> sparse.csr_matrix:
     """libaji's ``resample.h`` ``compute()`` Spline36 weights (zimg tap
-    placement, edge-clamped reads), as an (n_dst, n_src) matrix."""
+    placement) with its kernels' mirrored edge reads (``mirr`` in
+    ``kernels.cu``), as an (n_dst, n_src) matrix."""
     scale = n_dst / n_src
     step = min(scale, 1.0)
     taps = math.ceil(3.0 / step) * 2
@@ -287,7 +288,10 @@ def _aji_matrix(n_src: int, n_dst: int, shift: float) -> sparse.csr_matrix:
         wts = _spline36((centres - pos) * step)
         wts = wts / wts.sum()
         rows += [i] * taps
-        cols += np.clip((centres - 0.5).astype(np.int64), 0, n_src - 1).tolist()
+        src = (centres - 0.5).astype(np.int64)
+        src = np.where(src < 0, -src - 1, src)
+        src = np.where(src >= n_src, 2 * n_src - 1 - src, src)
+        cols += np.clip(src, 0, n_src - 1).tolist()
         vals += wts.tolist()
     m = sparse.coo_matrix((vals, (rows, cols)), shape=(n_dst, n_src))
     return sparse.csr_matrix(m, dtype=np.float32)
@@ -538,7 +542,9 @@ def planes_to_rgb(y: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
         ),
         -1,
     )
-    return np.clip(ycbcr601_to_rgb(ycc), 0, 1)
+    # unclamped, like libaji's pre kernel: the model sees halo and chroma
+    # overshoots outside [0, 1] (only final quantization clamps)
+    return ycbcr601_to_rgb(ycc)
 
 
 # --- windows ----------------------------------------------------------------------
@@ -622,7 +628,8 @@ class DVDDegrader:
         params: DVDParams | None = None,
         noise_key: Callable[[str, int], int] | None = None,
     ) -> list[np.ndarray]:
-        """Degraded LR frames (RGB float32 [0, 1]) for ``steps``.
+        """Degraded LR frames (RGB float32, nominally [0, 1] but unclamped, as
+        the player feeds them) for ``steps``.
 
         ``seg_starts[t]`` is the raw index where step t's segment began; None
         anchors every scene at frame 0. ``noise_key(scene_key, idx)`` names the
