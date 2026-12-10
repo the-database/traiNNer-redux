@@ -414,6 +414,17 @@ class BaseModel:
         if self.opt.dist:
             if not self.sync_grads_in_step:
                 find_unused_parameters = self.opt.find_unused_parameters
+                if find_unused_parameters and getattr(net, "is_recurrent", False):
+                    # SRModel gives every parameter of a recurrent generator a
+                    # gradient in every backward (a zero term), since held-frame
+                    # skips leave the gates out of the loss. DDP's unused-parameter
+                    # search would mark those parameters ready a second time.
+                    get_root_logger().warning(
+                        "find_unused_parameters is not used for recurrent network %s; "
+                        "every parameter gets a gradient in each step.",
+                        net.__class__.__name__,
+                    )
+                    find_unused_parameters = False
                 net = DistributedDataParallel(
                     net,
                     device_ids=[torch.cuda.current_device()],

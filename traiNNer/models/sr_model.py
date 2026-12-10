@@ -1552,10 +1552,17 @@ class SRModel(BaseModel):
                                 l_g_loss = loss(fake_g_pred, True, is_disc=False)
 
                             if self.adaptive_d:
+                                l_g_gan_now = l_g_loss.detach()
+                                if self.opt.dist and torch.distributed.is_initialized():
+                                    # Every rank must make the same skip decision, or
+                                    # D's collectives fall out of step: follow the mean
+                                    # GAN loss over ranks, not this rank's own.
+                                    l_g_gan_now = l_g_gan_now.clone()
+                                    torch.distributed.all_reduce(l_g_gan_now)
+                                    l_g_gan_now /= torch.distributed.get_world_size()
                                 l_g_gan_ema = (
                                     self.adaptive_d_ema_decay * self.l_g_gan_ema
-                                    + (1 - self.adaptive_d_ema_decay)
-                                    * l_g_loss.detach()
+                                    + (1 - self.adaptive_d_ema_decay) * l_g_gan_now
                                 )
 
                                 if (

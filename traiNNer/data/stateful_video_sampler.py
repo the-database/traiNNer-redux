@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -11,12 +12,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 from torch import Tensor
 from torch.utils.data import Sampler
 
-from traiNNer.utils.img_util import img2rgb, img2tensor, vipsimfrompath
+from traiNNer.utils.img_util import img2rgb, vipsimfrompath
 
 
 @dataclass(frozen=True)
@@ -47,62 +49,137 @@ _YUV_COEFFS = {
 class HeldFrame:
     """A frame as libaji's ``aji_frame_diff`` sees it: 8-bit NV12 planes.
 
-    ``y`` is ``(H, W)`` luma and ``c`` the ``(ceil(H/2), ceil(W/2), 2)``
-    interleaved CbCr plane, both as int32 code values (limited range).
-    """
+    ``y`` is luma and ``c`` the interleaved CbCr plane at ``ceil(H/2) x
+    ceil(W/2)``, as uint8 code values (limited range), each zero-padded to whole
+    8x8 tiles (the padding cancels in every difference). ``y_tiles`` holds each
+    luma tile's sum, for the signed region means."""
 
+    height: int
+    width: int
     y: np.ndarray
     c: np.ndarray
+    y_tiles: np.ndarray
 
     @property
     def size(self) -> tuple[int, int]:
-        return self.y.shape[0], self.y.shape[1]
+        return self.height, self.width
+
+
+def _pad_to_tiles(p: np.ndarray) -> np.ndarray:
+    h, w = p.shape[:2]
+    ph, pw = -h % 8, -w % 8
+    if ph or pw:
+        p = np.pad(p, [(0, ph), (0, pw)] + [(0, 0)] * (p.ndim - 2))
+    return np.ascontiguousarray(p)
+
+
+def _tile_sum(p: np.ndarray) -> np.ndarray:
+    """Per-8x8-tile sums of a tile-padded ``(H8, W8[, C])`` plane, as int32."""
+    h, w = p.shape[:2]
+    # two single-axis sums: much faster in numpy than one over axes (1, 3)
+    rows = p.reshape(h, w // 8, 8, *p.shape[2:]).sum(axis=2, dtype=np.int32)
+    return rows.reshape(h // 8, 8, w // 8, *p.shape[2:]).sum(axis=1, dtype=np.int32)
 
 
 def held_frame_from_rgb(rgb: Tensor | np.ndarray) -> HeldFrame:
-    """Convert an RGB frame in ``[0, 1]`` (``(3, H, W)`` tensor or ``(H, W, 3)``
-    array) to the 8-bit limited-range NV12 planes libaji compares."""
+    """Convert an RGB frame to the 8-bit limited-range NV12 planes libaji compares.
+
+    Takes a ``(3, H, W)`` tensor in ``[0, 1]``, or an ``(H, W, 3)`` array: float
+    in ``[0, 1]``, or uint8/uint16 code values."""
     if isinstance(rgb, Tensor):
         arr = rgb.detach().float().cpu().permute(1, 2, 0).numpy()
+        full = 1.0
     else:
-        arr = np.asarray(rgb, dtype=np.float32)
-    arr = np.clip(arr.astype(np.float64), 0.0, 1.0)
-    h, w = arr.shape[:2]
+        arr = np.asarray(rgb)
+        full = (
+            float(np.iinfo(arr.dtype).max)
+            if np.issubdtype(arr.dtype, np.integer)
+            else 1.0
+        )
+    arr = arr[..., :3]
+    if full == 1.0:
+        arr = np.clip(arr, 0.0, 1.0)
+    src = np.ascontiguousarray(arr, dtype=np.float32)
+    h, w = src.shape[:2]
     kr, kb = _YUV_COEFFS["601" if (w < 1280 and h <= 576) else "709"]
     kg = 1.0 - kr - kb
-    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
-    yl = kr * r + kg * g + kb * b
-    cb = (b - yl) / (2.0 * (1.0 - kb))
-    cr = (r - yl) / (2.0 * (1.0 - kr))
-    y8 = np.rint(16.0 + 219.0 * yl).astype(np.int32)
+    k = 1.0 / full
+    # rows give Y' (with its +16 offset), 224*Cb and 224*Cr from RGB values
+    m = np.array(
+        [
+            [219.0 * kr * k, 219.0 * kg * k, 219.0 * kb * k, 16.0],
+            [
+                -112.0 * kr / (1.0 - kb) * k,
+                -112.0 * kg / (1.0 - kb) * k,
+                112.0 * k,
+                0.0,
+            ],
+            [
+                112.0 * k,
+                -112.0 * kg / (1.0 - kr) * k,
+                -112.0 * kb / (1.0 - kr) * k,
+                0.0,
+            ],
+        ],
+        dtype=np.float32,
+    )
+    y8 = np.rint(cv2.transform(src, m[:1])).astype(np.uint8)  # (H, W)
+    chroma = cv2.transform(src, m[1:])  # (H, W, 2) float32
     # 4:2:0 chroma: mean of each 2x2 block (edge blocks over their own pixels)
     h2, w2 = (h + 1) // 2, (w + 1) // 2
-    pad = ((0, h2 * 2 - h), (0, w2 * 2 - w))
-    cnt = np.pad(np.ones((h, w)), pad).reshape(h2, 2, w2, 2).sum(axis=(1, 3))
+    if h % 2 or w % 2:
+        pad = ((0, h2 * 2 - h), (0, w2 * 2 - w))
+        chroma = np.pad(chroma, (*pad, (0, 0)))
+        cnt = np.pad(np.ones((h, w), np.float32), pad)
+        cnt = (cnt[0::2, 0::2] + cnt[0::2, 1::2]) + (cnt[1::2, 0::2] + cnt[1::2, 1::2])
+        cnt = cnt[..., None]
+    else:
+        cnt = np.float32(4.0)
+    sub = (chroma[0::2, 0::2] + chroma[0::2, 1::2]) + (
+        chroma[1::2, 0::2] + chroma[1::2, 1::2]
+    )
+    sub /= cnt
+    c8 = np.rint(sub + 128.0).astype(np.uint8)
+    yp = _pad_to_tiles(y8)
+    return HeldFrame(
+        height=h,
+        width=w,
+        y=yp,
+        c=_pad_to_tiles(c8),
+        y_tiles=_tile_sum(yp),
+    )
 
-    def _sub(p: np.ndarray) -> np.ndarray:
-        return np.pad(p, pad).reshape(h2, 2, w2, 2).sum(axis=(1, 3)) / cnt
 
-    c8 = np.stack(
-        [
-            np.rint(128.0 + 224.0 * _sub(cb)),
-            np.rint(128.0 + 224.0 * _sub(cr)),
-        ],
-        axis=-1,
-    ).astype(np.int32)
-    return HeldFrame(y=y8, c=c8)
+@functools.lru_cache(maxsize=64)
+def _diff_layout(
+    h: int, w: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """For an ``h x w`` frame: the float32 ``1/pixels`` of each luma tile and each
+    chroma tile, the 4x4 region of each luma tile, and each region's pixel count
+    (``aji_frame_diff_tile_inv`` and ``aji_frame_diff_regions``)."""
 
+    def _inv(hh: int, ww: int) -> np.ndarray:
+        ty, tx = (hh + 7) // 8, (ww + 7) // 8
+        ny = np.minimum(8, hh - np.arange(ty) * 8)
+        nx = np.minimum(8, ww - np.arange(tx) * 8)
+        return np.float32(1.0) / (ny[:, None] * nx[None, :]).astype(np.float32)
 
-def _tile_sums(d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Per-8x8-tile sums of ``d`` (``(H, W)`` or ``(H, W, C)``) and pixel counts."""
-    h, w = d.shape[:2]
     ty, tx = (h + 7) // 8, (w + 7) // 8
-    pad = [(0, ty * 8 - h), (0, tx * 8 - w)] + [(0, 0)] * (d.ndim - 2)
-    dp = np.pad(d, pad)
-    sums = dp.reshape(ty, 8, tx, 8, *d.shape[2:]).sum(axis=(1, 3))
-    ny = np.minimum(8, h - np.arange(ty) * 8)
-    nx = np.minimum(8, w - np.arange(tx) * 8)
-    return sums, (ny[:, None] * nx[None, :])
+    region = ((np.arange(ty) * 4) // ty)[:, None] * 4 + ((np.arange(tx) * 4) // tx)[
+        None, :
+    ]
+
+    def _spans(tiles: int, dim: int) -> list[int]:
+        out = []
+        for i in range(4):
+            lo = (i * tiles + 3) // 4
+            hi = ((i + 1) * tiles + 3) // 4
+            out.append(min(hi * 8, dim) - lo * 8 if hi > lo else 0)
+        return out
+
+    sx, sy = _spans(tx, w), _spans(ty, h)
+    npx = np.array([sy[iy] * sx[ix] for iy in range(4) for ix in range(4)], np.int64)
+    return _inv(h, w), _inv((h + 1) // 2, (w + 1) // 2)[..., None], region.ravel(), npx
 
 
 def _held_diff_255(a: HeldFrame | Tensor, b: HeldFrame | Tensor) -> tuple[float, float]:
@@ -118,44 +195,19 @@ def _held_diff_255(a: HeldFrame | Tensor, b: HeldFrame | Tensor) -> tuple[float,
         a = held_frame_from_rgb(a)
     if isinstance(b, Tensor):
         b = held_frame_from_rgb(b)
-    dy = b.y - a.y
-    dc = b.c - a.c
+    inv_y, inv_c, region, npx = _diff_layout(a.height, a.width)
+    d_y = (_tile_sum(cv2.absdiff(a.y, b.y)).astype(np.float32) * inv_y).max()
+    d_c = (_tile_sum(cv2.absdiff(a.c, b.c)).astype(np.float32) * inv_c).max()
 
-    m = np.float32(0.0)
-    for plane in (np.abs(dy), np.abs(dc)):
-        sums, n = _tile_sums(plane)
-        inv = np.float32(1.0) / n.astype(np.float32)
-        if plane.ndim == 3:
-            inv = inv[..., None]
-        means = sums.astype(np.float32) * inv
-        m = max(m, np.float32(means.max()))
-
-    # 4x4 luma region grid: region rx holds the tiles tx with tx * 4 // tiles_x == rx
-    h, w = dy.shape
-    ssum, _ = _tile_sums(dy)
-    ty, tx = ssum.shape
-    ry = (np.arange(ty) * 4) // ty
-    rx = (np.arange(tx) * 4) // tx
-    region = np.zeros((4, 4), dtype=np.int64)
-    np.add.at(region, (ry[:, None], rx[None, :]), ssum.astype(np.int64))
-
-    def _spans(tiles: int, dim: int) -> list[int]:
-        out = []
-        for i in range(4):
-            lo = (i * tiles + 3) // 4
-            hi = ((i + 1) * tiles + 3) // 4
-            end = min(hi * 8, dim)
-            out.append(end - lo * 8 if hi > lo else 0)
-        return out
-
-    sx, sy = _spans(tx, w), _spans(ty, h)
-    fade = 0.0
-    for iy in range(4):
-        for ix in range(4):
-            npx = sx[ix] * sy[iy]
-            if npx > 0:
-                fade = max(fade, abs(float(np.float32(region[iy, ix] / npx))))
-    return float(m), fade
+    signed = np.bincount(
+        region,
+        weights=(b.y_tiles - a.y_tiles).ravel().astype(np.float64),
+        minlength=16,
+    )
+    means = [
+        abs(float(np.float32(signed[i] / npx[i]))) for i in range(16) if npx[i] > 0
+    ]
+    return float(max(d_y, d_c)), max(means, default=0.0)
 
 
 def compute_held_skip_mask(
@@ -250,8 +302,7 @@ def compute_held_skip_mask(
 
 
 def _load_full_lq_frame(path: str) -> HeldFrame:
-    img = img2rgb(vipsimfrompath(path).numpy())
-    return held_frame_from_rgb(img2tensor(img, from_bgr=False, float32=True))
+    return held_frame_from_rgb(img2rgb(vipsimfrompath(path).numpy()))
 
 
 def compute_held_trace_for_paths(
