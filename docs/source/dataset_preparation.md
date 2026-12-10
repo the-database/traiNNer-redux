@@ -89,7 +89,7 @@ To check the training dataset of a config, with the config's folders, `scale`, `
 python scripts/data_preparation/check_dataset.py -opt options/train/SPAN/4x_mydata.yml
 ```
 
-It reads the `datasets: train:` section of paired image datasets and of HR-only image datasets. It doesn't read zip archives (check the folders before you zip them), `meta_info` files or lmdb datasets. A manifest is checked with `--manifest FILE.tsv --scale N`, or through `-opt`.
+It reads the `datasets: train:` section of paired image datasets and of HR-only image datasets. `RealESRGANPairedDataset` also runs an on-the-fly dataset on its HR folders, so for it the check also lists HR images smaller than `gt_size` plus 32 pixels, which that half pads with black, and sidecar files and files with the same name apart from the extension in the HR folders: pairing leaves those out, but the on-the-fly half reads every file. It doesn't read zip archives (check the folders before you zip them), `meta_info` files or lmdb datasets. A manifest is checked with `--manifest FILE.tsv --scale N`, or through `-opt`.
 
 ## Zip archives, `.v` files and manifests
 

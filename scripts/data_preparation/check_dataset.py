@@ -27,6 +27,12 @@ color. Notes, which training handles but you may not
 expect: images with an alpha channel (training drops it) and grayscale images
 (training converts them to RGB).
 
+With -opt, a RealESRGANPairedDataset is checked as a paired dataset, and its HR
+folders also the way its on-the-fly half reads them: HR images smaller than
+``gt_size + 32`` (the half pads them with black), and sidecar files or files with
+the same name apart from the extension, which pairing leaves out but the
+on-the-fly half reads, since it lists every file in ``dataroot_gt``.
+
 Exit status: 0 when no problems were found, 1 when there were problems (or the
 check stopped early), 2 when the command line or config can't be used.
 
@@ -51,6 +57,7 @@ from _common import (
     Report,
     add_workers_argument,
     case_duplicates,
+    is_sidecar,
     list_folder,
     pair_names,
     parse_size,
@@ -67,10 +74,17 @@ HR_ONLY_TYPES = ("realesrgandataset", "singlegtdataset")
 # pads smaller images (traiNNer/data/realesrgan_dataset.py).
 OTF_TYPE = "realesrgandataset"
 OTF_MARGIN = 32
+# Builds a paired dataset and an on-the-fly dataset on the same dataroot_gt
+# (traiNNer/data/realesrgan_paired_dataset.py).
+PAIRED_OTF_TYPE = "realesrganpaireddataset"
 
 UNREADABLE = "Files that can't be read as images"
 SAME_NAME = "Files with the same name apart from the extension or letter case"
 BROKEN = "Hidden files (names starting with a dot) and broken links: the trainer's folder scan stops with an error on them"
+OTF_EXTRA = (
+    "Files in the HR folder that pairing leaves out but the on-the-fly half of "
+    "RealESRGANPairedDataset reads (it lists every file in dataroot_gt)"
+)
 RATIO = "Pairs where the HR image isn't exactly scale times the LR image (training stops on them)"
 GRAY_COLOR = "Pairs where one image is grayscale and the other is color"
 ALPHA = "Images with an alpha channel (training drops the alpha channel)"
@@ -94,6 +108,9 @@ class Dataset:
     gt_size: tuple[int, int] | None = None
     # HR images must be this many pixels larger than the HR patch
     margin: int = 0
+    # an on-the-fly dataset also reads every file in the HR folders of a paired
+    # dataset (RealESRGANPairedDataset)
+    otf_reads_hr: bool = False
 
 
 def inspect(path: str) -> tuple[int, int, int]:
@@ -159,7 +176,8 @@ def from_config(path: Path) -> Dataset:
         filename_tmpl=train.get("filename_tmpl", "{}"),
         lq_size=size_option(train.get("lq_size"), "lq_size"),
         gt_size=size_option(train.get("gt_size"), "gt_size"),
-        margin=OTF_MARGIN if kind == OTF_TYPE else 0,
+        margin=OTF_MARGIN if kind in (OTF_TYPE, PAIRED_OTF_TYPE) else 0,
+        otf_reads_hr=kind == PAIRED_OTF_TYPE,
     )
     if not isinstance(ds.scale, int) or ds.scale < 1:
         raise UsageError(f"{path} has no valid top-level scale.")
@@ -170,6 +188,11 @@ def from_config(path: Path) -> Dataset:
         )
     if ds.manifest is None and not ds.hr:
         raise UsageError("The training dataset sets no dataroot_gt or manifest.")
+    if kind == PAIRED_OTF_TYPE and ds.manifest is not None:
+        raise UsageError(
+            f"The {train.get('type')} dataset needs dataroot_gt: its on-the-fly "
+            "half lists dataroot_gt and doesn't read a manifest."
+        )
     if kind in PAIRED_TYPES and ds.manifest is None and not ds.lr:
         raise UsageError(f"The {train.get('type')} dataset sets no dataroot_lq.")
     if ds.lq_size and ds.gt_size:
@@ -345,6 +368,16 @@ def collect_pairs(
             )
         check_names(lr, pairing.lr_used, pairing.lr_shadowed, report)
         check_names(hr, pairing.hr_used, pairing.hr_shadowed, report)
+        if ds.otf_reads_hr:
+            # the on-the-fly half has no sidecar filter or same-stem rule
+            for name in [n for n in hr.names if is_sidecar(n)]:
+                report.add(OTF_EXTRA, f"{hr.path(name)} (a sidecar file)")
+            for name, kept in pairing.hr_shadowed:
+                report.add(
+                    OTF_EXTRA,
+                    f"{hr.path(name)} (same name as {hr.path(kept).name} apart "
+                    "from the extension)",
+                )
         lr_stems = {stem_of(n).casefold(): n for n in lr.names}
         hr_stems = {stem_of(n).casefold(): n for n in hr.names}
         if templated and pairing.hr_only and not pairing.pairs:
@@ -532,9 +565,9 @@ def main() -> int:
     if gt_patch and ds.margin:
         need = (gt_patch[0] + ds.margin, gt_patch[1] + ds.margin)
         small = (
-            f"Images smaller than {need[0]}x{need[1]}, the HR patch plus "
-            f"{ds.margin} pixels that the on-the-fly dataset crops before degrading "
-            "(training pads them with black)"
+            f"{'HR images' if ds.otf_reads_hr else 'Images'} smaller than "
+            f"{need[0]}x{need[1]}, the HR patch plus {ds.margin} pixels that the "
+            "on-the-fly dataset crops before degrading (training pads them with black)"
         )
     elif gt_patch:
         need = gt_patch
@@ -542,7 +575,9 @@ def main() -> int:
             f"Images smaller than the {gt_patch[0]}x{gt_patch[1]} HR patch "
             "(training pads them with black)"
         )
-    for path in singles:
+    # the on-the-fly half of RealESRGANPairedDataset crops the HR images too
+    sized = singles + ([hr for _, hr in pairs] if ds.otf_reads_hr else [])
+    for path in sized:
         if gt_patch and path in info:
             w, h, _ = info[path]
             if w < need[0] or h < need[1]:

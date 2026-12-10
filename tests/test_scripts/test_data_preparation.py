@@ -523,6 +523,67 @@ def test_check_dataset_on_the_fly_needs_32_more_pixels(
     assert f"(training pads them with black): {flagged}" in result.stdout
 
 
+def test_check_dataset_realesrgan_paired_checks_the_on_the_fly_half(
+    tmp_path: Path,
+) -> None:
+    # RealESRGANPairedDataset also builds a RealESRGANDataset on dataroot_gt,
+    # which crops gt_size + 32 and lists every file without the pairing rules
+    hr, lr = tmp_path / "hr", tmp_path / "lr"
+    write_image(hr / "a.png", 64, 64)
+    write_image(lr / "a.png", 32, 32)
+    write_image(hr / "b.png", 40, 40)
+    write_image(lr / "b.png", 20, 20)
+    write_image(hr / "b.jpg", 40, 40)
+    (hr / "readme.txt").write_text("hi", encoding="utf-8")
+    config = tmp_path / "train.yml"
+    config.write_text(
+        textwrap.dedent(
+            f"""
+            name: test
+            scale: 2
+            datasets:
+              train:
+                type: RealESRGANPairedDataset
+                dataroot_gt: {hr.as_posix()}
+                dataroot_lq: {lr.as_posix()}
+                gt_size: 32
+            """
+        ),
+        encoding="utf-8",
+    )
+    result = run(CHECK, "-opt", config)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Checked 2 pairs" in result.stdout
+    assert (
+        "HR images smaller than 64x64, the HR patch plus 32 pixels that the "
+        "on-the-fly dataset crops before degrading (training pads them with "
+        "black): 1" in result.stdout
+    )
+    assert f"{hr / 'b.png'} is 40x40" in result.stdout
+    assert "the on-the-fly half of RealESRGANPairedDataset reads" in result.stdout
+    assert f"{hr / 'readme.txt'} (a sidecar file)" in result.stdout
+    assert f"{hr / 'b.jpg'} (same name as b.png" in result.stdout
+
+    # its on-the-fly half doesn't read a manifest
+    config.write_text(
+        textwrap.dedent(
+            f"""
+            name: test
+            scale: 2
+            datasets:
+              train:
+                type: RealESRGANPairedDataset
+                manifest: {(tmp_path / "m.tsv").as_posix()}
+                gt_size: 32
+            """
+        ),
+        encoding="utf-8",
+    )
+    result = run(CHECK, "-opt", config)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "needs dataroot_gt" in result.stderr
+
+
 def test_check_dataset_config_expands_home(tmp_path: Path) -> None:
     # the trainer expands ~ in dataroot_gt and dataroot_lq
     paired(tmp_path, ["a.png"])
