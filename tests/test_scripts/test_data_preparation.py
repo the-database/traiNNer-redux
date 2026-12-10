@@ -84,6 +84,21 @@ def test_common_copies_agree_with_the_trainer(common: Any, tmp_path: Path) -> No
             common.vipsimfrompath(str(tmp_path / name)).numpy(),
             vipsimfrompath(str(tmp_path / name)).numpy(),
         )
+    # images the loader converts to sRGB: gray with alpha, and a float TIFF
+    write_image(tmp_path / "gray_alpha.png", 8, 6, channels=2)
+    floats = np.random.default_rng(0).random((6, 8, 3)).astype(np.float32)
+    img: Any = pyvips.Image.new_from_array(floats)
+    img.copy(interpretation="scrgb").write_to_file(str(tmp_path / "float.tif"))
+    for name, before, after in (
+        ("gray_alpha.png", ("uchar", 2), ("uchar", 4)),
+        ("float.tif", ("float", 3), ("uchar", 3)),
+    ):
+        path = str(tmp_path / name)
+        source: Any = pyvips.Image.new_from_file(path)
+        assert (source.format, source.bands) == before
+        ours: Any = common.vipsimfrompath(path)
+        assert (ours.format, ours.bands) == after
+        np.testing.assert_array_equal(ours.numpy(), vipsimfrompath(path).numpy())
 
 
 def test_list_folder_matches_the_trainer(common: Any, tmp_path: Path) -> None:
