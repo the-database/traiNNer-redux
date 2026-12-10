@@ -132,13 +132,17 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
         "the file name of the new config.",
     )
 
-    if is_train:
-        # Training only: train.py resumes, retest.py uses --watch/--start-iter.
-        parser.add_argument("--auto_resume", action="store_true")
-        parser.add_argument("--resume", type=int, default=0)
-        parser.add_argument("--watch", action="store_true")
-        parser.add_argument("--start-iter", type=int, default=0)
+    # Training only: train.py resumes, retest.py uses --watch/--start-iter.
+    # test.py and convert_to_onnx.py still accept them, so commands copied from
+    # a training command keep working, but hide them from --help and warn that
+    # they're ignored (see ignored_train_only_flags).
+    train_only_help = None if is_train else argparse.SUPPRESS
+    parser.add_argument("--auto_resume", action="store_true", help=train_only_help)
+    parser.add_argument("--resume", type=int, default=0, help=train_only_help)
+    parser.add_argument("--watch", action="store_true", help=train_only_help)
+    parser.add_argument("--start-iter", type=int, default=0, help=train_only_help)
 
+    if is_train:
         group = parser.add_argument_group("create a new training config")
         group.add_argument(
             "--new",
@@ -166,12 +170,26 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
             help="With --new, use the template with on-the-fly degradations, "
             "which only needs HR images, instead of a paired HR/LR dataset.",
         )
-    else:
-        # test.py and convert_to_onnx.py don't take the training flags, but
-        # parse_options still reads them, so keep their defaults.
-        parser.set_defaults(auto_resume=False, resume=0, watch=False, start_iter=0)
 
     return parser
+
+
+TRAIN_ONLY_FLAGS = {
+    "auto_resume": "--auto_resume",
+    "resume": "--resume",
+    "watch": "--watch",
+    "start_iter": "--start-iter",
+}
+
+
+def ignored_train_only_flags(args: argparse.Namespace) -> list[str]:
+    """The training-only flags given to test.py or convert_to_onnx.py."""
+    defaults = {"auto_resume": False, "resume": 0, "watch": False, "start_iter": 0}
+    return [
+        flag
+        for key, flag in TRAIN_ONLY_FLAGS.items()
+        if getattr(args, key) != defaults[key]
+    ]
 
 
 def parse_options(
@@ -181,6 +199,15 @@ def parse_options(
     args = parser.parse_args()
     if args.opt is None:
         parser.error("the following arguments are required: -opt")
+    if not is_train:
+        ignored = ignored_train_only_flags(args)
+        if ignored:
+            print(
+                f"Warning: ignoring {', '.join(ignored)}: only train.py and "
+                "retest.py use these options.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     # parse yml to dict
     assert_not_using_template(args.opt)

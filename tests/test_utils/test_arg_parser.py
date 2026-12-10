@@ -1,5 +1,9 @@
+import importlib.util
+import os
+from pathlib import Path
+
 import pytest
-from traiNNer.utils.options import build_arg_parser
+from traiNNer.utils.options import build_arg_parser, ignored_train_only_flags
 
 TRAIN_ONLY_FLAGS = ("--auto_resume", "--resume", "--watch", "--start-iter")
 
@@ -30,3 +34,35 @@ def test_train_parser_parses_train_only_flags() -> None:
     assert args.auto_resume
     assert args.watch
     assert args.start_iter == 5000
+
+
+def test_test_parser_accepts_and_reports_train_only_flags() -> None:
+    # Commands copied from a training command keep working; parse_options warns
+    # that these flags are ignored.
+    args = build_arg_parser(is_train=False).parse_args(
+        ["-opt", "x.yml", "--auto_resume", "--resume", "3", "--watch"]
+    )
+    assert ignored_train_only_flags(args) == ["--auto_resume", "--resume", "--watch"]
+
+
+def test_no_warning_without_train_only_flags() -> None:
+    args = build_arg_parser(is_train=False).parse_args(["-opt", "x.yml"])
+    assert ignored_train_only_flags(args) == []
+
+
+def test_generate_charts_paths_do_not_depend_on_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("pandas")
+    repo = Path(__file__).resolve().parents[2]
+    monkeypatch.chdir(tmp_path)
+    spec = importlib.util.spec_from_file_location(
+        "generate_charts", repo / "scripts" / "benchmarking" / "generate_charts.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert os.path.samefile(
+        module.RESOURCES_DIR, repo / "docs" / "source" / "resources"
+    )
