@@ -15,6 +15,7 @@ import torch
 import yaml
 
 from traiNNer.utils.dist_util import get_dist_info, init_dist, master_only
+from traiNNer.utils.dry_run import MIN_TIMED_SECONDS
 from traiNNer.utils.redux_options import DatasetOptions, ReduxOptions
 
 
@@ -170,10 +171,12 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
             const=DRY_RUN_UPDATES,
             type=positive_int,
             metavar="UPDATES",
-            help="Build everything a training run builds, time UPDATES training "
-            f"updates (default {DRY_RUN_UPDATES}) after a warmup, print the speed, "
-            "the data wait and the peak VRAM, then exit. Nothing is written to "
-            "experiments or tb_logger, and validation isn't run.",
+            help="Build everything a training run builds, time at least UPDATES "
+            f"training updates (default {DRY_RUN_UPDATES}) and at least "
+            f"{MIN_TIMED_SECONDS:g} seconds of "
+            "them after a warmup, print the speed, the data wait and the peak VRAM, "
+            "then exit. Nothing is written to experiments or tb_logger, and "
+            "validation isn't run.",
         )
 
     return parser

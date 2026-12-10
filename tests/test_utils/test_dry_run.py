@@ -29,6 +29,13 @@ ROOT = osp.abspath(osp.join(__file__, osp.pardir, osp.pardir, osp.pardir))
 NAME = "dry_run_test"
 
 
+@pytest.fixture(autouse=True)
+def no_min_duration(monkeypatch: MonkeyPatch) -> None:
+    """Time only the given number of updates, without the 5 s minimum, except in
+    the test of that minimum."""
+    monkeypatch.setattr(dry_run, "MIN_TIMED_SECONDS", 0.0)
+
+
 @pytest.fixture
 def caplog(
     caplog: pytest.LogCaptureFixture, monkeypatch: MonkeyPatch
@@ -406,3 +413,21 @@ def test_nonfinite_losses_stop_the_dry_run() -> None:
     model.nonfinite = True
     with pytest.raises(RuntimeError, match="NaN/Inf"):
         _run(model)
+
+
+def test_timing_lasts_a_minimum_duration(monkeypatch: MonkeyPatch) -> None:
+    """3 updates are asked for, but each takes 1 s on a fake clock, so the timing
+    goes on until 5 s have passed."""
+    clock = [0.0]
+    model = _FakeModel()
+    optimize = model.optimize_parameters
+
+    def slow_optimize(update: int, micro: int, apply: bool) -> None:
+        optimize(update, micro, apply)
+        clock[0] += 0.5  # 2 microbatches per update
+
+    monkeypatch.setattr(model, "optimize_parameters", slow_optimize)
+    monkeypatch.setattr(dry_run.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(dry_run, "MIN_TIMED_SECONDS", 5.0)
+    result = _run(model)
+    assert (result.updates, result.measured_s) == (5, 5.0)

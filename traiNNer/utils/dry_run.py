@@ -28,6 +28,10 @@ MIN_WARMUP_UPDATES = 10
 # updates.
 MAX_WARMUP_UPDATES = 300
 
+# Timed updates last at least this long: a few dozen updates of a small model
+# take about a second, and the speed of such a short window varies a lot.
+MIN_TIMED_SECONDS = 5.0
+
 GB = 1024**3
 
 
@@ -94,8 +98,9 @@ def run_dry_run(
     total_iter: int,
     logger: Logger,
 ) -> DryRunResult:
-    """Run the warmup, then time ``updates`` optimizer updates, rounded up to
-    whole penalty intervals when the GAN penalty is on.
+    """Run the warmup, then time at least ``updates`` optimizer updates and at
+    least MIN_TIMED_SECONDS of them, in whole penalty intervals when the GAN
+    penalty is on.
 
     Exits with status 1 after logging a message if the GPU runs out of memory.
     """
@@ -125,9 +130,11 @@ def run_dry_run(
         model.update_learning_rate(update, warmup_iter=warmup_iter)
 
     logger.info(
-        "Dry run: warming up for at least %d updates, then timing %d updates.",
+        "Dry run: warming up for at least %d updates, then timing at least %d "
+        "updates and at least %g s of them.",
         MIN_WARMUP_UPDATES,
         updates,
+        MIN_TIMED_SECONDS,
     )
     try:
         start = time.perf_counter()
@@ -150,9 +157,14 @@ def run_dry_run(
         data_wait.take()
         # whole penalty intervals, so the timed updates have their share of it
         step = interval or 1
-        timed = -(-updates // step) * step
-        for _ in range(timed):
+        timed = 0
+        while (
+            timed < updates
+            or timed % step
+            or time.perf_counter() - measure_start < MIN_TIMED_SECONDS
+        ):
             run_update()
+            timed += 1
         _sync(model.device)
         measured_s = time.perf_counter() - measure_start
         # outside the timing, as at a training log line: reads the losses back,

@@ -81,13 +81,13 @@ venv\Scripts\activate
 python train.py --dry-run -opt ./options/train/SPAN/2x_my_model.yml
 ```
 
-This builds the datasets, model, losses and optimizers as a real run does, runs at least 10 warmup updates, then times 50 updates and prints:
+This builds the datasets, model, losses and optimizers as a real run does, runs at least 10 warmup updates, then times at least 50 updates, and keeps going until the timed updates have taken at least 5 seconds, so the speed of a small, fast model isn't read from a window of about a second. Then it prints:
 - the speed in updates per second and samples per second;
 - the share of the timed updates spent waiting for the data loader;
 - the peak VRAM, measured the same way as `peak VRAM` in the training log;
 - how long `total_iter` updates would take at that speed, without saves and validation.
 
-The warmup covers the data loader's startup, `use_compile`, and CUDA graph recording. With `use_cuda_graph: auto`, the warmup lasts until the CUDA graph trial has decided whether to keep the graph. With a GAN loss that has R1/R2 penalties, which run once every `reg_interval` updates (16 by default), the warmup also lasts until the penalty update has run, and with a CUDA graph until its graph is recorded (update 64 by default). The timed updates are then rounded up to whole intervals, so they include the penalty's share. To time a different number of updates, give it after the flag, such as `--dry-run 200`. If the config doesn't fit, the dry run says so, with the peak VRAM it reached, and exits with an error.
+The warmup covers the data loader's startup, `use_compile`, and CUDA graph recording. With `use_cuda_graph: auto`, the warmup lasts until the CUDA graph trial has decided whether to keep the graph. With a GAN loss that has R1/R2 penalties, which run once every `reg_interval` updates (16 by default), the warmup also lasts until the penalty update has run, and with a CUDA graph until its graph is recorded (update 64 by default). The timed updates are then rounded up to whole intervals, so they include the penalty's share. To time more updates, give the number after the flag, such as `--dry-run 1000`. If the config doesn't fit, the dry run says so, with the peak VRAM it reached, and exits with an error.
 
 A dry run writes nothing to `experiments` or `tb_logger`, and no log file: no folder is created there, and an existing experiment with the same name isn't touched. Debug options that save images, such as `high_order_degradations_debug`, `moa_debug` and the `debug` option of the line distiller loss, still save them to the `debug` folder. It always starts from scratch, so `--auto_resume` and `resume_state` are ignored. Validation datasets are built, but validation isn't run, so the memory and time it takes aren't included. It measures a single GPU: it refuses to run under `torchrun`, or with a `num_gpu` above 1.
 
