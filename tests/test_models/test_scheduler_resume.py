@@ -10,7 +10,6 @@ import pytest
 import torch
 import yaml
 from pytest import LogCaptureFixture, MonkeyPatch
-from torch.optim.lr_scheduler import ReduceLROnPlateau
 from traiNNer.models.sr_model import SRModel
 from traiNNer.utils.config import Config
 from traiNNer.utils.logger import get_root_logger
@@ -332,37 +331,3 @@ def test_restart_scheduler_still_skips_the_saved_scheduler(
     assert f"Restarted scheduler(s) at iter {SAVE_ITER}" in caplog.text
     assert "milestones changed" not in caplog.text
 
-
-def test_changed_plateau_settings_keep_the_lr(
-    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
-) -> None:
-    """ReduceLROnPlateau's lr depends on the metrics it was given, so a resume
-    keeps the saved lr and progress, and uses the new settings from then on."""
-    old = {"type": "ReduceLROnPlateau", "factor": 0.5, "patience": 0}
-    first = _model(tmp_path, monkeypatch, "first", dict(old))
-    plateau = first.schedulers[0]
-    assert isinstance(plateau, ReduceLROnPlateau)
-    for metric in (1.0, 2.0, 3.0):  # two reductions
-        plateau.step(metric)
-    first.save_training_state(1, SAVE_ITER)
-    state = torch.load(
-        Path(first.opt.path.training_states or "") / f"{SAVE_ITER}.state",
-        map_location="cpu",
-        weights_only=False,
-    )
-
-    resumed = _model(tmp_path, monkeypatch, "resumed", {**old, "factor": 0.1})
-    resumed.resume_training(state)
-    plateau = resumed.schedulers[0]
-    assert isinstance(plateau, ReduceLROnPlateau)
-    assert _lr(resumed) == LR * 0.25
-    assert plateau.factor == 0.1
-    assert plateau.best == 1.0
-    assert "ReduceLROnPlateau setting factor changed from 0.5 to 0.1." in caplog.text
-    assert (
-        "ReduceLROnPlateau learning rate depends on past validation results, so it "
-        f"stays at {LR * 0.25:.6g}. The new settings apply from iter {SAVE_ITER + 1} on."
-        in caplog.text
-    )
-    plateau.step(4.0)
-    assert _lr(resumed) == pytest.approx(LR * 0.025)

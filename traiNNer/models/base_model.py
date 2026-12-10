@@ -22,7 +22,7 @@ from spandrel.architectures.ESRGAN import ESRGAN
 from torch import Tensor, nn
 from torch.amp.grad_scaler import GradScaler
 from torch.nn.parallel import DataParallel, DistributedDataParallel
-from torch.optim.lr_scheduler import LambdaLR, LRScheduler, ReduceLROnPlateau
+from torch.optim.lr_scheduler import LambdaLR, LRScheduler
 from torch.optim.optimizer import Optimizer, ParamsT
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard.writer import SummaryWriter
@@ -113,10 +113,6 @@ _SCHEDULER_PROGRESS_KEYS = frozenset(
         # CosineAnnealingWarmRestarts
         "T_cur",
         "T_i",
-        # ReduceLROnPlateau
-        "best",
-        "num_bad_epochs",
-        "cooldown_counter",
     }
 )
 
@@ -1178,22 +1174,6 @@ class BaseModel:
                 name,
                 current_iter,
             )
-
-        if isinstance(scheduler, ReduceLROnPlateau):
-            scheduler.load_state_dict(
-                {
-                    **saved,
-                    **{k: v for k, v in config_settings.items() if k in saved_settings},
-                }
-            )
-            logger.info(
-                "%s learning rate depends on past validation results, so it stays "
-                "at %s. The new settings apply from iter %d on.",
-                name,
-                _format_lrs(saved_lrs),
-                current_iter + 1,
-            )
-            return
 
         # Start from the state the scheduler was created in, then step it the way
         # update_learning_rate does, warmup included.

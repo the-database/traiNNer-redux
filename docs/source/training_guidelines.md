@@ -113,7 +113,7 @@ A numbered checkpoint records the last completed window and the per-rank sampler
 
 Older states resume at the start of their saved epoch. With a fixed manual seed, new sessions restart their augmentation RNG streams. The saved sampler position restores image order, while exact continuation of stochastic crops, flips and degradations would also require their RNG state.
 
-On resume, schedulers keep the settings from the current config (milestones, `T_max`, periods, the optimizer `lr`, and so on) and restore only their progress. When a setting differs from the saved state, the log names each change and the learning rate at the resumed iteration, which is recomputed by stepping the configured schedule (warmup included) up to that iteration. Moving a milestone before the resumed iteration applies its decay right away; moving it after undoes the decay. ReduceLROnPlateau keeps its saved learning rate, since that depends on past validation results, and uses the new settings from then on.
+On resume, schedulers keep the settings from the current config (milestones, `T_max`, periods, the optimizer `lr`, and so on) and restore only their progress. When a setting differs from the saved state, the log names each change and the learning rate at the resumed iteration, which is recomputed by stepping the configured schedule (warmup included) up to that iteration. Moving a milestone before the resumed iteration applies its decay right away; moving it after undoes the decay.
 
 ### Training speed across image SR architectures
 
