@@ -2,7 +2,9 @@
 fits in VRAM and how long the full run would take.
 
 The training loop in traiNNer/training.py builds everything as for a real run,
-then hands its batches to run_dry_run instead of training. It writes nothing.
+then hands its batches to run_dry_run instead of training. It writes nothing to
+experiments or tb_logger, and no log file. Debug options that save images still
+save them to the debug folder.
 """
 
 import datetime as dt
