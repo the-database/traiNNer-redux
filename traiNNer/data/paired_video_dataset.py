@@ -1,13 +1,20 @@
 # https://github.com/Demetter/TSCUNet_Trainer/blob/main/Train_TSCUNet.py
+import hashlib
 import os
 import posixpath
 import random
 
+import numpy as np
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.data_util import select_wrapper_prefixes, strip_wrapper
-from traiNNer.data.stateful_video_sampler import StreamSpec
+from traiNNer.data.stateful_video_sampler import (
+    StreamSpec,
+    _held_diff_255,
+    held_frame_from_rgb,
+    load_or_compute_held_trace,
+)
 from traiNNer.data.transforms import (
     augment_np,
     augment_np_pair,
@@ -15,6 +22,7 @@ from traiNNer.data.transforms import (
     patch_wh,
     single_crop_vips,
 )
+from traiNNer.data.video_degradations import DVDDegrader, sample_dvd_params
 from traiNNer.utils.file_client import FileClient
 from traiNNer.utils.img_util import img2rgb, img2tensor, vipsimfrompath
 from traiNNer.utils.logger import get_root_logger
@@ -55,6 +63,14 @@ def _video_pair_score(
 class PairedVideoDataset(BaseDataset):
     def __init__(self, opt: DatasetOptions) -> None:
         super().__init__(opt)
+
+        self.otf_dvd = opt.recurrent_lq_degradation == "dvd"
+        self._dvd: DVDDegrader | None = None
+        self._scene_sizes: dict[str, tuple[int, int]] = {}
+        self._hold_anchors: dict[str, list[int]] = {}
+        if self.otf_dvd:
+            self._init_hr_only(opt)
+            return
 
         assert opt.dataroot_lq is not None
         assert opt.dataroot_gt is not None
@@ -200,8 +216,242 @@ class PairedVideoDataset(BaseDataset):
                 total_scenes,
             )
 
+    def _init_hr_only(self, opt: DatasetOptions) -> None:
+        """Scenes from HR frames alone; LR is synthesized per stream."""
+        if opt.phase != "train":
+            raise ValueError(
+                "recurrent_lq_degradation: dvd is for training datasets; "
+                "validate on real LR."
+            )
+        roots = opt.dataroot_gt
+        if isinstance(roots, str):
+            roots = [roots]
+        assert roots, f"dataroot_gt must be defined for dataset {opt.name}"
+        if opt.use_rot:
+            get_root_logger().warning(
+                "use_rot is ignored with recurrent_lq_degradation: dvd: DVD "
+                "artefacts are axis- and line-order-specific."
+            )
+        self.dataroot_gt = roots
+        self.dataroot_lq = []
+        self.clip_size = opt.clip_size or 1
+        self.temporal_window = opt.temporal_window
+        self.gt_size = opt.gt_size
+        self.clips = []
+        self.clip_hr_paths = []
+        self.frames = {}
+        self.index_mapping = []
+        for gt_path in roots:
+            is_zip = is_zip_archive(gt_path)
+            scenes: dict[str, list[str]] = {}
+            for raw in _list_video_files(gt_path, is_zip):
+                rel_dir = posixpath.dirname(raw)
+                prefix = posixpath.basename(raw).split("_")[0]
+                key = f"{rel_dir}/{prefix}" if rel_dir else prefix
+                scenes.setdefault(key, []).append(raw)
+            for prefix, raws in scenes.items():
+                paths = [_join_video_path(gt_path, r, is_zip) for r in raws]
+                key = f"{gt_path}_{prefix}"
+                # (lq, hr): the sampler reads held traces from the first entry
+                self.frames[key] = [(p, p) for p in paths]
+                for i, p in enumerate(paths):
+                    self.clips.append(([p], p))
+                    self.clip_hr_paths.append([p])
+                    self.index_mapping.append((key, i))
+        get_root_logger().info(
+            "Found %d HR frames across %d scenes (DVD LR synthesized on the fly).",
+            len(self.clips),
+            len(self.frames),
+        )
+
     def __len__(self) -> int:
         return len(self.clips)
+
+    # --- on-the-fly DVD LR ------------------------------------------------
+
+    def _hr_path(self, scene_key: str, idx: int) -> str:
+        path = self.frames[scene_key][idx][1]
+        assert path is not None
+        return path
+
+    def _scene_size(self, scene_key: str) -> tuple[int, int]:
+        size = self._scene_sizes.get(scene_key)
+        if size is None:
+            img = vipsimfrompath(self._hr_path(scene_key, 0))
+            size = (int(img.width), int(img.height))  # pyright: ignore[reportArgumentType]
+            self._scene_sizes[scene_key] = size
+        return size
+
+    def _hold_anchor(self, scene_key: str, idx: int) -> int:
+        """The last non-held frame at or before idx in the scene's proxy trace."""
+        anchors = self._hold_anchors.get(scene_key)
+        if anchors is None:
+            assert self.opt.scale is not None
+            trace = load_or_compute_held_trace(
+                scene_key,
+                [lq for lq, _ in self.frames[scene_key]],
+                tile_thresh=self.opt.recurrent_held_tile_thresh,
+                fade_thresh=self.opt.recurrent_held_fade_thresh,
+                max_run=self.opt.recurrent_held_max_run,
+                proxy_scale=self.opt.scale,
+            )
+            anchors = []
+            last = 0
+            for i, held in enumerate(trace):
+                if not held:
+                    last = i
+                anchors.append(last)
+            self._hold_anchors[scene_key] = anchors
+        return anchors[idx]
+
+    def _getitem_stream_dvd(self, spec: StreamSpec) -> DataFeed:
+        scale = self.opt.scale
+        assert scale is not None and self.gt_size is not None
+        if self._dvd is None:
+            self._dvd = DVDDegrader()
+        gt_w, gt_h = patch_wh(self.gt_size)
+        lr_w, lr_h = gt_w // scale, gt_h // scale
+        if lr_w % 2 or lr_h % 2 or lr_w * scale != gt_w or lr_h * scale != gt_h:
+            raise ValueError(
+                f"gt_size {gt_w}x{gt_h} must be an even multiple of scale {scale} "
+                "for 4:2:0 LR"
+            )
+        m = 8  # LR-px context around the crop for blur, halo and codec edges
+        rw, rh = lr_w + 2 * m, lr_h + 2 * m
+        n_steps = len(spec.steps)
+        segs = list(spec.seg_starts)
+        if len(segs) != n_steps:  # older specs: anchor at resets and cuts
+            segs, cur = [], spec.steps[0][1]
+            for (_, idx), r, c in zip(
+                spec.steps, spec.reset_steps, spec.cut_steps, strict=True
+            ):
+                cur = idx if r or c else cur
+                segs.append(cur)
+
+        lr_out: list[np.ndarray] = [np.empty(0)] * n_steps
+        gt_out: list[np.ndarray] = [np.empty(0)] * n_steps
+        flips: list[bool] = [False] * n_steps
+        hr_paths: list[str] = []
+        prev0: np.ndarray | None = None  # frame before step 0, for the veto
+        t = 0
+        while t < n_steps:
+            aug = spec.aug_seeds[t]
+            u = t
+            while u < n_steps and spec.aug_seeds[u] == aug:
+                u += 1
+            seed = int.from_bytes(
+                hashlib.blake2b(f"dvd|{aug}".encode(), digest_size=8).digest(),
+                "little",
+            )
+            params = sample_dvd_params(seed, self.opt.recurrent_dvd_clean_prob)
+            hflip = (
+                self.opt.use_hflip and random.Random(f"dvd-flip|{aug}").random() < 0.5
+            )
+            cache: dict[tuple[str, int], np.ndarray] = {}
+
+            def origin(scene_key: str, aug: int = aug) -> tuple[int, int]:
+                w, h = self._scene_size(scene_key)
+                max_x, max_y = w // scale - rw, h // scale - rh
+                if max_x < 0 or max_y < 0:
+                    raise ValueError(
+                        f"Scene {scene_key} ({w}x{h}) is too small for gt_size "
+                        f"{gt_w}x{gt_h} plus a {m * scale} px margin."
+                    )
+                rng = random.Random(f"dvd-crop|{aug}|{scene_key}")
+                return rng.randint(0, max_x), rng.randint(0, max_y)
+
+            def load_hr(
+                scene_key: str,
+                idx: int,
+                cache: dict[tuple[str, int], np.ndarray] = cache,
+                origin=origin,  # noqa: ANN001
+            ) -> np.ndarray:
+                hit = cache.get((scene_key, idx))
+                if hit is not None:
+                    return hit
+                x0, y0 = origin(scene_key)
+                img = vipsimfrompath(self._hr_path(scene_key, idx))
+                img = img.crop(x0 * scale, y0 * scale, rw * scale, rh * scale)
+                arr = img2rgb(img.numpy())
+                peak = 65535.0 if arr.dtype == np.uint16 else 255.0
+                out = np.ascontiguousarray(arr, dtype=np.float32) / peak
+                cache[(scene_key, idx)] = out
+                return out
+
+            def run_end(scene_key: str, _idx: int) -> int:
+                return len(self.frames[scene_key])
+
+            lrs = self._dvd.window(
+                spec.steps[t:u],
+                seed,
+                (rw, rh),
+                load_hr,
+                run_end,
+                segs[t:u],
+                params,
+                noise_key=self._hold_anchor,
+            )
+            if t == 0 and spec.skip_steps[0]:
+                scene_key, idx = spec.steps[0]
+                if idx - 1 >= segs[0]:
+                    prev0 = self._dvd.window(
+                        [(scene_key, idx - 1)],
+                        seed,
+                        (rw, rh),
+                        load_hr,
+                        run_end,
+                        [segs[0]],
+                        params,
+                        noise_key=self._hold_anchor,
+                    )[0][m : m + lr_h, m : m + lr_w]
+            for k in range(t, u):
+                scene_key, idx = spec.steps[k]
+                lr_out[k] = lrs[k - t][m : m + lr_h, m : m + lr_w]
+                gt_out[k] = load_hr(scene_key, idx)[
+                    m * scale : (m + lr_h) * scale, m * scale : (m + lr_w) * scale
+                ]
+                flips[k] = hflip
+                hr_paths.append(self._hr_path(scene_key, idx))
+            t = u
+
+        # Held-frame skips come from a clean proxy; drop a skip when the
+        # synthetic crop visibly changed (the crop's difference is a lower
+        # bound of the full frame's, so a veto is always right).
+        skips = list(spec.skip_steps)
+        for k in range(n_steps):
+            if not skips[k]:
+                continue
+            prev = lr_out[k - 1] if k > 0 else prev0
+            if prev is None:  # step 0 opens its segment: nothing to hold
+                skips[k] = False
+                continue
+            d, f = _held_diff_255(
+                held_frame_from_rgb(lr_out[k]), held_frame_from_rgb(prev)
+            )
+            if (
+                d > self.opt.recurrent_held_tile_thresh
+                or f > self.opt.recurrent_held_fade_thresh
+            ):
+                skips[k] = False
+
+        def to_tensor(x: np.ndarray, flip: bool) -> torch.Tensor:
+            if flip:
+                x = x[:, ::-1]
+            return torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)))
+
+        lq = torch.stack([to_tensor(x, f) for x, f in zip(lr_out, flips, strict=True)])
+        gt = torch.stack([to_tensor(x, f) for x, f in zip(gt_out, flips, strict=True)])
+        return {
+            "lq": lq.float(),
+            "gt": gt.float(),
+            "reset_mask": torch.tensor(spec.reset_steps, dtype=torch.bool),
+            "skip_mask": torch.tensor(skips, dtype=torch.bool),
+            "cut_mask": torch.tensor(spec.cut_steps, dtype=torch.bool),
+            "stream_slot": spec.slot_id,
+            "scene_key": spec.steps[0][0],
+            "gt_path": hr_paths[0],
+            "lq_path": hr_paths[0],
+        }
 
     def _getitem_stream(self, spec: StreamSpec) -> DataFeed:
         """Load a T-frame stateful TBPTT window with deterministic per-stream crop/aug."""
@@ -246,9 +496,7 @@ class PairedVideoDataset(BaseDataset):
                     last_seed = step_seed
                     rng = random.Random(step_seed)
                     rot90_fits = h_lq >= lq_w and w_lq >= lq_h
-                    force_rot90 = (
-                        self.opt.use_rot and rot90_fits and rng.random() < 0.5
-                    )
+                    force_rot90 = self.opt.use_rot and rot90_fits and rng.random() < 0.5
                     force_hflip = self.opt.use_hflip and rng.random() < 0.5
                     force_vflip = self.opt.use_rot and rng.random() < 0.5
                     if force_rot90:
@@ -312,7 +560,14 @@ class PairedVideoDataset(BaseDataset):
 
     def __getitem__(self, idx: int | StreamSpec) -> DataFeed:
         if isinstance(idx, StreamSpec):
+            if self.otf_dvd:
+                return self._getitem_stream_dvd(idx)
             return self._getitem_stream(idx)
+        if self.otf_dvd:
+            raise TypeError(
+                "recurrent_lq_degradation: dvd streams windows through the "
+                "stateful sampler (network_g type recurrent_wrapper)."
+            )
         scale = self.opt.scale
         assert scale is not None
         assert self.clip_size > 0

@@ -23,8 +23,8 @@ from traiNNer.data import build_dataloader, build_dataset
 from traiNNer.data.data_sampler import EnlargedSampler
 from traiNNer.data.paired_image_dataset import PairedImageDataset
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
-from traiNNer.data.stateful_video_sampler import StatefulVideoBatchSampler
 from traiNNer.data.prefetch_dataloader import CPUPrefetcher, CUDAPrefetcher
+from traiNNer.data.stateful_video_sampler import StatefulVideoBatchSampler
 from traiNNer.metrics.net_cache import metric_net_cache
 from traiNNer.models import build_model
 from traiNNer.utils import (
@@ -143,6 +143,9 @@ def create_train_val_dataloader(
                         1,
                     ),
                     seed=opt.manual_seed or 0,
+                    held_proxy_scale=opt.scale
+                    if dataset_opt.recurrent_lq_degradation == "dvd"
+                    else None,
                 )
                 train_sampler = stateful_sampler  # type: ignore[assignment]
                 train_loader = build_dataloader(

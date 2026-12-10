@@ -72,6 +72,9 @@ class DVDParams:
     q_i: int
     q_b: int
     x264_crf: float  # 0 = no re-encode
+    # noise repeats across a held run (digital-era DVDs hold frames exactly,
+    # differing only by codec residue) instead of fresh per frame
+    hold_noise: bool = False
 
 
 def sample_dvd_params(seed: int, clean_prob: float = 0.1) -> DVDParams:
@@ -127,6 +130,7 @@ def sample_dvd_params(seed: int, clean_prob: float = 0.1) -> DVDParams:
         q_i=max(1, q_p - rng.choice((0, 0, 1))),
         q_b=min(28, q_p + rng.randint(1, 3)),
         x264_crf=rng.uniform(18.0, 28.0) if rng.random() < 0.15 else 0.0,
+        hold_noise=rng.random() < 0.5,
     )
 
 
@@ -483,6 +487,7 @@ def master_frame(
     seed: int,
     scene_key: str,
     idx: int,
+    noise_idx: int | None = None,
 ) -> Planes:
     """HR RGB float32 [0,1] (H, W, 3) -> 8-bit 4:2:0 planes at lr_size (w, h)."""
     w, h = lr_size
@@ -515,7 +520,7 @@ def master_frame(
         cc = _shift_h(_blur_h(cc, p.chroma_blur), p.chroma_shift)
         ycc[..., 1:] = cc
     if p.noise_sigma > 0:
-        rng = _frame_rng(seed, scene_key, idx)
+        rng = _frame_rng(seed, scene_key, idx if noise_idx is None else noise_idx)
         ycc[..., 0] += rng.standard_normal((h, w), dtype=np.float32) * p.noise_sigma
     y8 = np.clip(np.rint(ycc[..., 0]), 0, 255).astype(np.uint8)
     u8 = np.clip(np.rint(subsample_420_left(ycc[..., 1])), 0, 255).astype(np.uint8)
@@ -543,13 +548,22 @@ class DVDDegrader:
     """Builds degraded LR frames for windows of a stream.
 
     ``load_hr(scene_key, idx)`` returns the HR region (RGB float32 [0, 1]) that
-    maps to the LR crop for the stream; ``scene_len(scene_key)`` its frame
-    count. The crop must be a pure function of (seed, scene_key): the cache
-    keys on those. GOPs are anchored at ``idx // gop`` within each scene, so a
-    window only needs the GOPs it touches; recently built GOPs are cached as
-    decoded 4:2:0 planes, and every call returns fresh arrays."""
+    maps to the LR crop for the stream; it must be a pure function of
+    (seed, scene_key, idx): the cache keys on those.
 
-    def __init__(self, cache_gops: int = 8) -> None:
+    GOPs are anchored at each step's segment start (the raw index where the
+    stream last reset, cut or jumped; the first frame of a segment is always
+    an I-frame) and shifted by a per-stream phase so later I-frames do not
+    line up with training windows. A GOP never runs past ``run_end(scene_key,
+    idx)``, the exclusive end of the contiguous run of frames containing idx,
+    which must be a property of the scene so every window agrees on it.
+
+    Only the prefix a window needs is built: MPEG-2 with 2 B-frames (and the
+    causal x264 settings) encodes the first 3k+1 frames of a GOP exactly as
+    the full GOP does. Built GOPs are cached as decoded 4:2:0 planes; every
+    call returns fresh arrays."""
+
+    def __init__(self, cache_gops: int = 16) -> None:
         self._cache: OrderedDict[tuple, list[Planes]] = OrderedDict()
         self._cache_gops = cache_gops
 
@@ -557,28 +571,42 @@ class DVDDegrader:
         self,
         load_hr: Callable[[str, int], np.ndarray],
         scene_key: str,
+        seg: int,
         g: int,
-        n: int,
+        start: int,
+        full_end: int,
+        need_end: int,
         lr_size: tuple[int, int],
         p: DVDParams,
         seed: int,
+        noise_key: Callable[[str, int], int] | None,
     ) -> list[Planes]:
-        key = (seed, scene_key, g, lr_size, p)
+        key = (seed, scene_key, seg, g, lr_size, p)
         hit = self._cache.get(key)
-        if hit is not None:
+        if hit is not None and start + len(hit) >= need_end:
             self._cache.move_to_end(key)
             return hit
-        start = g * p.gop
-        end = min(start + p.gop, n)
+        k = -(-(need_end - 1 - start) // 3)  # ceil
+        end = min(full_end, start + 3 * k + 1)
+        use_key = p.hold_noise and noise_key is not None
         planes = [
-            master_frame(load_hr(scene_key, i), lr_size, p, seed, scene_key, i)
+            master_frame(
+                load_hr(scene_key, i),
+                lr_size,
+                p,
+                seed,
+                scene_key,
+                i,
+                noise_key(scene_key, i) if use_key and noise_key else None,
+            )
             for i in range(start, end)
         ]
         # quality drifts a little between GOPs, as VBR does
-        d = random.Random(f"{seed}|{scene_key}|q{g}").choice((-1, 0, 0, 0, 1))
+        d = random.Random(f"{seed}|{scene_key}|{seg}|q{g}").choice((-1, 0, 0, 0, 1))
         q = tuple(min(28, max(1, x + d)) for x in (p.q_i, p.q_p, p.q_b))
         out = encode_gop(planes, cast(tuple[int, int, int], q), p.gop, p.x264_crf)
         self._cache[key] = out
+        self._cache.move_to_end(key)
         if len(self._cache) > self._cache_gops:
             self._cache.popitem(last=False)
         return out
@@ -589,19 +617,54 @@ class DVDDegrader:
         seed: int,
         lr_size: tuple[int, int],
         load_hr: Callable[[str, int], np.ndarray],
-        scene_len: Callable[[str], int],
+        run_end: Callable[[str, int], int],
+        seg_starts: Sequence[int] | None = None,
         params: DVDParams | None = None,
+        noise_key: Callable[[str, int], int] | None = None,
     ) -> list[np.ndarray]:
+        """Degraded LR frames (RGB float32 [0, 1]) for ``steps``.
+
+        ``seg_starts[t]`` is the raw index where step t's segment began; None
+        anchors every scene at frame 0. ``noise_key(scene_key, idx)`` names the
+        noise draw for streams with ``hold_noise`` (e.g. the hold anchor)."""
         w, h = (int(x) for x in lr_size)
         if w % 2 or h % 2:
             raise ValueError(f"LR size must be even for 4:2:0, got {w}x{h}")
         p = params if params is not None else sample_dvd_params(seed)
+        segs = list(seg_starts) if seg_starts is not None else [0] * len(steps)
+        if len(segs) != len(steps):
+            raise ValueError("seg_starts must have one entry per step")
+        phase = random.Random(f"{seed}|gop-phase").randrange(p.gop)
+        # where each step lives, and how far into its GOP the window reaches
+        locs = []
+        need: dict[tuple, int] = {}
+        for (scene_key, idx), seg in zip(steps, segs, strict=True):
+            n_end = run_end(scene_key, idx)
+            if not 0 <= seg <= idx < n_end:
+                raise IndexError(
+                    f"frame {idx} of {scene_key!r} outside its segment [{seg}, {n_end})"
+                )
+            g = (idx - seg + phase) // p.gop
+            start = seg + max(0, g * p.gop - phase)
+            full_end = min(seg + (g + 1) * p.gop - phase, n_end)
+            gk = (scene_key, seg, g, start, full_end)
+            need[gk] = max(need.get(gk, 0), idx + 1)
+            locs.append((gk, idx))
         out = []
-        for scene_key, idx in steps:
-            n = scene_len(scene_key)
-            if not 0 <= idx < n:
-                raise IndexError(f"frame {idx} outside scene {scene_key!r} (0-{n - 1})")
-            g = idx // p.gop
-            frames = self._gop(load_hr, scene_key, g, n, (w, h), p, seed)
-            out.append(planes_to_rgb(*frames[idx - g * p.gop]))
+        for gk, idx in locs:
+            scene_key, seg, g, start, full_end = gk
+            frames = self._gop(
+                load_hr,
+                scene_key,
+                seg,
+                g,
+                start,
+                full_end,
+                need[gk],
+                (w, h),
+                p,
+                seed,
+                noise_key,
+            )
+            out.append(planes_to_rgb(*frames[idx - start]))
         return out

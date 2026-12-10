@@ -34,6 +34,9 @@ class StreamSpec:
     cut_steps: tuple[bool, ...]
     # Precomputed full-frame held-frame skip flags (False on reset/cut steps)
     skip_steps: tuple[bool, ...]
+    # Per-step raw index where the step's segment began: the last reset, cut,
+    # scene roll or frame gap (a decoder starts a fresh GOP there)
+    seg_starts: tuple[int, ...] = ()
 
 
 # BT.601 / BT.709 limited-range RGB -> YCbCr, as mpv guesses an untagged source
@@ -301,8 +304,19 @@ def compute_held_skip_mask(
     return skip
 
 
-def _load_full_lq_frame(path: str) -> HeldFrame:
-    return held_frame_from_rgb(img2rgb(vipsimfrompath(path).numpy()))
+def _load_full_lq_frame(path: str, proxy_scale: int | None = None) -> HeldFrame:
+    """A scene frame as the held rule sees it. With ``proxy_scale`` the path is
+    an HR frame and is area-downscaled by that factor first (a clean proxy of
+    the LR the model will see, for datasets that degrade on the fly)."""
+    img = img2rgb(vipsimfrompath(path).numpy())
+    if proxy_scale is not None and proxy_scale > 1:
+        h, w = img.shape[:2]
+        img = cv2.resize(
+            img,
+            (max(1, w // proxy_scale), max(1, h // proxy_scale)),
+            interpolation=cv2.INTER_AREA,
+        )
+    return held_frame_from_rgb(img)
 
 
 def compute_held_trace_for_paths(
@@ -310,6 +324,7 @@ def compute_held_trace_for_paths(
     tile_thresh: float = 2.5,
     fade_thresh: float = 0.15,
     max_run: int = 24,
+    proxy_scale: int | None = None,
 ) -> list[bool]:
     """Streaming full-frame ``core/held`` v2 trace over a scene's LQ frame paths.
 
@@ -332,11 +347,11 @@ def compute_held_trace_for_paths(
             return False, d_an, f_an
         return True, d_an, f_an
 
-    anchor_img = _load_full_lq_frame(lq_paths[0])
+    anchor_img = _load_full_lq_frame(lq_paths[0], proxy_scale)
     # Sliding buffer of frames [t, t+1, t+2]
     buf: dict[int, HeldFrame] = {
-        1: _load_full_lq_frame(lq_paths[1]),
-        2: _load_full_lq_frame(lq_paths[2]),
+        1: _load_full_lq_frame(lq_paths[1], proxy_scale),
+        2: _load_full_lq_frame(lq_paths[2], proxy_scale),
     }
     skip_run = 0
     next_known = False
@@ -347,7 +362,7 @@ def compute_held_trace_for_paths(
     for t in range(1, n):
         p_img = buf.pop(t)
         if t + 2 < n and (t + 2) not in buf:
-            buf[t + 2] = _load_full_lq_frame(lq_paths[t + 2])
+            buf[t + 2] = _load_full_lq_frame(lq_paths[t + 2], proxy_scale)
 
         known = next_known and t == next_id
         d_ap = next_d
@@ -393,11 +408,14 @@ def _held_trace_cache_path(
     tile_thresh: float,
     fade_thresh: float,
     max_run: int,
+    proxy_scale: int | None = None,
 ) -> Path | None:
     """Compute a deterministic cache file path keyed by paths, sizes, mtimes and params."""
     first = lq_paths[0]
     h = hashlib.sha256()
     h.update(f"v3-nv12|T={tile_thresh}|F={fade_thresh}|M={max_run}|".encode())
+    if proxy_scale is not None and proxy_scale > 1:
+        h.update(f"proxy-area/{proxy_scale}|".encode())
     if "::" in first:
         zip_file = first.split("::", 1)[0]
         if not os.path.exists(zip_file):
@@ -435,10 +453,11 @@ def load_or_compute_held_trace(
     tile_thresh: float = 2.5,
     fade_thresh: float = 0.15,
     max_run: int = 24,
+    proxy_scale: int | None = None,
 ) -> list[bool]:
     """Load a cached per-scene held trace if valid, else compute and persist it."""
     cache_path = _held_trace_cache_path(
-        scene_key, lq_paths, tile_thresh, fade_thresh, max_run
+        scene_key, lq_paths, tile_thresh, fade_thresh, max_run, proxy_scale
     )
     if cache_path is None:
         logging.getLogger("traiNNer").warning(
@@ -463,6 +482,7 @@ def load_or_compute_held_trace(
         tile_thresh=tile_thresh,
         fade_thresh=fade_thresh,
         max_run=max_run,
+        proxy_scale=proxy_scale,
     )
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -488,6 +508,7 @@ class _SlotCursor:
     prev_was_cut: bool = False
     is_long_span: bool = False
     needs_reset: bool = True
+    seg_start: int = 0
 
 
 class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
@@ -525,6 +546,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         batches_per_epoch: int = 1000,
         seed: int = 0,
         precompute_held_traces: bool = True,
+        held_proxy_scale: int | None = None,
     ) -> None:
         super().__init__()
         valid_scenes: dict[str, list[int]] = {}
@@ -567,6 +589,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                             held_tile_thresh,
                             held_fade_thresh,
                             held_max_run,
+                            held_proxy_scale,
                         )
                         for k in rank_keys
                     }
@@ -580,6 +603,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                         tile_thresh=held_tile_thresh,
                         fade_thresh=held_fade_thresh,
                         max_run=held_max_run,
+                        proxy_scale=held_proxy_scale,
                     )
         else:
             for k in rank_keys:
@@ -684,6 +708,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                 resets: list[bool] = []
                 cuts: list[bool] = []
                 skips: list[bool] = []
+                seg_starts: list[int] = []
 
                 for t in range(self.window_len):
                     is_cut = False
@@ -734,11 +759,14 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                     else:
                         step_skip = False
 
+                    if step_reset or step_cut:
+                        cur.seg_start = raw_idx
                     steps.append((cur.scene_key, raw_idx))
                     aug_seeds.append(cur.aug_seed)
                     resets.append(step_reset)
                     cuts.append(step_cut)
                     skips.append(step_skip)
+                    seg_starts.append(cur.seg_start)
 
                     cur.prev_was_cut = step_cut
                     cur.needs_reset = False
@@ -753,6 +781,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                         reset_steps=tuple(resets),
                         cut_steps=tuple(cuts),
                         skip_steps=tuple(skips),
+                        seg_starts=tuple(seg_starts),
                     )
                 )
 

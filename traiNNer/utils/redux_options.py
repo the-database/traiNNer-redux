@@ -144,6 +144,20 @@ class DatasetOptions(StrictStruct):
             description="Maximum consecutive held-frame skips before forcing an upscale (core/held v2 default 24).",
         ),
     ] = 24
+    recurrent_lq_degradation: Annotated[
+        Literal["none", "dvd"],
+        Meta(
+            description="How `PairedVideoDataset` gets LR frames when training a recurrent network. `none` (default) reads them from `dataroot_lq`. `dvd` needs only `dataroot_gt` and synthesizes NTSC-DVD LR on the fly from each HR crop: an antialiased downscale by `scale`, mastering softness and halos, optional composite (dot crawl, cross-colour), chroma loss, noise, MPEG-2 4:2:0 at fixed quantisers with an optional H.264 re-encode, and chroma upsampling as the AnimeJaNai player does it. Parameters are drawn per stream and held for its whole length. HR frames should already be at `scale` times the LR geometry the model will see (for a 2x NTSC model, the coded 720x480 grid: 1440x960, not aspect-corrected). Held-frame traces come from HR frames area-downscaled by `scale`; a skip is dropped when the synthetic LR frame visibly changed. Rotation and vertical flips are disabled, since the artefacts are axis- and line-order-specific; `use_hflip` still applies."
+        ),
+    ] = "none"
+    recurrent_dvd_clean_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="With `recurrent_lq_degradation: dvd`, share of streams that get only a clean downscale and a light MPEG-2 encode, so the model does not over-process good sources.",
+        ),
+    ] = 0.1
 
     dataroot_gt: Annotated[
         str | list[str] | None,

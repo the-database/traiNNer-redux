@@ -65,7 +65,7 @@ def _window(deg: DVDDegrader, idxs: range, p: DVDParams) -> list[np.ndarray]:
         seed=123,
         lr_size=(W, H),
         load_hr=lambda _k, i: SCENE[i],
-        scene_len=lambda _k: N,
+        run_end=lambda _k, _i: N,
         params=p,
     )
 
@@ -162,10 +162,10 @@ def test_window_output_shape_range_and_degradation() -> None:
 
 def test_seed_changes_output() -> None:
     a = DVDDegrader().window(
-        [("s", 0)], 1, (W, H), lambda _k, i: SCENE[i], lambda _k: N
+        [("s", 0)], 1, (W, H), lambda _k, i: SCENE[i], lambda _k, _i: N
     )
     b = DVDDegrader().window(
-        [("s", 0)], 2, (W, H), lambda _k, i: SCENE[i], lambda _k: N
+        [("s", 0)], 2, (W, H), lambda _k, i: SCENE[i], lambda _k, _i: N
     )
     assert not np.array_equal(a[0], b[0])
 
@@ -179,8 +179,8 @@ def test_sampled_params_run(seed: int) -> None:
         seed,
         (W, H),
         lambda _k, i: SCENE[i],
-        lambda _k: N,
-        p,
+        lambda _k, _i: N,
+        params=p,
     )
     assert all(np.isfinite(f).all() for f in out)
 
@@ -188,15 +188,15 @@ def test_sampled_params_run(seed: int) -> None:
 def test_odd_size_and_bad_index_raise() -> None:
     with pytest.raises(ValueError, match="even"):
         DVDDegrader().window(
-            [("s", 0)], 1, (W + 1, H), lambda _k, i: SCENE[i], lambda _k: N
+            [("s", 0)], 1, (W + 1, H), lambda _k, i: SCENE[i], lambda _k, _i: N
         )
     with pytest.raises(IndexError):
         DVDDegrader().window(
-            [("s", N)], 1, (W, H), lambda _k, i: SCENE[i], lambda _k: N
+            [("s", N)], 1, (W, H), lambda _k, i: SCENE[i], lambda _k, _i: N
         )
     with pytest.raises(IndexError):
         DVDDegrader().window(
-            [("s", -1)], 1, (W, H), lambda _k, i: SCENE[i], lambda _k: N
+            [("s", -1)], 1, (W, H), lambda _k, i: SCENE[i], lambda _k, _i: N
         )
 
 
@@ -213,7 +213,12 @@ def test_returned_frames_do_not_alias_the_cache() -> None:
 def test_short_scenes_and_tail_gops(n: int) -> None:
     p = _heavy()
     out = DVDDegrader().window(
-        [("s", i) for i in range(n)], 3, (W, H), lambda _k, i: SCENE[i], lambda _k: n, p
+        [("s", i) for i in range(n)],
+        3,
+        (W, H),
+        lambda _k, i: SCENE[i],
+        lambda _k, _i: n,
+        params=p,
     )
     assert len(out) == n
 
@@ -228,3 +233,92 @@ def test_quantiser_takes_effect() -> None:
         _window(DVDDegrader(), range(12), replace(clean, q_i=1, q_p=1, q_b=1))
     )
     assert np.abs(b - ref).mean() > 3 * np.abs(a - ref).mean()
+
+
+@pytest.mark.parametrize("x264", [0.0, 24.0])
+def test_prefix_builds_match_full_gops(x264: float) -> None:
+    # windows of every length from a cold cache equal the full-stream build
+    p = replace(_heavy(), x264_crf=x264, gop=12)
+    full = _window(DVDDegrader(), range(N), p)
+    for a in range(14):
+        for b in range(a + 1, min(N, a + 9)):
+            part = _window(DVDDegrader(), range(a, b), p)
+            for i, f in zip(range(a, b), part, strict=True):
+                np.testing.assert_array_equal(f, full[i], err_msg=f"{a}-{b} @ {i}")
+
+
+def test_segments_anchor_gops_and_match_across_splits() -> None:
+    p = replace(_heavy(), gop=12)
+    deg = DVDDegrader()
+    segs = [7] * (N - 7)
+    full = deg.window(
+        [("s", i) for i in range(7, N)],
+        5,
+        (W, H),
+        lambda _k, i: SCENE[i],
+        lambda _k, _i: N,
+        segs,
+        p,
+    )
+    part = DVDDegrader().window(
+        [("s", i) for i in range(15, 22)],
+        5,
+        (W, H),
+        lambda _k, i: SCENE[i],
+        lambda _k, _i: N,
+        [7] * 7,
+        p,
+    )
+    for f, g in zip(full[8:15], part, strict=True):
+        np.testing.assert_array_equal(f, g)
+    # a different segment start is a different encode
+    other = DVDDegrader().window(
+        [("s", i) for i in range(15, 22)],
+        5,
+        (W, H),
+        lambda _k, i: SCENE[i],
+        lambda _k, _i: N,
+        [10] * 7,
+        p,
+    )
+    assert any(not np.array_equal(a, b) for a, b in zip(part, other, strict=True))
+    with pytest.raises(IndexError):
+        DVDDegrader().window(
+            [("s", 5)], 5, (W, H), lambda _k, i: SCENE[i], lambda _k, _i: N, [7], p
+        )
+
+
+def test_run_end_caps_gops() -> None:
+    # a GOP never reads past the end of its contiguous run
+    p = replace(_heavy(), gop=12)
+    seen: list[int] = []
+
+    def load(_k: str, i: int) -> np.ndarray:
+        seen.append(i)
+        return SCENE[i]
+
+    DVDDegrader().window(
+        [("s", i) for i in range(10)], 5, (W, H), load, lambda _k, _i: 10, params=p
+    )
+    assert max(seen) < 10
+
+
+def test_hold_noise_repeats_across_a_hold() -> None:
+    still = [SCENE[0]] * N
+    p = replace(
+        _heavy(), composite="", x264_crf=0.0, noise_sigma=2.5, q_i=1, q_p=1, q_b=1
+    )
+
+    def run(hold: bool) -> list[np.ndarray]:
+        return DVDDegrader().window(
+            [("s", i) for i in range(4)],
+            9,
+            (W, H),
+            lambda _k, i: still[i],
+            lambda _k, _i: N,
+            params=replace(p, hold_noise=hold),
+            noise_key=lambda _k, _i: 0,
+        )
+
+    fresh, held = run(False), run(True)
+    assert np.abs(fresh[1] - fresh[2]).mean() > 3 * np.abs(held[1] - held[2]).mean()

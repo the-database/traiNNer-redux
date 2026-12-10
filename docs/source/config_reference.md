@@ -361,6 +361,16 @@
   Maximum consecutive held-frame skips before forcing an upscale (core/held v2 default 24).
 
   Type: int
+### recurrent_lq_degradation
+
+  How `PairedVideoDataset` gets LR frames when training a recurrent network. `none` (default) reads them from `dataroot_lq`. `dvd` needs only `dataroot_gt` and synthesizes NTSC-DVD LR on the fly from each HR crop: an antialiased downscale by `scale`, mastering softness and halos, optional composite (dot crawl, cross-colour), chroma loss, noise, MPEG-2 4:2:0 at fixed quantisers with an optional H.264 re-encode, and chroma upsampling as the AnimeJaNai player does it. Parameters are drawn per stream and held for its whole length. HR frames should already be at `scale` times the LR geometry the model will see (for a 2x NTSC model, the coded 720x480 grid: 1440x960, not aspect-corrected). Held-frame traces come from HR frames area-downscaled by `scale`; a skip is dropped when the synthetic LR frame visibly changed. Rotation and vertical flips are disabled, since the artefacts are axis- and line-order-specific; `use_hflip` still applies.
+
+  Options: none, dvd
+### recurrent_dvd_clean_prob
+
+  With `recurrent_lq_degradation: dvd`, share of streams that get only a clean downscale and a light MPEG-2 encode, so the model does not over-process good sources.
+
+  Type: float
 ### dataroot_gt
 
   Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.)
