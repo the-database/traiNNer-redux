@@ -523,7 +523,8 @@ def main() -> int:
         lines += ["", "Notes:", note_report.render(limit)]
     if report:
         lines += ["", "Problems:", report.render(limit)]
-        lines += ["", f"Found problems of {len(report.groups)} kinds."]
+        kinds = len(report.groups)
+        lines += ["", f"Found {kinds} kind{'s' if kinds > 1 else ''} of problem."]
     else:
         lines += ["", "No problems found."]
     print("\n".join(lines))
