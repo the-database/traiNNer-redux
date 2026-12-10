@@ -9,7 +9,8 @@ def create_lmdb_for_div2k() -> None:
     """Create lmdb files for DIV2K dataset.
 
     Usage:
-        Before run this script, please run `extract_subimages.py`.
+        Before running this script, cut the images into tiles with
+        `tile_dataset.py`.
         Typically, there are four folders to be processed for DIV2K dataset.
 
             * DIV2K_train_HR_sub
