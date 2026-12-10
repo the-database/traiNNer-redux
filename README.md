@@ -18,7 +18,7 @@
    python train.py --new span_s --name test_SPAN_S
    python train.py --auto_resume -opt options/train/SPAN/test_SPAN_S.yml
    ```
-   Training needs a CUDA-capable GPU (NVIDIA, or AMD with ROCm on Linux), so it doesn't run on macOS. Press `ctrl+C` to stop, and run the same command again to resume.
+   Training needs an NVIDIA GPU, or an AMD GPU with ROCm on Linux, so it doesn't run on macOS. The install scripts install PyTorch for NVIDIA GPUs; on an AMD GPU, replace it with the ROCm build from the [PyTorch install selector](https://pytorch.org/get-started/locally/) before training. Press `ctrl+C` to stop: the current update is saved, and running the same command again resumes from it.
 3. Output goes to `experiments/test_SPAN_S/`: the trained models in `models/`, the state for resuming in `training_states/`, and the training log. TensorBoard logs are in `tb_logger/test_SPAN_S/`, and `tensorboard --logdir tb_logger` shows them.
 4. To train on your own images, create a config with your own `--name` (and `--scale`, `--gan` or `--otf` if needed), then set your dataset paths in it. Run `python train.py --new` to list all architecture variants. See [getting started](https://trainner-redux.readthedocs.io/en/latest/getting_started.html) for the full guide and the [config reference](https://trainner-redux.readthedocs.io/en/latest/config_reference.html) for every option.
 
