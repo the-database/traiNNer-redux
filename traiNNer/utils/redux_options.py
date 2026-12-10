@@ -54,6 +54,45 @@ class DatasetOptions(StrictStruct):
         bool, Meta(description="Randomly flip the images horizontally.")
     ] = True
     use_rot: Annotated[bool, Meta(description="Randomly rotate the images.")] = True
+    grain_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="Training only. Chance to add film grain to a sample (an image pair, or a whole video stream with fresh grain each frame), matched to DaVinci Resolve's film grain: Gaussian-filtered grain from Resolve's five sizes and between them, 1.5-15 codes in midtones, weaker in deep shadows and near white, mostly monochrome. The LR gets the same grain area-downscaled, so the model learns to keep grain while removing other damage. With on-the-fly LR (`recurrent_lq_degradation: dvd`, Real-ESRGAN datasets) the grain is added to the HR before degrading.",
+        ),
+    ] = 0.0
+    flat_color_overlay_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="Training only. Chance to blend one flat colour (dark, balanced or light) over HR and LR at 15-80 % opacity, as in AnimeJaNai's flat colour overlay variants.",
+        ),
+    ] = 0.0
+    pattern_overlay_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="Training only. Chance to blend a scanline pattern (squares of line gratings at random angles, periods and softness on near-white) over the HR at 5-50 % opacity, with the LR getting it area-downscaled, as in AnimeJaNai's pattern overlay variants.",
+        ),
+    ] = 0.0
+    invert_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="Training only. Chance to invert the colours of HR and LR.",
+        ),
+    ] = 0.0
+    content_aug_size_scale: Annotated[
+        float,
+        Meta(
+            gt=0,
+            description="Scales grain size and pattern line period, which are set for 3840x2160 HR. Use about 0.5 for 1080p-sized HR of the same content.",
+        ),
+    ] = 1.0
     mean: list[float] | None = None
     std: list[float] | None = None
     gt_size: int | tuple[int, int] | None = None

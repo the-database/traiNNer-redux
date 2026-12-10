@@ -8,6 +8,12 @@ import pyvips
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
+from traiNNer.data.content_augment import (
+    ContentAugProbs,
+    apply_content_aug,
+    sample_content_aug,
+    to_unit_float,
+)
 from traiNNer.data.data_util import paths_from_folder
 from traiNNer.data.degradations import circular_lowpass_kernel, random_mixed_kernels
 from traiNNer.data.transforms import augment_np, single_random_crop_vips
@@ -148,6 +154,17 @@ class RealESRGANDataset(BaseDataset):
         img_gt = augment_np(
             img_gt, self.opt.use_hflip, self.opt.use_rot, self.opt.use_rot
         )
+
+        # content augmentations go on the GT before it is degraded, so the LR
+        # carries degraded grain and overlays
+        probs = ContentAugProbs.from_opt(self.opt)
+        if probs.any:
+            rng = np.random.default_rng(random.getrandbits(64))
+            aug = sample_content_aug(rng, probs)
+            if aug.active:
+                img_gt, _ = apply_content_aug(
+                    aug, to_unit_float(img_gt), None, rng, probs.size_scale
+                )
 
         # ------------------------ Generate kernels (used in the first degradation) ------------------------ #
         kernel_size = random.choice(self.kernel_range)

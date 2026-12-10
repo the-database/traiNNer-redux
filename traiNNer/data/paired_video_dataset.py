@@ -8,6 +8,15 @@ import numpy as np
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
+from traiNNer.data.content_augment import (
+    ContentAug,
+    ContentAugProbs,
+    apply_content_aug,
+    apply_content_aug_lr_only,
+    sample_content_aug,
+    seeded_rng,
+    to_unit_float,
+)
 from traiNNer.data.data_util import select_wrapper_prefixes, strip_wrapper
 from traiNNer.data.stateful_video_sampler import (
     StreamSpec,
@@ -65,6 +74,10 @@ class PairedVideoDataset(BaseDataset):
         super().__init__(opt)
 
         self.otf_dvd = opt.recurrent_lq_degradation == "dvd"
+        self.content_probs = ContentAugProbs.from_opt(opt)
+        if opt.phase != "train":
+            self.content_probs = ContentAugProbs()
+        self._content_cache: dict[int, ContentAug] = {}
         self._dvd: DVDDegrader | None = None
         self._scene_sizes: dict[str, tuple[int, int]] = {}
         self._hold_anchors: dict[str, list[int]] = {}
@@ -304,6 +317,20 @@ class PairedVideoDataset(BaseDataset):
             self._hold_anchors[scene_key] = anchors
         return anchors[idx]
 
+    def _content_aug(self, aug_seed: int) -> ContentAug:
+        """Content augmentations held for one stream (one augmentation seed)."""
+        if not self.content_probs.any:
+            return ContentAug()
+        hit = self._content_cache.get(aug_seed)
+        if hit is None:
+            if len(self._content_cache) > 4096:
+                self._content_cache.clear()
+            hit = sample_content_aug(
+                seeded_rng("content", aug_seed), self.content_probs
+            )
+            self._content_cache[aug_seed] = hit
+        return hit
+
     def _getitem_stream_dvd(self, spec: StreamSpec) -> DataFeed:
         scale = self.opt.scale
         assert scale is not None and self.gt_size is not None
@@ -344,6 +371,7 @@ class PairedVideoDataset(BaseDataset):
                 "little",
             )
             params = sample_dvd_params(seed, self.opt.recurrent_dvd_clean_prob)
+            content = self._content_aug(aug)
             hflip = (
                 self.opt.use_hflip and random.Random(f"dvd-flip|{aug}").random() < 0.5
             )
@@ -369,6 +397,8 @@ class PairedVideoDataset(BaseDataset):
                 cache: dict[tuple[str, int], np.ndarray] = cache,
                 keep: set[tuple[str, int]] = keep,
                 origin=origin,  # noqa: ANN001
+                content: ContentAug = content,
+                aug: int = aug,
             ) -> np.ndarray:
                 hit = cache.get((scene_key, idx))
                 if hit is not None:
@@ -379,6 +409,18 @@ class PairedVideoDataset(BaseDataset):
                 arr = img2rgb(img.numpy())
                 peak = 65535.0 if arr.dtype == np.uint16 else 255.0
                 out = np.ascontiguousarray(arr, dtype=np.float32) / peak
+                if content.active:
+                    # on the HR before mastering, so grain and overlays are
+                    # degraded with the picture; held frames share grain
+                    out, _ = apply_content_aug(
+                        content,
+                        out,
+                        None,
+                        seeded_rng(
+                            "grain", aug, scene_key, self._hold_anchor(scene_key, idx)
+                        ),
+                        self.content_probs.size_scale,
+                    )
                 if (scene_key, idx) in keep:
                     cache[(scene_key, idx)] = out
                 return out
@@ -470,6 +512,7 @@ class PairedVideoDataset(BaseDataset):
         hr_paths: list[str] = []
 
         last_seed: int | None = None
+        grain_key: tuple[str, int] = spec.steps[0]
         force_x: int | None = None
         force_y: int | None = None
         force_hflip: bool | None = None
@@ -539,6 +582,19 @@ class PairedVideoDataset(BaseDataset):
                     force_vflip=force_vflip,
                     force_rot90=force_rot90,
                 )
+                content = self._content_aug(spec.aug_seeds[step_idx])
+                if content.active:
+                    # a held step repeats the previous frame, grain included
+                    if step_idx == 0 or not spec.skip_steps[step_idx]:
+                        grain_key = (scene_key, frame_idx)
+                    img_gt, img_lq = apply_content_aug(
+                        content,
+                        to_unit_float(img_gt),
+                        to_unit_float(img_lq),
+                        seeded_rng("grain", spec.aug_seeds[step_idx], *grain_key),
+                        self.content_probs.size_scale,
+                    )
+                    assert img_lq is not None
             else:
                 img_lq = img2rgb(vips_img_lq.numpy())
                 img_gt = img2rgb(vips_img_gt.numpy())
@@ -590,6 +646,13 @@ class PairedVideoDataset(BaseDataset):
 
         lr_clip = []
         hr_clip = []
+        content = ContentAug()
+        clip_seed = 0
+        if self.opt.phase == "train" and self.content_probs.any:
+            clip_seed = random.getrandbits(64)
+            content = sample_content_aug(
+                seeded_rng("content", clip_seed), self.content_probs
+            )
 
         force_x = None
         force_y = None
@@ -660,6 +723,15 @@ class PairedVideoDataset(BaseDataset):
                         force_vflip=force_vflip,
                         force_rot90=force_rot90,
                     )
+                    if content.active:
+                        img_gt, img_lq = apply_content_aug(
+                            content,
+                            to_unit_float(img_gt),
+                            to_unit_float(img_lq),
+                            seeded_rng("grain", clip_seed, i),
+                            self.content_probs.size_scale,
+                        )
+                        assert img_lq is not None
                     hr_clip.append(
                         img2tensor(
                             img_gt,
@@ -682,6 +754,14 @@ class PairedVideoDataset(BaseDataset):
                         force_rot90,
                         randomize=False,
                     )
+                    if content.active:
+                        img_lq = apply_content_aug_lr_only(
+                            content,
+                            to_unit_float(img_lq),
+                            scale,
+                            seeded_rng("grain", clip_seed, i),
+                            self.content_probs.size_scale,
+                        )
             else:
                 img_lq = img2rgb(vips_img_lq.numpy())
                 if has_hr:

@@ -6,6 +6,12 @@ import numpy as np
 import pyvips
 
 from traiNNer.data.base_dataset import BaseDataset
+from traiNNer.data.content_augment import (
+    ContentAugProbs,
+    apply_content_aug,
+    sample_content_aug,
+    to_unit_float,
+)
 from traiNNer.data.data_util import (
     paired_paths_from_folder,
     paired_paths_from_lmdb,
@@ -210,6 +216,20 @@ class PairedImageDataset(BaseDataset):
 
             assert isinstance(img_gt, np.ndarray)
             assert isinstance(img_lq, np.ndarray)
+
+            probs = ContentAugProbs.from_opt(self.opt)
+            if probs.any:
+                rng = np.random.default_rng(random.getrandbits(64))
+                aug = sample_content_aug(rng, probs)
+                if aug.active:
+                    img_gt, img_lq = apply_content_aug(
+                        aug,
+                        to_unit_float(img_gt),
+                        to_unit_float(img_lq),
+                        rng,
+                        probs.size_scale,
+                    )
+                    assert img_lq is not None
         else:
             img_gt = img2rgb(vips_img_gt.numpy())
             img_lq = img2rgb(vips_img_lq.numpy())
