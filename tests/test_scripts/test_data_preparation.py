@@ -286,8 +286,9 @@ def test_run_jobs_with_more_jobs_than_the_window(common: Any) -> None:
 
 def test_scripts_do_not_import_torch(tmp_path: Path) -> None:
     # Windows spawns each worker and re-imports the script there; torch costs about
-    # 1.8 GiB of commit memory per process. Run every script, and a worker of each
-    # started with spawn, and check torch was never loaded.
+    # 1.8 GiB of commit memory per process. Run the scripts in runs below, and
+    # their worker functions in one worker process started with spawn, and check
+    # that neither loaded torch.
     paired(tmp_path, ["a.png"])
     driver = tmp_path / "driver.py"
     driver.write_text(

@@ -13,7 +13,7 @@ The scripts are in `scripts/data_preparation/`. Run them from the `traiNNer-redu
 
 The commands on this page are the same on Linux and Windows. Forward slashes work in paths on both, and every command fits on one line, so it works in any shell. Each script lists all of its options with `--help`, for example `python scripts/data_preparation/check_dataset.py --help`.
 
-The scripts read and write images in several processes at once. `--workers N` sets how many; the default is the number of CPU cores the process may use, at most 61 on Windows.
+Scripts with a `--workers` option work on several images at once, each in its own process. `--workers N` sets how many processes; the default is the number of CPU cores the process may use, at most 61 on Windows.
 
 ## Folder layout
 
@@ -95,16 +95,16 @@ It reads the `datasets: train:` section of paired image datasets and of HR-only 
 
 These change how training reads a dataset that is already prepared:
 
-- **Zip archives.** `dataroot_gt` and `dataroot_lq` can point at uncompressed zip files (Store, compression level 0) instead of folders, which keeps a dataset of millions of small files in two files. Compressed zips are rejected. When the files in the archive sit in a folder named after their role, such as `hr_tiles/` and `lr_tiles/`, training strips that folder before pairing. With 7-Zip (`7z`, which on Windows is in the 7-Zip install folder), run this in the folder that holds `hr_tiles`, and the same for the LR folder:
+- **Zip archives.** `dataroot_gt` and `dataroot_lq` can point at uncompressed zip files (Store, compression level 0) instead of folders, which keeps a dataset of millions of small files in two files. Compressed zips are rejected. When the files in the archive sit in a folder named after their role, such as `hr/` and `lr/`, training strips that folder before pairing. With 7-Zip (`7z`, which on Windows is in the 7-Zip install folder), run this in the folder that holds `hr`, and the same for the LR folder:
 
   ```bash
-  7z a -tzip -mx0 hr.zip hr_tiles
+  7z a -tzip -mx0 hr.zip hr
   ```
 
 - **libvips `.v` files** load much faster than PNG, at the cost of disk space. Convert the HR and LR folders separately; see [Training guidelines](training_guidelines.md) for the measurements and trade-offs:
 
   ```bash
-  python scripts/data_preparation/convert_to_vips.py datasets/train/mydata/hr_tiles datasets/train/mydata/hr_tiles_v
+  python scripts/data_preparation/convert_to_vips.py datasets/train/mydata/hr datasets/train/mydata/hr_v
   ```
 
   `.v` files can't be read from inside a zip.

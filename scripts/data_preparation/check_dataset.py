@@ -40,8 +40,8 @@ Zip datasets aren't read: check the folders before you zip them. Datasets that u
 ``meta_info`` or the lmdb backend aren't supported either.
 """
 
-# Like convert_to_vips.py, this script imports only the standard library, numpy,
-# pyvips and pyyaml, so worker processes don't load torch (see _common.py).
+# This script imports only the standard library, pyvips and pyyaml, so worker
+# processes don't load torch (see _common.py).
 import argparse
 import os
 import sys

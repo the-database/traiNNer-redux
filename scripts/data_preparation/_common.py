@@ -95,8 +95,8 @@ def add_workers_argument(parser: Any) -> None:
         "--workers",
         type=int,
         default=default_workers(),
-        help="processes that read and write images (default: the CPUs this "
-        f"process may use; at most {WINDOWS_MAX_WORKERS} on Windows)",
+        help="number of worker processes (default: the CPUs this process may "
+        f"use; at most {WINDOWS_MAX_WORKERS} on Windows)",
     )
 
 
@@ -284,7 +284,7 @@ def case_duplicates(names: Iterable[str]) -> list[list[str]]:
 
 
 def parse_size(text: str) -> tuple[int, int]:
-    """A patch or tile size: ``N`` for a square, or ``WxH``."""
+    """A size given on the command line: ``N`` for a square, or ``WxH``."""
     try:
         parts = [int(p) for p in text.lower().split("x")]
     except ValueError:
