@@ -293,9 +293,7 @@ def paired_paths_from_lmdb(
         "The lengths of input_folders and gt_folders must be the same."
     )
 
-    def process_folder_pair(
-        input_folder: str, gt_folder: str, input_key: str, gt_key: str
-    ) -> list[dict[str, str]]:
+    def process_folder_pair(input_folder: str, gt_folder: str) -> list[dict[str, str]]:
         if not (input_folder.endswith(".lmdb") and gt_folder.endswith(".lmdb")):
             raise ValueError(
                 f"{input_key} folder and {gt_key} folder should both be in LMDB formats. "
@@ -320,13 +318,7 @@ def paired_paths_from_lmdb(
         ]
 
     with ThreadPoolExecutor() as executor:
-        future_paths = executor.map(
-            process_folder_pair,
-            input_folders,
-            gt_folders,
-            input_key,
-            gt_key,
-        )
+        future_paths = executor.map(process_folder_pair, input_folders, gt_folders)
 
         for paths in future_paths:
             paired_paths.extend(paths)
@@ -375,9 +367,7 @@ def paired_paths_from_meta_info_file(
     with open(meta_info_file) as fin:
         gt_names = [line.strip().split(" ")[0] for line in fin]
 
-    def process_paths(
-        input_folder: str, gt_folder: str, input_key: str, gt_key: str
-    ) -> list[dict[str, str]]:
+    def process_paths(input_folder: str, gt_folder: str) -> list[dict[str, str]]:
         paths = []
         for gt_name in gt_names:
             basename, ext = osp.splitext(osp.basename(gt_name))
@@ -388,9 +378,7 @@ def paired_paths_from_meta_info_file(
         return paths
 
     with ThreadPoolExecutor() as executor:
-        results = executor.map(
-            process_paths, input_folders, gt_folders, input_key, gt_key
-        )
+        results = executor.map(process_paths, input_folders, gt_folders)
 
     for res in results:
         paired_paths.extend(res)
