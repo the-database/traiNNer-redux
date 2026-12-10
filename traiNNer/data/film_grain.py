@@ -45,20 +45,16 @@ class GrainParams:
 def sample_grain_params(
     rng: np.random.Generator, size_scale: float = 1.0
 ) -> GrainParams:
-    """Random grain spanning (and a little beyond) the Resolve presets.
+    """Random grain over (and a little beyond) the range of the Resolve presets.
 
+    Size and strength are continuous; the offline sets used fixed presets.
     ``size_scale`` rescales grain size for HR that is not 4K-equivalent
     (e.g. 0.5 when the HR is a 1080p-sized frame of 4K-sized grain).
     """
-    if rng.random() < 0.6:  # near a preset, as the offline sets were
-        sigma = RESOLVE_SIZES[rng.integers(len(RESOLVE_SIZES))] * rng.uniform(
-            0.85, 1.15
-        )
-    else:
-        sigma = float(np.exp(rng.uniform(np.log(0.2), np.log(2.2))))
+    sigma = float(np.exp(rng.uniform(np.log(0.2), np.log(2.2))))
     return GrainParams(
         sigma=float(sigma * size_scale),
-        amount=float(np.exp(rng.uniform(np.log(1.5), np.log(15.0)))),
+        amount=float(np.exp(rng.uniform(np.log(0.8), np.log(15.0)))),
         chroma=float(rng.uniform(0.0, 0.12)),
         shadow=float(rng.uniform(0.15, 0.35)),
         knee=float(rng.uniform(0.4, 0.6)),

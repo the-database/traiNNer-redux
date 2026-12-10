@@ -165,9 +165,10 @@ def test_samplers_cover_ranges() -> None:
     ps = [sample_grain_params(rng) for _ in range(2000)]
     sig = np.array([p.sigma for p in ps])
     amt = np.array([p.amount for p in ps])
-    assert sig.min() >= 0.18 and sig.max() <= 2.2
+    assert sig.min() >= 0.2 and sig.max() <= 2.2
     assert sig.min() < 0.3 and sig.max() > 1.8
-    assert amt.min() >= 1.5 and amt.max() <= 15.0
+    assert amt.min() >= 0.8 and amt.max() <= 15.0
+    assert amt.min() < 1.0
     assert sample_grain_params(rng, 0.5).sigma <= 1.1
     probs = ContentAugProbs(invert=0.5, flat_color=0.5, pattern=0.5, grain=0.5)
     augs = [sample_content_aug(rng, probs) for _ in range(400)]
