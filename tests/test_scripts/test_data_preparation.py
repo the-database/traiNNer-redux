@@ -114,6 +114,31 @@ def test_check_dataset_reports_hidden_files(tmp_path: Path) -> None:
     assert "._a.png" in result.stdout
 
 
+def test_check_dataset_reports_broken_links(tmp_path: Path) -> None:
+    paired(tmp_path, ["a.png"])
+    link = tmp_path / "hr" / "b.png"
+    try:
+        link.symlink_to(tmp_path / "missing.png")
+    except OSError:
+        pytest.skip("symlinks aren't allowed here")
+    result = run(CHECK, "--hr", tmp_path / "hr", "--lr", tmp_path / "lr", "--scale", 2)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Hidden files (names starting with a dot) and broken links" in result.stdout
+    assert str(link) in result.stdout
+
+
+@pytest.mark.parametrize("paired_folders", [False, True])
+def test_check_dataset_reports_no_images(tmp_path: Path, paired_folders: bool) -> None:
+    (tmp_path / "hr").mkdir()
+    (tmp_path / "lr").mkdir()
+    args = ["--hr", tmp_path / "hr"]
+    if paired_folders:
+        args += ["--lr", tmp_path / "lr", "--scale", 2]
+    result = run(CHECK, *args)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"No images found: 1\n  {tmp_path / 'hr'}" in result.stdout
+
+
 @pytest.mark.parametrize("filename_tmpl", ["{}", "{}x2"])
 def test_pairing_matches_the_trainer(
     common: Any, tmp_path: Path, filename_tmpl: str
@@ -651,6 +676,27 @@ def test_check_dataset_reads_a_manifest(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "line 2: count 'x' isn't a number" in result.stdout
     assert "Files listed in the manifest that don't exist: 2" in result.stdout
+
+
+def test_check_dataset_reports_rejected_manifest_lines(tmp_path: Path) -> None:
+    paired(tmp_path, ["a.png"])
+    manifest = tmp_path / "m.tsv"
+    manifest.write_text(
+        "1\tlr/a.png\thr/a.png\n1\tlr/a.png\n0\tlr/a.png\thr/a.png\n1\t\thr/a.png\n",
+        encoding="utf-8",
+    )
+    result = run(CHECK, "--manifest", manifest, "--scale", 2)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Manifest lines that training rejects: 3" in result.stdout
+    assert "line 2: 2 tab-separated fields, expected count" in result.stdout
+    assert "line 3: count 0 is below 1" in result.stdout
+    assert "line 4: empty path" in result.stdout
+    assert "Checked 1 pairs" in result.stdout
+
+    manifest.write_text("# count lq gt\n\n", encoding="utf-8")
+    result = run(CHECK, "--manifest", manifest, "--scale", 2)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "the manifest lists no image pairs" in result.stdout
 
 
 def test_check_dataset_symlinked_manifest_reads_from_the_link_folder(
