@@ -12,6 +12,7 @@ import pytest
 import torch
 import yaml
 from pytest import MonkeyPatch
+from traiNNer.utils import dry_run
 from traiNNer.utils import logger as logger_module
 from traiNNer.utils.config import Config
 from traiNNer.utils.dry_run import (
@@ -69,6 +70,8 @@ def _result(**changes: Any) -> DryRunResult:
         "warmup_updates": 10,
         "warmup_s": 12.34,
         "trial_unfinished": False,
+        "penalty_interval": None,
+        "penalty_unsettled": False,
         "updates": 50,
         "measured_s": 10.0,
         "data_wait_s": 0.5,
@@ -107,23 +110,66 @@ def test_report() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("unsettled", "line"),
+    [
+        (
+            False,
+            (
+                "  The timed updates include the discriminator's R1/R2 penalty, which "
+                "runs once every 16 updates"
+            ),
+        ),
+        (
+            True,
+            (
+                "  The timed updates include the discriminator's R1/R2 penalty, which "
+                "runs once every 16 updates; it was still warming up (or recording its "
+                "CUDA graph) when the warmup ended, so that is in the timed updates too"
+            ),
+        ),
+    ],
+)
+def test_report_names_the_gan_penalty(unsettled: bool, line: str) -> None:
+    report = format_dry_run_report(
+        _result(penalty_interval=16, penalty_unsettled=unsettled)
+    )
+    # right after the speed
+    assert report.splitlines()[2] == line
+
+
 def test_report_says_when_the_graph_trial_was_unfinished() -> None:
     report = format_dry_run_report(_result(trial_unfinished=True))
     assert "use_cuda_graph: auto hadn't decided yet" in report.splitlines()[0]
 
 
 class _FakeModel:
-    """Counts optimizer steps; raises out of memory at a given step, and keeps a
-    CUDA graph auto trial running until a given update."""
+    """Counts optimizer steps; raises out of memory at a given step, keeps a
+    CUDA graph auto trial running until a given update, and can have SRModel's
+    R1/R2 penalty on every 16th update, with or without a CUDA graph."""
 
-    def __init__(self, oom_at: int | None = None, trial_until: int = 0) -> None:
+    def __init__(
+        self,
+        oom_at: int | None = None,
+        trial_until: int = 0,
+        penalty: bool = False,
+        graph: bool = True,
+    ) -> None:
         self.device = torch.device("cpu")
         self.accum_iters = 2
         self.steps = 0
         self.oom_at = oom_at
         self.trial_until = trial_until
         self.update = 0
-        self.cuda_graph_step = self
+        self.cuda_graph_step = self if graph else None
+        # CudaGraphStep's
+        self.enabled = True
+        self.warmup_steps = 3
+        # SRModel's
+        self.net_d = object() if penalty else None
+        self.d_r1_weight = 1.0 if penalty else 0.0
+        self.d_r2_weight = 0.0
+        self.d_reg_interval = 16
 
     @property
     def auto_trial(self) -> object | None:
@@ -308,3 +354,33 @@ def test_dry_run_rejects_several_gpus(tmp_path: Path, monkeypatch: MonkeyPatch) 
     with pytest.raises(ValueError, match="but num_gpu is 2"):
         train_pipeline(str(tmp_path))
     assert not os.path.exists(tmp_path / "experiments")
+
+
+@pytest.mark.parametrize(
+    ("graph", "trial_until", "warmup"),
+    [
+        # the first penalty update, at 16
+        (False, 0, 16),
+        # with a CUDA graph, its 4th run records it, at 64
+        (True, 0, 64),
+        # the run at 16 is during the auto trial, which may record again, so
+        # 32, 48, 64 and 80
+        (True, 20, 80),
+    ],
+)
+def test_warmup_and_timing_cover_the_gan_penalty(
+    graph: bool, trial_until: int, warmup: int
+) -> None:
+    model = _FakeModel(penalty=True, graph=graph, trial_until=trial_until)
+    result = _run(model)
+    assert result.warmup_updates == warmup
+    assert not result.penalty_unsettled
+    # rounded up from 3 to a whole penalty interval
+    assert (result.updates, result.penalty_interval) == (16, 16)
+
+
+def test_penalty_warmup_is_capped(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(dry_run, "MAX_WARMUP_UPDATES", 40)
+    result = _run(_FakeModel(penalty=True))
+    assert result.warmup_updates == 40
+    assert result.penalty_unsettled

@@ -22,8 +22,10 @@ from traiNNer.utils.data_wait import DataWaitMeter
 # startup, torch.compile, cuDNN autotuning and the warmup before CUDA graph
 # recording (CudaGraphStep.warmup_steps).
 MIN_WARMUP_UPDATES = 10
-# use_cuda_graph: auto times eager steps and then graph replays before it decides;
-# the warmup waits for that decision, up to this many updates.
+# use_cuda_graph: auto times eager steps and then graph replays before it decides,
+# and a CUDA graph of the GAN penalty update is recorded on its fourth run (16th
+# updates by default, so update 64); the warmup waits for both, up to this many
+# updates.
 MAX_WARMUP_UPDATES = 300
 
 GB = 1024**3
@@ -35,6 +37,11 @@ class DryRunResult:
     warmup_s: float
     # the CUDA graph auto trial was still running when the warmup ended
     trial_unfinished: bool
+    # the discriminator's R1/R2 penalty runs on every Nth update; None when off
+    penalty_interval: int | None
+    # the penalty update hadn't run (with a CUDA graph: been recorded) when the
+    # warmup ended
+    penalty_unsettled: bool
     updates: int
     measured_s: float
     data_wait_s: float
@@ -52,6 +59,26 @@ def graph_trial_running(model: Any) -> bool:
     return step is not None and step.auto_trial is not None
 
 
+def penalty_interval(model: Any) -> int | None:
+    """How often the discriminator's R1/R2 penalty update runs (SRModel's lazy
+    regularization), or None when there's no penalty."""
+    if getattr(model, "net_d", None) is None or (
+        getattr(model, "d_r1_weight", 0.0) <= 0
+        and getattr(model, "d_r2_weight", 0.0) <= 0
+    ):
+        return None
+    return int(model.d_reg_interval)
+
+
+def penalty_runs_needed(model: Any) -> int:
+    """Runs of the penalty update before it's settled: one, or with a CUDA graph,
+    the eager warmup runs plus the one that records its graph."""
+    step = getattr(model, "cuda_graph_step", None)
+    if step is None or not step.enabled:
+        return 1
+    return step.warmup_steps + 1
+
+
 def _sync(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -67,12 +94,20 @@ def run_dry_run(
     total_iter: int,
     logger: Logger,
 ) -> DryRunResult:
-    """Run the warmup, then time ``updates`` optimizer updates.
+    """Run the warmup, then time ``updates`` optimizer updates, rounded up to
+    whole penalty intervals when the GAN penalty is on.
 
     Exits with status 1 after logging a message if the GPU runs out of memory.
     """
     data_wait = DataWaitMeter()
     update = 0
+    interval = penalty_interval(model)
+    # penalty updates since the CUDA graph auto trial ended: it may record the
+    # graphs again, so earlier runs don't count
+    penalty_runs = 0
+
+    def penalty_unsettled() -> bool:
+        return interval is not None and penalty_runs < penalty_runs_needed(model)
 
     def run_update() -> None:
         nonlocal update
@@ -97,15 +132,26 @@ def run_dry_run(
     try:
         start = time.perf_counter()
         while update < MIN_WARMUP_UPDATES or (
-            graph_trial_running(model) and update < MAX_WARMUP_UPDATES
+            (graph_trial_running(model) or penalty_unsettled())
+            and update < MAX_WARMUP_UPDATES
         ):
             run_update()
+            if (
+                interval is not None
+                and update % interval == 0
+                and not graph_trial_running(model)
+            ):
+                penalty_runs += 1
         _sync(model.device)
         measure_start = time.perf_counter()
         warmup_updates = update
         trial_unfinished = graph_trial_running(model)
+        unsettled = penalty_unsettled()
         data_wait.take()
-        for _ in range(updates):
+        # whole penalty intervals, so the timed updates have their share of it
+        step = interval or 1
+        timed = -(-updates // step) * step
+        for _ in range(timed):
             run_update()
         _sync(model.device)
         measured_s = time.perf_counter() - measure_start
@@ -119,7 +165,9 @@ def run_dry_run(
         warmup_updates=warmup_updates,
         warmup_s=measure_start - start,
         trial_unfinished=trial_unfinished,
-        updates=updates,
+        penalty_interval=interval,
+        penalty_unsettled=unsettled,
+        updates=timed,
         measured_s=measured_s,
         data_wait_s=data_wait.take(),
         samples_per_update=samples_per_update,
@@ -174,6 +222,23 @@ def format_dry_run_report(r: DryRunResult) -> str:
         if r.trial_unfinished
         else ""
     )
+    penalty: list[str] = []
+    if r.penalty_interval is not None:
+        every = (
+            "every update"
+            if r.penalty_interval == 1
+            else f"once every {r.penalty_interval:,} updates"
+        )
+        penalty.append(
+            "  The timed updates include the discriminator's R1/R2 penalty, which "
+            f"runs {every}"
+            + (
+                "; it was still warming up (or recording its CUDA graph) when the "
+                "warmup ended, so that is in the timed updates too"
+                if r.penalty_unsettled
+                else ""
+            )
+        )
     return "\n".join(
         [
             (
@@ -185,6 +250,7 @@ def format_dry_run_report(r: DryRunResult) -> str:
                 f"  Speed: {updates_per_s:.2f} updates/s, {samples_per_s:.1f} "
                 f"samples/s ({r.samples_per_update:,} {r.sample_label} per update)"
             ),
+            *penalty,
             (
                 f"  Data wait: {data_share:.0%} of the timed updates were spent "
                 "waiting for the data loader"
