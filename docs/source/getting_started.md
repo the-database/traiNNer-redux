@@ -1,6 +1,6 @@
-## Getting Started
+# Getting Started
 
-### Initial Setup
+## Initial Setup
 1. Install [Python](https://www.python.org/) if it's not already installed. Python 3.14 is recommended, and Python 3.12 and 3.13 are also supported. **Python 3.15 is not supported yet**.
 2. Clone the repository:
    - To use the git command line, navigate to where you want to install traiNNer-redux, and enter this command (install [git](https://git-scm.com/) first if it's not already installed):
@@ -12,16 +12,16 @@
 
    Both scripts install PyTorch built for NVIDIA GPUs (CUDA 13.2). For an AMD GPU (ROCm, Linux only) or for a CPU-only install, run the script, then replace PyTorch with the build for your hardware: activate the virtual environment (see below), run `pip uninstall -y torch torchvision`, then run the `pip install` command that the [PyTorch install selector](https://pytorch.org/get-started/locally/) shows for your platform. Training needs a GPU: `train.py` stops with an error if PyTorch can't find a CUDA or ROCm device. A CPU-only install is only useful for the scripts and tests that don't train.
 
-#### Activate the virtual environment
+### Activate the virtual environment
 The install scripts create a virtual environment in the `venv` folder. Activate it in every new terminal before running the commands on this page, from the traiNNer-redux folder:
 - Windows (Command Prompt or PowerShell): `venv\Scripts\activate`
 - Linux and macOS: `source venv/bin/activate`
 
 The commands below assume the virtual environment is active.
 
-### Training a Model
+## Training a Model
 
-#### Do a quick test run
+### Do a quick test run
 The repository comes with config templates that are ready to use out of the box, as well as a tiny dataset for testing purposes only. To confirm that your PC can run the training software successfully, run the following commands from the `traiNNer-redux` folder. The first command creates a config file from the SPAN_S template, and the second starts training with it:
 
 ```
@@ -40,7 +40,7 @@ INFO: [epoch:   0, iter:     100, lr:(...)] [performance: ... it/s, ... samples/
 
 The last line shows the progress of training after 100 iterations, followed by the loss values. If you get this far without any errors, your PC is able to train successfully. Press `ctrl+C` to end the training run.
 
-#### Create a config file
+### Create a config file
 Training settings are stored in a YAML config file. To create a config file for the architecture you want to train, run `train.py` with `--new`, for example:
 
 ```
@@ -56,15 +56,15 @@ This creates `options/train/SPAN/2x_my_model.yml` from the matching template, an
 
 The templates in `options/_templates` are updated by git, so don't edit them. The config files you create in `options/train` are ignored by git, so `git pull` doesn't overwrite your changes.
 
-#### Edit the config file
+### Edit the config file
 1. Open the config file in a text editor. A text editor that supports YAML syntax highlighting is recommended, such as [VS Code](https://code.visualstudio.com/) (with the [YAML](https://marketplace.visualstudio.com/items?itemName=redhat.vscode-yaml) extension) or [Sublime Text](https://www.sublimetext.com/) (with the [LSP](https://packagecontrol.io/packages/LSP) and [LSP-yaml](https://packagecontrol.io/packages/LSP-yaml) packages). The `name` and `scale` at the top of the file are already set from `--new` and `--scale`.
 2. Set the paths to your dataset HR and LR images, at `dataroot_gt` and `dataroot_lq` under the `train:` section. The HR images and LR images should match in number of images and filenames. For each matching LR/HR pair, the image resolutions should work with the selected scale, so if a scale of 2 is selected then each HR must be 2x the resolution of its matching LR image. With `--otf`, only `dataroot_gt` is needed, since the LR images are created during training.
 3. If you want to enable validation during training, set `val_enabled` to `true` and set the paths to your validation HR and LR images, at `dataroot_gt` and `dataroot_lq` under the `val` section.
 4. If you want to use a pretrain model, set the path of the pretrain model at `pretrain_network_g` and remove the `#` to uncomment that line. With `--gan`, this line is already uncommented, and it must point to the pretrained model you want to fine-tune.
 
-#### Run command to start training
+### Run command to start training
 
-##### Single GPU
+#### Single GPU
 
 Run the following command to start training. This is the command printed by `--new`. Change `./options/train/arch/config.yml` to point to the config file you set up in the previous step.
 ```
@@ -78,7 +78,7 @@ python train.py --auto_resume -opt ./options/train/SPAN/2x_my_model.yml
 
 To pause training, press `ctrl+C` or close the command window. To resume training, run the same command that was used to start training. The `--auto_resume` flag will resume training from when it was paused.
 
-##### Multi GPU
+#### Multi GPU
 
 Run the following command to start training with multiple GPUs. Change `--nproc-per-node 4` to the number of GPUs you want to use for training.
 
@@ -88,7 +88,7 @@ torchrun --nproc-per-node 4 train.py --launcher pytorch --auto_resume -opt ./opt
 
 `use_cuda_graph: true` works with multiple GPUs too, and at small batches per GPU it's often much faster, since launching kernels is then the bottleneck on each GPU.
 
-#### Test models
+### Test models
 
 Models are saved in the `safetensors` format to `traiNNer-redux/experiments/<name>/models`, where `name` is whatever was used in the config file. [chaiNNer](https://github.com/chaiNNer-org/chaiNNer) can be used to run most models. If you want to run the model on images during training to monitor the progress of the model, set up validation in the config file, and find the validation results in `traiNNer-redux/experiments/<name>/visualization`.
 
@@ -107,7 +107,7 @@ Then run this command to run the model on the images as specified in the config 
 python test.py -opt ./options/test/SPANPlus/SPANPlus.yml
 ```
 
-### Convert models to ONNX
+## Convert models to ONNX
 
 If you want to convert your PyTorch models to ONNX format, you can use the `convert_to_onnx.py` script to do so. First install the additional dependencies for ONNX:
 ```
