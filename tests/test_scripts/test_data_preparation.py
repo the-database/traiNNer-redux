@@ -365,6 +365,25 @@ def test_check_dataset_finds_names_that_differ_only_by_case(tmp_path: Path) -> N
     assert "letter case differs from a.png" in result.stdout
 
 
+def test_check_dataset_case_hint_names_only_used_files(tmp_path: Path) -> None:
+    hr, lr = tmp_path / "hr", tmp_path / "lr"
+    write_image(hr / "a.png", 32, 32)
+    # a sidecar with the same name isn't an LR file, so there is no case hint
+    lr.mkdir()
+    (lr / "a.txt").write_text("hi", encoding="utf-8")
+    result = run(CHECK, "--hr", hr, "--lr", lr, "--scale", 2)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "HR files with no LR file" in result.stdout
+    assert "letter case differs" not in result.stdout
+    # the hint names the LR file pairing would use, not the one it leaves out
+    write_image(lr / "A.png", 16, 16)
+    (lr / "A.xmp").write_bytes(b"x")
+    result = run(CHECK, "--hr", hr, "--lr", lr, "--scale", 2)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "letter case differs from A.png" in result.stdout
+    assert "letter case differs from A.xmp" not in result.stdout
+
+
 def test_check_dataset_notes_alpha_and_grayscale_without_failing(
     tmp_path: Path,
 ) -> None:

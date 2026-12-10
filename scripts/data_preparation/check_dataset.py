@@ -363,9 +363,13 @@ def check_names(
         )
 
 
-def case_hint(stem: str, others: dict[str, str]) -> str:
-    match = others.get(stem.casefold())
-    return f" (letter case differs from {match})" if match else ""
+def case_hint(stem: str, others: dict[str, tuple[str, str]]) -> str:
+    """A hint naming the used file whose stem matches ``stem`` apart from case.
+
+    ``others`` maps each casefolded stem to that stem and its file name.
+    """
+    other_stem, name = others.get(stem.casefold(), (stem, ""))
+    return f" (letter case differs from {name})" if other_stem != stem else ""
 
 
 def collect_pairs(
@@ -412,8 +416,10 @@ def collect_pairs(
                     f"{hr.path(name)} (same name as {hr.path(kept).name} apart "
                     "from the extension)",
                 )
-        lr_stems = {stem_of(n).casefold(): n for n in lr.names}
-        hr_stems = {stem_of(n).casefold(): n for n in hr.names}
+        # only files that pairing uses: not sidecars or files left out for
+        # another file with the same name apart from the extension
+        lr_stems = {stem_of(n).casefold(): (stem_of(n), n) for n in pairing.lr_used}
+        hr_stems = {stem_of(n).casefold(): (stem_of(n), n) for n in pairing.hr_used}
         if templated and pairing.hr_only and not pairing.pairs:
             # training raises when no HR file in a folder pair finds its LR file
             hr_heading = (
@@ -437,9 +443,10 @@ def collect_pairs(
         for name in pairing.hr_only:
             want = templated_stem(stem_of(name), ds.filename_tmpl)
             report.add(hr_heading, f"{hr.path(name)}{case_hint(want, lr_stems)}")
-        hr_wanted = {
-            templated_stem(stem_of(n), ds.filename_tmpl).casefold(): n for n in hr.names
-        }
+        hr_wanted: dict[str, tuple[str, str]] = {}
+        for name in pairing.hr_used:
+            want = templated_stem(stem_of(name), ds.filename_tmpl)
+            hr_wanted[want.casefold()] = (want, name)
         for name in pairing.lr_only:
             hint = case_hint(stem_of(name), hr_wanted if templated else hr_stems)
             report.add(lr_heading, f"{lr.path(name)}{hint}")
