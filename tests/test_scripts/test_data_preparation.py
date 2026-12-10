@@ -681,3 +681,60 @@ def test_check_dataset_usage_errors_exit_2(tmp_path: Path, args: list[str]) -> N
     )
     assert result.returncode == 2, result.stdout + result.stderr
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("train", "message"),
+    [
+        ("", "is empty or not a mapping"),
+        (
+            (
+                "type: PairedImageDataset\n    dataroot_gt: ~nosuchuser9f3/hr\n"
+                "    dataroot_lq: lr"
+            ),
+            "Folder not found",
+        ),
+        (
+            (
+                "type: PairedImageDataset\n    dataroot_gt: hr\n    dataroot_lq: lr\n"
+                "    filename_tmpl: 5"
+            ),
+            "filename_tmpl must be text",
+        ),
+        ("type: PairedImageDataset\n    dataroot_gt: 5", "dataroot_gt must be"),
+    ],
+)
+def test_check_dataset_malformed_config_exits_2(
+    tmp_path: Path, train: str, message: str
+) -> None:
+    paired(tmp_path, ["a.png"])
+    config = tmp_path / "train.yml"
+    config.write_text(
+        f"name: test\nscale: 2\ndatasets:\n  train:\n    {train}\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, str(CHECK), "-opt", str(config)],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        check=False,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+    assert "error: " in result.stderr
+    assert message in result.stderr
+
+
+@pytest.mark.parametrize("filename_tmpl", ["{}{}", "{}_{x}", "{}{"])
+def test_check_dataset_unusable_filename_tmpl_exits_2(
+    tmp_path: Path, filename_tmpl: str
+) -> None:
+    paired(tmp_path, ["a.png"])
+    result = run(
+        CHECK, "--hr", tmp_path / "hr", "--lr", tmp_path / "lr", "--scale", 2,
+        "--filename-tmpl", filename_tmpl,
+    )  # fmt: skip
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+    assert "can't be filled in" in result.stderr

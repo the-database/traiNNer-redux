@@ -113,6 +113,15 @@ class Dataset:
     otf_reads_hr: bool = False
 
 
+def expand_home(path: Path) -> Path:
+    """``~`` expanded as the trainer's ``osp.expanduser`` does it.
+
+    Unlike ``Path.expanduser``, this leaves ``~user`` of an unknown user as it is
+    instead of raising, so the path is then reported as not found.
+    """
+    return Path(os.path.expanduser(path))
+
+
 def inspect(path: str) -> tuple[int, int, int]:
     """Decode the whole image as training loads it; return width, height, bands."""
     img: Any = vipsimfrompath(path)
@@ -147,13 +156,18 @@ def from_config(path: Path) -> Dataset:
         train = opt["datasets"]["train"]
     except (KeyError, TypeError):
         raise UsageError(f"{path} has no datasets: train: section.") from None
+    if not isinstance(train, dict):
+        raise UsageError(
+            f"The datasets: train: section of {path} is empty or not a mapping."
+        )
     kind = str(train.get("type", "")).lower()
     if train.get("meta_info") is not None:
         raise UsageError(
             "The training dataset uses meta_info, which this script doesn't read. "
             "Check its folders with --hr and --lr instead."
         )
-    if (train.get("io_backend") or {}).get("type", "disk") != "disk":
+    io_backend = train.get("io_backend") or {}
+    if not isinstance(io_backend, dict) or io_backend.get("type", "disk") != "disk":
         raise UsageError("Only datasets with io_backend type disk can be checked.")
     if kind not in PAIRED_TYPES + HR_ONLY_TYPES:
         raise UsageError(
@@ -166,14 +180,27 @@ def from_config(path: Path) -> Dataset:
         if value is None:
             return []
         values = value if isinstance(value, list) else [value]
-        return [Path(v).expanduser() for v in values]
+        if not all(isinstance(v, str) for v in values):
+            raise UsageError(
+                f"{key} must be a folder or a list of folders, not {value!r}"
+            )
+        return [expand_home(Path(v)) for v in values]
+
+    manifest = train.get("manifest")
+    if manifest is not None and not isinstance(manifest, str):
+        raise UsageError(f"manifest must be a file path, not {manifest!r}")
+    filename_tmpl = train.get("filename_tmpl", "{}")
+    if not isinstance(filename_tmpl, str):
+        raise UsageError(
+            f"filename_tmpl must be text such as '{{}}x4', not {filename_tmpl!r}"
+        )
 
     ds = Dataset(
         hr=folders("dataroot_gt"),
         lr=folders("dataroot_lq") if kind in PAIRED_TYPES else [],
-        manifest=Path(train["manifest"]) if train.get("manifest") else None,
+        manifest=Path(manifest) if manifest else None,
         scale=opt.get("scale"),
-        filename_tmpl=train.get("filename_tmpl", "{}"),
+        filename_tmpl=filename_tmpl,
         lq_size=size_option(train.get("lq_size"), "lq_size"),
         gt_size=size_option(train.get("gt_size"), "gt_size"),
         margin=OTF_MARGIN if kind in (OTF_TYPE, PAIRED_OTF_TYPE) else 0,
@@ -241,10 +268,17 @@ def validate(ds: Dataset) -> None:
             )
         if not folder.is_dir():
             raise UsageError(f"Folder not found: {folder}")
-    if ds.manifest is not None and not ds.manifest.expanduser().is_file():
+    if ds.manifest is not None and not expand_home(ds.manifest).is_file():
         raise UsageError(f"Manifest file not found: {ds.manifest}")
     if "{}" not in ds.filename_tmpl:
         raise UsageError(f"filename_tmpl {ds.filename_tmpl!r} needs a {{}}.")
+    try:
+        ds.filename_tmpl.format("x")
+    except (IndexError, KeyError, ValueError):
+        raise UsageError(
+            f"filename_tmpl {ds.filename_tmpl!r} can't be filled in: use one {{}} "
+            "and no other braces."
+        ) from None
     if ds.lq_size and ds.scale is None:
         raise UsageError("--lq-size on an HR-only dataset needs --scale.")
 
@@ -254,7 +288,7 @@ def read_manifest(path: Path, report: Report) -> list[tuple[Path, Path]]:
 
     Lines the trainer rejects are reported instead of stopping the check.
     """
-    path = path.expanduser()
+    path = expand_home(path)
     # the folder the manifest's path names, without following a symlinked
     # manifest to its target, as the trainer does
     base = Path(os.path.dirname(os.path.abspath(path)))
@@ -285,7 +319,7 @@ def read_manifest(path: Path, report: Report) -> list[tuple[Path, Path]]:
             if not fields[1] or not fields[2]:
                 report.add(heading, f"{where}: empty path")
                 continue
-            lr, hr = (base / Path(p).expanduser() for p in fields[1:3])
+            lr, hr = (base / expand_home(Path(p)) for p in fields[1:3])
             pairs.append((lr, hr))
     if not pairs and heading not in report.groups:
         report.add(heading, "the manifest lists no image pairs")
