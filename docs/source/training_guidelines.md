@@ -18,7 +18,7 @@ With multiple GPUs (DDP), only the first GPU's process reports `data wait`. If a
 
 To make loading faster:
 
-- **Pre-tile large images.** Each sample decodes a whole image to take one crop, so a 2040×1400 image costs far more than the 256×256 crop it provides. `scripts/data_preparation/tile_dataset.py` cuts images into tiles once (see [Dataset preparation](dataset_preparation.md#cutting-large-images-into-tiles)).
+- **Pre-tile large images.** Each sample decodes a whole image to take one crop, so a 2040×1400 image costs far more than the 256×256 crop it provides. `scripts/data_preparation/tile_dataset.py` cuts images into tiles once (see [Dataset preparation](dataset_preparation.md)).
 - **Change the dataset format** (see the next section).
 - **Add loader workers** (`datasets.train.num_worker_per_gpu`) if the CPU has free cores. At startup, training warns if the workers on this machine outnumber its usable CPU cores. With DDP it counts this machine's processes from `LOCAL_WORLD_SIZE`, which `torchrun` sets. Without it, it assumes one machine with no more processes than visible GPUs, which can undercount when each process sees only its own GPU, so the warning may not show.
 
