@@ -6,6 +6,7 @@ from traiNNer.data.video_degradations import (
     DVDDegrader,
     DVDParams,
     composite_roundtrip,
+    resample,
     rgb_to_ycbcr601,
     sample_dvd_params,
     subsample_420_left,
@@ -46,12 +47,14 @@ def _heavy(seed: int = 7) -> DVDParams:
         halo_radius=2.0,
         halo_amount=0.5,
         composite="notch",
+        composite_chroma_sigma=2.0,
         chroma_blur=1.0,
         chroma_shift=0.7,
         noise_sigma=2.0,
         gop=12,
-        q_lo=4,
-        q_hi=9,
+        q_i=4,
+        q_p=5,
+        q_b=8,
         x264_crf=24.0,
     )
 
@@ -80,20 +83,59 @@ def test_420_preserves_flat_chroma() -> None:
     np.testing.assert_allclose(upsample_420_left(sub, 10, 14), c, atol=1e-4)
 
 
-def test_composite_grey_has_no_chroma_and_colour_alternates() -> None:
-    grey = rgb_to_ycbcr601(np.full((16, 32, 3), 0.5, np.float32))
-    out = composite_roundtrip(grey, "notch", 1.0, 0.0, 0)
-    np.testing.assert_allclose(out, grey, atol=0.5)
-    # saturated vertical colour bars: cross-colour on their edges, dot crawl
-    bars = np.zeros((16, 32, 3), np.float32)
-    bars[:, 0:8] = (1, 0, 0)
-    bars[:, 8:16] = (0, 1, 0)
-    bars[:, 16:24] = (0, 0, 1)
-    bars[:, 24:32] = (1, 1, 0)
-    col = rgb_to_ycbcr601(bars)
-    a = composite_roundtrip(col.copy(), "notch", 1.0, 0.0, 0)
-    b = composite_roundtrip(col.copy(), "notch", 1.0, 0.0, 1)
-    assert not np.allclose(a, b)  # dot crawl / cross-colour flips per frame
+def _bars() -> np.ndarray:
+    bars = np.zeros((32, 64, 3), np.float32)
+    for k, rgb in enumerate(
+        ((0.8, 0.2, 0.2), (0.2, 0.8, 0.3), (0.3, 0.3, 0.8), (0.9, 0.8, 0.2))
+    ):
+        bars[:, 16 * k : 16 * (k + 1)] = rgb
+    return rgb_to_ycbcr601(bars)
+
+
+@pytest.mark.parametrize("decoder", ["notch", "comb"])
+def test_composite_flat_colour_decodes_clean(decoder: str) -> None:
+    for rgb in ((0.5, 0.5, 0.5), (0.8, 0.2, 0.2), (0.93, 0.76, 0.66)):
+        flat = rgb_to_ycbcr601(np.full((32, 64, 3), rgb, np.float32))
+        out = composite_roundtrip(flat, decoder, 2.5, 0.3, 0)
+        # no dot pattern, no desaturation, edges included
+        np.testing.assert_allclose(out, flat, atol=0.5)
+
+
+@pytest.mark.parametrize("decoder", ["notch", "comb"])
+def test_composite_artefacts_alternate_per_frame(decoder: str) -> None:
+    col = _bars()
+    a = composite_roundtrip(col, decoder, 2.0, 0.0, 0)
+    b = composite_roundtrip(col, decoder, 2.0, 0.0, 1)
+    assert np.abs(a - col).max() > 2  # visible artefacts at the transitions
+    assert np.abs(a - b)[..., 0].max() > 1  # dot crawl moves frame to frame
+
+
+@pytest.mark.parametrize("decoder", ["notch", "comb"])
+def test_composite_keeps_geometry(decoder: str) -> None:
+    # a thin white horizontal line on grey must not move vertically
+    img = np.full((32, 64, 3), 0.4, np.float32)
+    img[15] = 1.0
+    ycc = rgb_to_ycbcr601(img)
+    out = composite_roundtrip(ycc, decoder, 2.0, 0.0, 0)
+    prof = (out[:, 12:-12, 0] - out[0, 12:-12, 0].mean()).mean(1)
+    prof = np.clip(prof, 0, None)
+    assert abs((prof * np.arange(32)).sum() / prof.sum() - 15) < 0.05
+
+
+@pytest.mark.parametrize("name", ["box", "triangle", "cubic", "lanczos"])
+def test_resample_is_antialiased(name: str) -> None:
+    # stripes far above the LR Nyquist (period 2 HR px, 2.67x down) must vanish
+    x = np.arange(768, dtype=np.float32)
+    img = np.repeat((0.5 + 0.4 * np.cos(np.pi * x))[None, :, None], 64, 0)
+    img = np.repeat(img, 3, 2)
+    out = resample(img, (288, 28), name)
+    # point sampling leaves ~0.28; box/triangle leak a little, as real area
+    # and bilinear downscalers do
+    limit = {"box": 0.1, "triangle": 0.03, "cubic": 0.01, "lanczos": 0.01}[name]
+    assert out[:, 8:-8].std() < limit
+    # and flat stays flat
+    flat = resample(np.full((40, 90, 3), 0.3, np.float32), (36, 18), name)
+    np.testing.assert_allclose(flat, 0.3, atol=1e-5)
 
 
 def test_window_is_independent_of_how_the_stream_is_split() -> None:
@@ -131,7 +173,7 @@ def test_seed_changes_output() -> None:
 @pytest.mark.parametrize("seed", range(20))
 def test_sampled_params_run(seed: int) -> None:
     p = sample_dvd_params(seed)
-    assert 1 <= p.q_lo <= p.q_hi <= 16
+    assert 1 <= p.q_i <= p.q_p < p.q_b <= 28
     out = DVDDegrader().window(
         [("s", i) for i in range(3)],
         seed,
@@ -141,3 +183,48 @@ def test_sampled_params_run(seed: int) -> None:
         p,
     )
     assert all(np.isfinite(f).all() for f in out)
+
+
+def test_odd_size_and_bad_index_raise() -> None:
+    with pytest.raises(ValueError, match="even"):
+        DVDDegrader().window(
+            [("s", 0)], 1, (W + 1, H), lambda _k, i: SCENE[i], lambda _k: N
+        )
+    with pytest.raises(IndexError):
+        DVDDegrader().window(
+            [("s", N)], 1, (W, H), lambda _k, i: SCENE[i], lambda _k: N
+        )
+    with pytest.raises(IndexError):
+        DVDDegrader().window(
+            [("s", -1)], 1, (W, H), lambda _k, i: SCENE[i], lambda _k: N
+        )
+
+
+def test_returned_frames_do_not_alias_the_cache() -> None:
+    deg = DVDDegrader()
+    p = _heavy()
+    a = _window(deg, range(3), p)
+    ref = a[1].copy()
+    a[1][:] = 0
+    np.testing.assert_array_equal(_window(deg, range(1, 2), p)[0], ref)
+
+
+@pytest.mark.parametrize("n", [1, 5, 13])
+def test_short_scenes_and_tail_gops(n: int) -> None:
+    p = _heavy()
+    out = DVDDegrader().window(
+        [("s", i) for i in range(n)], 3, (W, H), lambda _k, i: SCENE[i], lambda _k: n, p
+    )
+    assert len(out) == n
+
+
+def test_quantiser_takes_effect() -> None:
+    p = replace(_heavy(), composite="", noise_sigma=0.0, x264_crf=0.0, halo_radius=0.0)
+    clean = replace(p, q_i=2, q_p=2, q_b=2)
+    coarse = replace(p, q_i=16, q_p=16, q_b=20)
+    a = np.stack(_window(DVDDegrader(), range(12), clean))
+    b = np.stack(_window(DVDDegrader(), range(12), coarse))
+    ref = np.stack(
+        _window(DVDDegrader(), range(12), replace(clean, q_i=1, q_p=1, q_b=1))
+    )
+    assert np.abs(b - ref).mean() > 3 * np.abs(a - ref).mean()
