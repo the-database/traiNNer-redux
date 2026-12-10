@@ -17,7 +17,10 @@ of the fixed offline presets. Each was fitted to the offline files:
   8 px with even duty, horizontal or at 45, 60, 120 and 135 degrees (stripe
   normals 90, 135, 150, 30 and 45), either
   crisp or softened (area-sampled, then Gaussian sigma 0-0.5 or about 1.1).
-  Here squares get random size, position, angle, period and softness.
+  Here each draw lays out a jittered grid of such squares on a 4K canvas
+  (random size, angle, period and softness per square), and a crop sees a
+  random window of it, so crops get square edges and bare background about
+  as often as crops of the offline files did.
 - Film grain: see :mod:`traiNNer.data.film_grain`.
 
 All operations act on float32 RGB in [0, 1]. Invert and the overlays are linear
@@ -43,15 +46,16 @@ import numpy as np
 from traiNNer.data.film_grain import GrainParams, grain_field, sample_grain_params
 
 PATTERN_BG = 253.0 / 255.0
+PATTERN_CANVAS = (3840.0, 2160.0)  # 4K px
 # stripe normal directions in the offline pattern (90 = horizontal lines)
 _PATTERN_ANGLES = (30.0, 45.0, 90.0, 135.0, 150.0)
 
 
 @dataclass(frozen=True)
 class PatternSquare:
-    cx: float  # centre, as a fraction of the canvas
+    cx: float  # centre on the 3840x2160 canvas, 4K px
     cy: float
-    side: float  # side, as a multiple of the crop's long side
+    side: float  # 4K px
     angle: float  # direction of the stripe normal, degrees (90 = horizontal)
     period: float  # 4K px
     blur: float  # 4K px
@@ -66,6 +70,8 @@ class ContentAug:
     flat_alpha: float = 0.0
     pattern: tuple[PatternSquare, ...] | None = None
     pattern_alpha: float = 0.0
+    # where the crop sits on the pattern canvas, (0, 0) top left to (1, 1)
+    pattern_offset: tuple[float, float] = (0.5, 0.5)
     grain: GrainParams | None = None
 
     @property
@@ -123,30 +129,48 @@ def sample_flat_color(rng: np.random.Generator) -> tuple[float, float, float]:
 
 
 def sample_pattern(rng: np.random.Generator) -> tuple[PatternSquare, ...]:
-    """Squares placed over a unit canvas; most crops see one edge or none."""
+    """A layout like ``allscanlines.png``: a jittered grid of squares.
+
+    The offline canvas had 2 rows of 5 squares, 650 px, covering about half
+    of it; this varies the grid (4-6 columns, 2 or 3 rows) and drops a few
+    squares (5 %).
+    """
+    cw, ch = PATTERN_CANVAS
+    cols, rows = int(rng.integers(4, 7)), int(rng.integers(2, 4))
+    base = float(rng.uniform(0.9, 1.15)) * min(
+        650.0, 0.85 * cw / cols, 0.85 * ch / rows
+    )
     squares = []
-    for _ in range(int(rng.integers(1, 4))):
-        if rng.random() < 0.6:
-            angle = float(_PATTERN_ANGLES[rng.integers(len(_PATTERN_ANGLES))])
-        else:
-            angle = float(rng.uniform(0.0, 180.0))
-        if rng.random() < 0.5:  # the offline grating
-            period = 8.0
-        else:
-            period = float(np.exp(rng.uniform(np.log(4.0), np.log(24.0))))
-        blur = float(
-            rng.uniform(0.0, 0.5) if rng.random() < 0.6 else rng.uniform(0.8, 1.4)
-        )
-        squares.append(
-            PatternSquare(
-                cx=float(rng.uniform(-0.1, 1.1)),
-                cy=float(rng.uniform(-0.1, 1.1)),
-                side=float(rng.uniform(0.6, 1.6)),  # times the crop's long side
-                angle=angle,
-                period=period,
-                blur=blur,
+    for r in range(rows):
+        for c in range(cols):
+            if rng.random() < 0.05:
+                continue
+            side = base * float(rng.uniform(0.95, 1.05))
+            jx = max(cw / cols - side, 0.0) / 2
+            jy = max(ch / rows - side, 0.0) / 2
+            if rng.random() < 0.6:
+                angle = float(_PATTERN_ANGLES[rng.integers(len(_PATTERN_ANGLES))])
+            else:
+                angle = float(rng.uniform(0.0, 180.0))
+            if rng.random() < 0.5:  # the offline grating
+                period = 8.0
+            else:
+                period = float(np.exp(rng.uniform(np.log(4.0), np.log(24.0))))
+            blur = float(
+                rng.uniform(0.0, 0.5) if rng.random() < 0.6 else rng.uniform(0.8, 1.4)
             )
-        )
+            squares.append(
+                PatternSquare(
+                    cx=float((c + 0.5) * cw / cols + rng.uniform(-jx, jx)),
+                    cy=float((r + 0.5) * ch / rows + rng.uniform(-jy, jy)),
+                    side=side,
+                    angle=angle,
+                    period=period,
+                    blur=blur,
+                )
+            )
+    if not squares:  # keep at least one
+        squares.append(PatternSquare(cw / 2, ch / 2, base, 90.0, 8.0, 0.0))
     return tuple(squares)
 
 
@@ -159,38 +183,51 @@ def sample_content_aug(rng: np.random.Generator, probs: ContentAugProbs) -> Cont
         flat_alpha = float(rng.uniform(0.15, 0.8))
     pattern = None
     pattern_alpha = 0.0
+    pattern_offset = (0.5, 0.5)
     if rng.random() < probs.pattern:
         pattern = sample_pattern(rng)
         pattern_alpha = float(rng.uniform(0.05, 0.5))
+        pattern_offset = (float(rng.random()), float(rng.random()))
     grain = None
     if rng.random() < probs.grain:
         grain = sample_grain_params(rng, probs.size_scale)
-    return ContentAug(invert, flat_color, flat_alpha, pattern, pattern_alpha, grain)
+    return ContentAug(
+        invert, flat_color, flat_alpha, pattern, pattern_alpha, pattern_offset, grain
+    )
 
 
 @lru_cache(maxsize=32)
 def render_pattern(
-    squares: tuple[PatternSquare, ...], w: int, h: int, size_scale: float = 1.0
+    squares: tuple[PatternSquare, ...],
+    w: int,
+    h: int,
+    size_scale: float = 1.0,
+    offset: tuple[float, float] = (0.5, 0.5),
 ) -> np.ndarray:
     """The pattern layer for a ``w`` x ``h`` crop, float32 in [0, 1].
 
-    Memoised (read-only result): a video stream reuses one layer every frame.
+    The crop is a window of the canvas (scaled by ``size_scale``) placed by
+    ``offset``. Memoised (read-only result): a video stream reuses one layer
+    every frame.
     """
     out = np.full((h, w), PATTERN_BG, np.float32)
-    long_side = max(w, h)
+    s = size_scale
+    ox = offset[0] * max(PATTERN_CANVAS[0] * s - w, 0.0)
+    oy = offset[1] * max(PATTERN_CANVAS[1] * s - h, 0.0)
     ss = 4  # supersampling for area-sampled stripe edges
     for sq in squares:
-        side = sq.side * long_side
-        x0 = round(sq.cx * w - side / 2)
-        y0 = round(sq.cy * h - side / 2)
+        side = sq.side * s
+        x0 = round(sq.cx * s - ox - side / 2)
+        y0 = round(sq.cy * s - oy - side / 2)
         x1, y1 = round(x0 + side), round(y0 + side)
         cx0, cy0, cx1, cy1 = max(x0, 0), max(y0, 0), min(x1, w), min(y1, h)
         if cx1 <= cx0 or cy1 <= cy0:
             continue
         period = max(sq.period * size_scale, 2.0)
         t = np.radians(sq.angle)
-        ys = (np.arange((cy1 - cy0) * ss, dtype=np.float32) + 0.5) / ss + cy0
-        xs = (np.arange((cx1 - cx0) * ss, dtype=np.float32) + 0.5) / ss + cx0
+        # stripe phase follows the canvas, so crops agree with the full frame
+        ys = (np.arange((cy1 - cy0) * ss, dtype=np.float32) + 0.5) / ss + (cy0 + oy)
+        xs = (np.arange((cx1 - cx0) * ss, dtype=np.float32) + 0.5) / ss + (cx0 + ox)
         u = xs[None, :] * np.float32(np.cos(t)) + ys[:, None] * np.float32(np.sin(t))
         g = np.where(
             np.mod(u, period) < period / 2, np.float32(0.0), np.float32(PATTERN_BG)
@@ -245,7 +282,9 @@ def apply_content_aug(
         if lr is not None:
             lr = (1 - a) * lr + a * k
     if aug.pattern is not None:
-        p = render_pattern(aug.pattern, hw, hh, size_scale)[..., None]
+        p = render_pattern(aug.pattern, hw, hh, size_scale, aug.pattern_offset)[
+            ..., None
+        ]
         a = np.float32(aug.pattern_alpha)
         hr = (1 - a) * hr + a * p
         if lr is not None:

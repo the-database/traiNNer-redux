@@ -15,6 +15,7 @@ from traiNNer.data.content_augment import (
     apply_content_aug_lr_only,
     render_pattern,
     sample_content_aug,
+    sample_pattern,
     seeded_rng,
     to_unit_float,
 )
@@ -55,7 +56,7 @@ ALL = ContentAug(
     invert=True,
     flat_color=(0.2, 0.4, 0.6),
     flat_alpha=0.3,
-    pattern=(PatternSquare(0.5, 0.5, 0.8, 30.0, 8.0, 1.1),),
+    pattern=(PatternSquare(1920.0, 1080.0, 100.0, 30.0, 8.0, 1.1),),
     pattern_alpha=0.25,
     grain=GRAIN,
 )
@@ -90,22 +91,41 @@ def test_flat_color_is_exact_normal_blend() -> None:
 
 
 def test_pattern_layout_period_and_background() -> None:
-    sq = PatternSquare(0.5, 0.5, 0.5, 90.0, 8.0, 0.0)  # horizontal lines
+    # crop at the canvas centre (default offset); square spans px 32-96
+    sq = PatternSquare(1920.0, 1080.0, 64.0, 90.0, 8.0, 0.0)  # horizontal lines
     p = render_pattern((sq,), 128, 128)
     assert p[0, 0] == pytest.approx(PATTERN_BG)  # outside the square
-    col = p[40:88, 64]
+    col = p[48:80, 64]
     assert np.all(np.isclose(col, 0.0) | np.isclose(col, PATTERN_BG))
     # 4 px on, 4 px off
     np.testing.assert_allclose(col[:-8], col[8:], atol=1e-6)
     assert (col < 0.5).mean() == pytest.approx(0.5)
     # softened and rotated gratings stay in range with intermediate values
-    soft = render_pattern((PatternSquare(0.5, 0.5, 0.9, 45.0, 8.0, 1.1),), 96, 96)
+    soft = render_pattern(
+        (PatternSquare(1920.0, 1080.0, 86.0, 45.0, 8.0, 1.1),), 96, 96
+    )
     mid = soft[30:66, 30:66]
     assert 0.0 <= soft.min() and soft.max() <= PATTERN_BG + 1e-6
     assert ((mid > 0.15) & (mid < 0.85)).mean() > 0.3
-    # size_scale halves the period
-    half = render_pattern((sq,), 128, 128, size_scale=0.5)[40:88, 64]
+    # size_scale halves the period (and the square: px 48-80)
+    half = render_pattern((sq,), 128, 128, size_scale=0.5)[48:80, 64]
     np.testing.assert_allclose(half[:-4], half[4:], atol=1e-6)
+
+
+def test_pattern_layout_like_offline_canvas() -> None:
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        sq = sample_pattern(rng)
+        # full 4K frame: a grid of squares over about half the canvas
+        full = render_pattern(sq, 960, 540, size_scale=0.25)
+        cover = (np.abs(full - PATTERN_BG) > 1e-4).mean()
+        assert 4 <= len(sq) <= 18
+        assert 0.12 < cover < 0.85
+        # a crop is the matching window of the full frame (offset 0.25, 0.5
+        # puts it at px 224, 238); edges differ only by blur border handling
+        win = render_pattern(sq, 64, 64, 0.25, (0.25, 0.5))
+        ref = full[238:302, 224:288]
+        assert np.abs(win - ref)[8:-8, 8:-8].max() < 0.02
 
 
 @pytest.mark.parametrize("sigma", RESOLVE_SIZES)
