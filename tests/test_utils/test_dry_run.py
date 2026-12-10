@@ -87,7 +87,7 @@ def test_report() -> None:
     assert format_dry_run_report(_result()).splitlines() == [
         (
             "Dry run finished. Timed 50 updates after 10 warmup updates, which took "
-            "12.3 s (data loader startup, compiling, CUDA graph setup)."
+            "12.3 s (data loader startup, plus compiling and CUDA graph recording when they're on)."
         ),
         "  Speed: 5.00 updates/s, 80.0 samples/s (16 image pairs per update)",
         "  Data wait: 5% of the timed updates were spent waiting for the data loader",

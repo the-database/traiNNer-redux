@@ -177,7 +177,7 @@ def format_dry_run_report(r: DryRunResult) -> str:
             (
                 f"Dry run finished. Timed {r.updates:,} updates after "
                 f"{r.warmup_updates:,} warmup updates, which took {r.warmup_s:.1f} s "
-                f"(data loader startup, compiling, CUDA graph setup){warmup_note}."
+                f"(data loader startup, plus compiling and CUDA graph recording when they're on){warmup_note}."
             ),
             (
                 f"  Speed: {updates_per_s:.2f} updates/s, {samples_per_s:.1f} "
