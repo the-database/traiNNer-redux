@@ -1624,11 +1624,12 @@ class SRModel(BaseModel):
         weight_map = torch.zeros_like(output)
 
         hr_tile = tile_size * scale
-        wy = torch.linspace(0, 1, hr_tile, device=lq.device)
-        wx = torch.linspace(0, 1, hr_tile, device=lq.device)
-        wy = 1 - torch.abs(wy - 0.5) * 2
-        wx = 1 - torch.abs(wx - 0.5) * 2
-        weight = torch.outer(wy, wx).unsqueeze(0).unsqueeze(0)
+        # Linear ramp sampled at pixel centers, highest in the middle of the
+        # tile. It never reaches 0: a pixel covered by only one tile (the image
+        # border, or every seam with tile_overlap 0) must keep that tile's output.
+        ramp = (torch.arange(hr_tile, device=lq.device) + 0.5) / hr_tile
+        ramp = 1 - torch.abs(ramp - 0.5) * 2
+        weight = torch.outer(ramp, ramp).unsqueeze(0).unsqueeze(0)
 
         stride = tile_size - tile_overlap
         tiles_y = max(1, (h_pad - tile_overlap + stride - 1) // stride)
