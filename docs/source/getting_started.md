@@ -73,6 +73,24 @@ python train.py --auto_resume -opt ./options/train/SPAN/2x_my_model.yml
 
 To pause training, press `ctrl+C` or close the command window. To resume training, run the same command that was used to start training. The `--auto_resume` flag will resume training from when it was paused.
 
+##### Check speed and VRAM before a long run
+
+Add `--dry-run` to find out whether a config fits in VRAM, and how fast it trains, before starting a long run:
+```
+venv\Scripts\activate
+python train.py --dry-run -opt ./options/train/SPAN/2x_my_model.yml
+```
+
+This builds the datasets, model, losses and optimizers as a real run does, runs at least 10 warmup updates, then times 50 updates and prints:
+- the speed in updates per second and samples per second;
+- the share of the timed updates spent waiting for the data loader;
+- the peak VRAM, measured the same way as `peak VRAM` in the training log;
+- how long `total_iter` updates would take at that speed, without saves and validation.
+
+The warmup covers the data loader's startup, `use_compile`, and CUDA graph recording. With `use_cuda_graph: auto`, the warmup lasts until the CUDA graph trial has decided whether to keep the graph. To time a different number of updates, give it after the flag, such as `--dry-run 200`. If the config doesn't fit, the dry run says so, with the peak VRAM it reached, and exits with an error.
+
+A dry run writes nothing: no folder in `experiments` or `tb_logger`, no log file, and an existing experiment with the same name isn't touched. It always starts from scratch, so `--auto_resume` and `resume_state` are ignored. Validation datasets are built, but validation isn't run, so the memory and time it takes aren't included. It runs on a single GPU, without `torchrun`.
+
 ##### Multi GPU
 
 Run the following command to start training with multiple GPUs. Change `--nproc-per-node 4` to the number of GPUs you want to use for training.
