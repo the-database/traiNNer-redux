@@ -4,6 +4,8 @@ requires-python = ">=3.12"
 dynamic = ["version"]
 dependencies = [
 "antialiased_cnns",
+# PyAV: real MPEG-2 / H.264 round trips for the DVD video degradations
+"av>=19",
 "einops",
 "ema-pytorch",
 "msgspec>=0.22.0",
