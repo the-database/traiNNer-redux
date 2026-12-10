@@ -162,8 +162,10 @@ class Listing:
     """Files below a folder, as the trainer's ``scandir(recursive=True)`` finds them.
 
     ``names`` are relative paths with ``/`` separators, sorted. ``broken`` lists
-    entries that are neither files nor folders, such as links to missing files,
-    which make the trainer's folder scan fail.
+    the entries that the trainer's folder scan stops on with an error: files whose
+    names start with a dot (such as ``.DS_Store``) and entries that are neither
+    files nor folders, such as links to missing files. The scan tries to open
+    them as folders.
     """
 
     root: Path
@@ -175,10 +177,9 @@ class Listing:
 
 
 def list_folder(root: Path) -> Listing:
-    """Every file below ``root``, skipping names that start with a dot.
-
-    Folders whose names start with a dot are searched, as the trainer does.
-    """
+    """Every file below ``root``; files whose names start with a dot go to
+    ``broken``. Folders whose names start with a dot are searched, as the trainer
+    does."""
     listing = Listing(root)
 
     def walk(folder: Path, prefix: str) -> None:
@@ -189,7 +190,7 @@ def list_folder(root: Path) -> Listing:
                     listing.names.append(rel)
                 elif entry.is_dir():
                     walk(Path(entry.path), rel + "/")
-                elif not entry.name.startswith("."):
+                else:
                     listing.broken.append(rel)
 
     walk(root, "")

@@ -64,7 +64,7 @@ HR_ONLY_TYPES = ("realesrgandataset", "singlegtdataset")
 
 UNREADABLE = "Files that can't be read as images"
 SAME_NAME = "Files with the same name apart from the extension or letter case"
-BROKEN = "Entries that are neither files nor folders, such as broken links (the trainer's folder scan stops on them)"
+BROKEN = "Hidden files (names starting with a dot) and broken links: the trainer's folder scan stops with an error on them"
 RATIO = "Pairs where the HR image isn't exactly scale times the LR image (training stops on them)"
 GRAY_COLOR = "Pairs where one image is grayscale and the other is color"
 ALPHA = "Images with an alpha channel (training drops the alpha channel)"

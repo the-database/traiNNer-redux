@@ -321,7 +321,7 @@ def main() -> int:
     for name in others:
         report.add("Skipped: not an image file", str(listing.path(name)))
     for name in listing.broken:
-        report.add("Skipped: neither a file nor a folder", str(listing.path(name)))
+        report.add("Skipped: hidden file or broken link", str(listing.path(name)))
 
     jobs: list[tuple[Path, Path]] = []
     by_key: dict[str, list[str]] = {}

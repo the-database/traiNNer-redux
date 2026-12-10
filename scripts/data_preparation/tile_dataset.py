@@ -271,6 +271,8 @@ def main() -> int:
     hr_images, others = split_images(hr_listing.names)
     for name in others:
         report.add("Skipped: not an image file", str(hr_listing.path(name)))
+    for name in hr_listing.broken:
+        report.add("Skipped: hidden file or broken link", str(hr_listing.path(name)))
 
     # (hr name, lr name or None)
     sources: list[tuple[str, str | None]]
