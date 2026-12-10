@@ -4,6 +4,24 @@
 ## Overview
 [traiNNer-redux](https://trainner-redux.readthedocs.io/en/latest/index.html) is a deep learning training framework for image super resolution and restoration which allows you to train PyTorch models for upscaling and restoring images and videos. NVIDIA graphics card is recommended, but AMD works on Linux machines with ROCm.
 
+## Quick start
+1. Install Python 3.12, 3.13 or 3.14 and clone this repository. Then, in the traiNNer-redux folder, double click `install.bat` on Windows, or run `chmod +x install.sh && ./install.sh` on Linux. This installs the dependencies into a new `venv` folder. See [getting started](https://trainner-redux.readthedocs.io/en/latest/getting_started.html#initial-setup) for details.
+2. From the traiNNer-redux folder, activate the virtual environment, create a config from the SPAN_S template and start training on the small sample dataset in `datasets/`, which the templates point to. On Windows:
+   ```
+   venv\Scripts\activate
+   python train.py --new span_s --name test_SPAN_S
+   python train.py --auto_resume -opt options\train\SPAN\test_SPAN_S.yml
+   ```
+   On Linux:
+   ```
+   source venv/bin/activate
+   python train.py --new span_s --name test_SPAN_S
+   python train.py --auto_resume -opt options/train/SPAN/test_SPAN_S.yml
+   ```
+   Training needs a CUDA-capable GPU (NVIDIA, or AMD with ROCm on Linux), so it doesn't run on macOS. Press `ctrl+C` to stop, and run the same command again to resume.
+3. Output goes to `experiments/test_SPAN_S/`: the trained models in `models/`, the state for resuming in `training_states/`, and the training log. TensorBoard logs are in `tb_logger/test_SPAN_S/`, and `tensorboard --logdir tb_logger` shows them.
+4. To train on your own images, create a config with your own `--name` (and `--scale`, `--gan` or `--otf` if needed), then set your dataset paths in it. Run `python train.py --new` to list all architecture variants. See [getting started](https://trainner-redux.readthedocs.io/en/latest/getting_started.html) for the full guide and the [config reference](https://trainner-redux.readthedocs.io/en/latest/config_reference.html) for every option.
+
 ## Usage Instructions
 Please see the [getting started](https://trainner-redux.readthedocs.io/en/latest/getting_started.html) page for instructions on how to use traiNNer-redux.
 
