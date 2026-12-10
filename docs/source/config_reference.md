@@ -341,9 +341,9 @@
   Probability of applying precomputed full-frame core/held v2 skip traces to a recurrent training window (default 1.0).
 
   Type: float
-### recurrent_full_scene_prob
+### recurrent_long_span_prob
 
-  Probability of drawing a full-length (cut-exempt) span for long-horizon recurrent stability training.
+  Probability that a recurrent stream slot draws a long span for long-horizon stability training: as many frames as the scene has, placed so every frame is equally likely to be covered (a span starting mid-scene is cut short at its end, so it averages about half a scene), and exempt from mid-window cuts. Other spans are max(2T, 16) to max(8T, 64) frames long, for window length T.
 
   Type: float
 ### recurrent_held_tile_thresh

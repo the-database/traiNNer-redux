@@ -293,6 +293,9 @@ class SRModel(BaseModel):
         self._recurrent_cut_mask: Tensor | None = None
         self._recurrent_slot_key: tuple[int, ...] | None = None
         self._recurrent_scene_key: str | None = None
+        # Whether any rank had a kept (non-skipped) frame in any microbatch of the
+        # current optimizer update; an update without one takes no optimizer step.
+        self._recurrent_update_kept: bool = False
 
         if self.is_train and self.opt.train:
             # define network net_d if GAN is enabled
@@ -959,13 +962,19 @@ class SRModel(BaseModel):
             sm = data.get("skip_mask")
             cm = data.get("cut_mask")
             self._recurrent_reset_mask = (
-                rm.to(self.device, non_blocking=True) if isinstance(rm, Tensor) else None
+                rm.to(self.device, non_blocking=True)
+                if isinstance(rm, Tensor)
+                else None
             )
             self._recurrent_skip_mask = (
-                sm.to(self.device, non_blocking=True) if isinstance(sm, Tensor) else None
+                sm.to(self.device, non_blocking=True)
+                if isinstance(sm, Tensor)
+                else None
             )
             self._recurrent_cut_mask = (
-                cm.to(self.device, non_blocking=True) if isinstance(cm, Tensor) else None
+                cm.to(self.device, non_blocking=True)
+                if isinstance(cm, Tensor)
+                else None
             )
             slot_field = data.get("stream_slot")
             if isinstance(slot_field, Tensor):
@@ -1192,6 +1201,31 @@ class SRModel(BaseModel):
         if self.net_g_ema is not None and apply_gradient:
             self.net_g_ema.update()
 
+    def _recurrent_global_skip_flags(
+        self, all_skipped: bool, device: torch.device
+    ) -> tuple[bool, bool]:
+        """``(any rank all-skipped, any rank kept a frame)`` for this microbatch.
+
+        One small all-reduce under DDP, so every rank makes the same choice about
+        the GAN/D update and the optimizer step; without DDP, this rank's own."""
+        if not (self.opt.dist and torch.distributed.is_initialized()):
+            return all_skipped, not all_skipped
+        flags = torch.tensor(
+            [float(all_skipped), float(not all_skipped)], device=device
+        )
+        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
+        any_skipped, any_kept = flags.tolist()
+        return any_skipped > 0, any_kept > 0
+
+    @staticmethod
+    def zero_param_touch(net: nn.Module, device: torch.device) -> Tensor:
+        """A zero that depends on every trainable parameter of ``net``, so a
+        backward through it gives each one a (zero) gradient."""
+        params = [p for p in net.parameters() if p.requires_grad]
+        if not params:
+            return torch.zeros((), device=device)
+        return torch.stack([p.reshape(-1)[0] for p in params]).sum() * 0.0
+
     def _d_grad_penalty(self, img: Tensor) -> Tensor:
         """The gradient penalty of net_d at ``img`` (R1 for real images, R2 for
         generated ones): see ``input_gradient_penalty``."""
@@ -1243,6 +1277,7 @@ class SRModel(BaseModel):
                 self.grad_sync.sync_buffers(self.get_bare_model(self.net_d))
 
         skip_d_update = False
+        rec_skip_gan = False
 
         # With reuse_d_fake_forward, the generator's GAN loss runs D on a detached copy
         # of the output with D's parameters trainable, and D's update reuses that
@@ -1319,7 +1354,11 @@ class SRModel(BaseModel):
                     )
                     self._recurrent_train_states[slot_key] = next_state.detach()
                     b_r, t_r = raw_seq.shape[0], raw_seq.shape[1]
-                    gt_r = gt if gt.ndim == 5 else gt.unsqueeze(1).expand(-1, t_r, -1, -1, -1)
+                    gt_r = (
+                        gt
+                        if gt.ndim == 5
+                        else gt.unsqueeze(1).expand(-1, t_r, -1, -1, -1)
+                    )
                     out_flat_all = pixelformat2rgb_pt(
                         raw_seq.reshape(b_r * t_r, *raw_seq.shape[2:]),
                         gt_r.reshape(b_r * t_r, *gt_r.shape[2:]),
@@ -1337,7 +1376,6 @@ class SRModel(BaseModel):
                         slot_has_kept = keep_2d.any(dim=1)
                         if not bool(slot_has_kept.any()):
                             rec_all_skipped = True
-                            skip_d_update = True
                             output = output_seq[:, -1]
                             gt_spatial = gt_r[:, -1]
                             lq_center_rgb = lq_rgb[:, -1]
@@ -1367,6 +1405,18 @@ class SRModel(BaseModel):
                         lq_center_rgb = lq_rgb[:, -1]
                         rec_flat_out = out_flat_all
                         rec_flat_gt = gt_flat_all
+                    # Skips differ per rank, so under DDP every decision that changes
+                    # which collectives run is taken from all ranks' flags: if any
+                    # rank's microbatch is all-skipped, every rank leaves out the GAN
+                    # term and the D update for it (D's forwards and backwards then
+                    # match), and the update steps only if some rank kept a frame.
+                    rec_skip_gan, rec_any_kept = self._recurrent_global_skip_flags(
+                        rec_all_skipped, output.device
+                    )
+                    self._recurrent_update_kept |= rec_any_kept
+                    if rec_skip_gan:
+                        skip_d_update = True
+                        reuse_fake = False
                 # Without a temporal loss only the center frame is used, so the
                 # generator runs on its window alone, not on all k_frames windows.
                 elif is_temporal_seq and not self.has_temporal_loss:
@@ -1403,7 +1453,9 @@ class SRModel(BaseModel):
 
                 lq_target = None
 
-                for label, loss in ([] if rec_all_skipped else self.losses.items()):
+                for label, loss in [] if rec_all_skipped else self.losses.items():
+                    if rec_skip_gan and label == "l_g_gan":
+                        continue
                     is_temporal_loss = bool(getattr(loss, "is_temporal", False))
 
                     if is_temporal_loss:
@@ -1579,6 +1631,16 @@ class SRModel(BaseModel):
                             l_g_total += aux_loss
                             loss_dict[aux_label] = aux_loss
 
+                # Under DDP every G parameter must get a gradient in every backward:
+                # with skipped frames, the recurrent gates (and some backbone
+                # weights) reach only the carried state, not the loss, and DDP then
+                # never finishes its reduction (or hangs a rank that skipped fewer).
+                if self.is_recurrent and self.opt.dist:
+                    touch = self.zero_param_touch(self.net_g, output.device)
+                    l_g_total = l_g_total + touch
+                    if l_g_rest is not None:
+                        l_g_rest = l_g_rest + touch
+
                 # A non-finite loss makes the grads non-finite, and the GradScaler then
                 # skips the optimizer step on the GPU. check_nonfinite_losses()
                 # reads the streak back at the log interval.
@@ -1598,21 +1660,15 @@ class SRModel(BaseModel):
                 assert not reuse_fake or l_g_gan_term is not None, (
                     "reuse_d_fake_forward needs l_g_gan to return a tensor"
                 )
-                if rec_all_skipped or not l_g_backward.requires_grad:
-                    loss_dict["rec_skipped_batch"] = torch.tensor(
-                        1.0, device=output.device
+                if rec_all_skipped:
+                    loss_dict["rec_skipped_batch"] = torch.ones(
+                        (), device=output.device
                     )
-                    if self.opt.dist:
-                        # Keep DDP gradient all-reduce collectives in lockstep across ranks
-                        zero_g = sum(
-                            (
-                                p.sum() * 0.0
-                                for p in self.net_g.parameters()
-                                if p.requires_grad
-                            ),
-                            torch.zeros((), device=output.device),
-                        )
-                        self.scaler_g.scale(zero_g).backward()
+                if not l_g_backward.requires_grad:
+                    # Nothing trainable in this microbatch (all-skipped, single
+                    # process): no backward. Under DDP the touch term above keeps
+                    # one, so every rank runs the same collectives.
+                    pass
                 elif l_g_gan_term is not None:
                     assert d_fake_in is not None and l_g_rest is not None
                     # The same gradients as backward() of the guarded total, in two
@@ -1647,7 +1703,18 @@ class SRModel(BaseModel):
                     g_grads = [
                         p.grad for p in self.net_g.parameters() if p.grad is not None
                     ]
-                    if g_grads:
+                    rec_update_empty = (
+                        self.is_recurrent
+                        and lq.ndim == 5
+                        and not self._recurrent_update_kept
+                    )
+                    self._recurrent_update_kept = False
+                    if rec_update_empty:
+                        # No rank kept a frame in this update: the gradients are
+                        # all zero (DDP's touch term), so stepping would only apply
+                        # weight decay and momentum.
+                        self.optimizer_g.zero_grad(set_to_none=set_to_none)
+                    if g_grads and not rec_update_empty:
                         if self.grad_sync is not None:
                             self.grad_sync.all_reduce_grads(
                                 self.get_bare_model(self.net_g)
@@ -1788,44 +1855,41 @@ class SRModel(BaseModel):
                 self.optimizer_d.zero_grad(set_to_none=set_to_none)
                 # adaptive_d may have skipped the previous D update
                 self.optimizers_skipped[-1] = False
-        elif self.net_d is not None and rec_all_skipped:
-            if self.opt.dist:
-                for p in self.net_d.parameters():
-                    p.requires_grad = True
-                zero_d = sum(
-                    (
-                        p.sum() * 0.0
-                        for p in self.net_d.parameters()
-                        if p.requires_grad
-                    ),
-                    torch.zeros((), device=output.device),
-                )
-                self.scaler_d.scale(zero_d).backward()
-            if apply_gradient:
-                assert self.optimizer_d is not None
-                d_grads = [
-                    p.grad for p in self.net_d.parameters() if p.grad is not None
-                ]
-                if d_grads:
-                    if self.grad_sync is not None:
-                        self.grad_sync.all_reduce_grads(
-                            self.get_bare_model(self.net_d)
-                        )
-                    self.scaler_d.unscale_(self.optimizer_d)
-                    grad_norm_d = get_total_norm(d_grads, foreach=True).detach()
-                    loss_dict["grad_norm_d"] = grad_norm_d
-                    if self.grad_clip:
-                        clip_grads_with_norm_(
-                            self.net_d.parameters(),
-                            self.grad_clip_max_norm,
-                            grad_norm_d,
-                            foreach=True,
-                        )
-                    self.scaler_d.step(self.optimizer_d)
-                    update_grad_scaler(self.scaler_d, self.use_loss_scaling)
-                    loss_dict["scale_d"] = grad_scaler_scale(self.scaler_d)
-                    self.optimizer_d.zero_grad(set_to_none=set_to_none)
-                    self.optimizers_skipped[-1] = False
+        elif (
+            self.net_d is not None
+            and cri_gan is not None
+            and self.optimizer_d is not None
+            and rec_skip_gan
+            and apply_gradient
+        ):
+            # Every rank left D out of this (last) microbatch. D's gradients from the
+            # update's earlier microbatches still need their step, and under DDP
+            # their all-reduce: those backwards ran under no_sync, and the one that
+            # would have synced them was this microbatch's.
+            d_grads = [p.grad for p in self.net_d.parameters() if p.grad is not None]
+            if d_grads:
+                if self.grad_sync is not None:
+                    self.grad_sync.all_reduce_grads(self.get_bare_model(self.net_d))
+                elif self.opt.dist and isinstance(self.net_d, DistributedDataParallel):
+                    world = torch.distributed.get_world_size()
+                    for g in d_grads:
+                        torch.distributed.all_reduce(g)
+                        g.div_(world)
+                self.scaler_d.unscale_(self.optimizer_d)
+                grad_norm_d = get_total_norm(d_grads, foreach=True).detach()
+                loss_dict["grad_norm_d"] = grad_norm_d
+                if self.grad_clip:
+                    clip_grads_with_norm_(
+                        self.net_d.parameters(),
+                        self.grad_clip_max_norm,
+                        grad_norm_d,
+                        foreach=True,
+                    )
+                self.scaler_d.step(self.optimizer_d)
+                update_grad_scaler(self.scaler_d, self.use_loss_scaling)
+                loss_dict["scale_d"] = grad_scaler_scale(self.scaler_d)
+                self.optimizer_d.zero_grad(set_to_none=set_to_none)
+                self.optimizers_skipped[-1] = False
 
         # detached, so the autograd graph of this step is freed now
         loss_dict = {

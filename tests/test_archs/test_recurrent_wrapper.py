@@ -3,7 +3,6 @@ from pathlib import Path
 import onnx
 import pytest
 import torch
-
 from scripts.onnx.export_recurrent_onnx import export_recurrent_step_onnx
 from traiNNer.archs.fdat_arch import fdat_tiny
 from traiNNer.archs.recurrent_wrapper_arch import RecurrentWrapper, recurrent_wrapper
@@ -145,14 +144,16 @@ def test_stateful_sampler_and_held_skip_mask() -> None:
         moving[t, :, 0:8, x0 : x0 + 8] = 1.0
     assert not compute_held_skip_mask(moving).any()
 
-    # Slow 0.25-level/frame fade must NOT be skipped (fade guard catches it)
-    fade = torch.stack([torch.full((3, 16, 16), 0.5 + t * (0.25 / 255.0)) for t in range(8)])
+    # A slow fade (2 RGB levels/frame: luma moves 1-2 code values, under T) must NOT
+    # be skipped: the fade guard catches it. Frames are compared as libaji sees them,
+    # as 8-bit limited-range NV12, so a sub-code-value fade is not representable.
+    fade = torch.stack([torch.full((3, 16, 16), 0.5 + t * (2.0 / 255.0)) for t in range(8)])
     assert not compute_held_skip_mask(fade).any()
 
-    # Regional 16x16 fade (0.4 level/frame in one quadrant) must NOT be skipped (4x4 luma grid)
+    # Regional 16x16 fade (2 levels/frame in one region) must NOT be skipped (4x4 luma grid)
     reg_fade = torch.full((24, 3, 64, 64), 0.5)
     for t in range(24):
-        reg_fade[t, :, :16, :16] = 0.5 + t * (0.4 / 255.0)
+        reg_fade[t, :, :16, :16] = 0.5 + t * (2.0 / 255.0)
     assert int(compute_held_skip_mask(reg_fade).sum().item()) == 0
 
     # Noisy holds on threes (~1-level uniform noise) SHOULD skip most held frames
@@ -172,17 +173,17 @@ def test_stateful_sampler_and_held_skip_mask() -> None:
     assert skips_la.shape == (6,)
     assert skips_la[4].item() is True and skips_la[5].item() is True
 
-    # Per-plane worst tile: a blue-only +7 level change in one 8x8 tile must NOT be skipped
-    # (RGB-averaged would give 7/3 = 2.33 <= 2.5, per-plane gives 7.0 > 2.5)
+    # Per-plane worst tile: a blue-only +7 level change over one chroma tile (16x16
+    # luma pixels at 4:2:0) must NOT be skipped. Luma moves under one code value;
+    # Cb moves ~3 code values, over T, in its own 8x8 chroma tile.
     blue_shift = torch.full((8, 3, 32, 32), 0.5)
-    blue_shift[1:, 2, :8, :8] += 7.0 / 255.0
+    blue_shift[1:, 2, :16, :16] += 7.0 / 255.0
     assert not compute_held_skip_mask(blue_shift)[1].item()
 
 
 def test_paired_video_dataset_stream_spec(tmp_path: Path) -> None:
     import numpy as np
     from PIL import Image
-
     from traiNNer.data.paired_video_dataset import PairedVideoDataset
     from traiNNer.utils.redux_options import DatasetOptions
 
@@ -218,7 +219,7 @@ def test_paired_video_dataset_stream_spec(tmp_path: Path) -> None:
         reset_prob=0.0,
         cut_prob=0.0,
         held_skip_prob=1.0,
-        full_scene_prob=1.0,
+        long_span_prob=1.0,
         batches_per_epoch=6,
         seed=0,
     )
@@ -236,8 +237,8 @@ def test_paired_video_dataset_stream_spec(tmp_path: Path) -> None:
                 saw_cross_window_hold = True
                 break
     assert saw_cross_window_hold
-    # Disk cache file was written under lr/.held_traces_v2/
-    cache_files = list((d_lr / ".held_traces_v2").glob("*.json"))
+    # Disk cache file was written under lr/.held_traces_v3/
+    cache_files = list((d_lr / ".held_traces_v3").glob("*.json"))
     assert len(cache_files) == 1
 
 
@@ -296,7 +297,7 @@ def test_all_skipped_window_and_uniform_span_deciles() -> None:
     assert torch.equal(st1.h, st0.h)
     assert rec.get_aux_losses(0) == {}
 
-    # 2. Uniform decile coverage with full_scene_prob=0.2 (max/min decile ratio < 1.25)
+    # 2. Uniform decile coverage with long_span_prob=0.2 (max/min decile ratio < 1.25)
     scenes = {
         f"s{i}": [(f"lq_{i}_{j}.png", f"hr_{i}_{j}.png") for j in range(100)]
         for i in range(10)
@@ -309,7 +310,7 @@ def test_all_skipped_window_and_uniform_span_deciles() -> None:
         reset_prob=0.1,
         cut_prob=0.05,
         held_skip_prob=0.0,
-        full_scene_prob=0.2,
+        long_span_prob=0.2,
         batches_per_epoch=500,
         seed=123,
         precompute_held_traces=False,

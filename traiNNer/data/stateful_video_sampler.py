@@ -11,8 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
-import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 from torch.utils.data import Sampler
 
@@ -34,33 +34,128 @@ class StreamSpec:
     skip_steps: tuple[bool, ...]
 
 
-def _held_diff_255(a: Tensor, b: Tensor, tile: int = 8) -> tuple[float, float]:
-    """Compute ``(D(a, b), fade(a, b))`` in 8-bit [0..255] levels matching ``core/held.cpp``.
+# BT.601 / BT.709 limited-range RGB -> YCbCr, as mpv guesses an untagged source
+# (``guess_colorimetry`` in libaji's encode.c): BT.601 when the frame is
+# narrower than 1280 and at most 576 lines tall, else BT.709.
+_YUV_COEFFS = {
+    "601": (0.299, 0.114),
+    "709": (0.2126, 0.0722),
+}
 
-    - ``D(a, b)``: largest 8x8-tile mean ``|b - a|`` across **each plane separately**
-      (matching ``aji.h:272-274``: worst tile of any plane, not RGB-averaged).
-    - ``fade(a, b)``: largest ``|signed mean(luma_b - luma_a)|`` over a 4x4 grid of luma regions.
+
+@dataclass(frozen=True)
+class HeldFrame:
+    """A frame as libaji's ``aji_frame_diff`` sees it: 8-bit NV12 planes.
+
+    ``y`` is ``(H, W)`` luma and ``c`` the ``(ceil(H/2), ceil(W/2), 2)``
+    interleaved CbCr plane, both as int32 code values (limited range).
     """
-    diff = (b - a) * 255.0  # (C, H, W)
-    abs_diff = diff.abs().unsqueeze(0)  # (1, C, H, W)
-    _, _, h, w = abs_diff.shape
-    if h >= tile and w >= tile:
-        tile_max = float(F.avg_pool2d(abs_diff, kernel_size=tile, stride=tile).max().item())
-    else:
-        tile_max = float(abs_diff.mean(dim=(-2, -1)).max().item())
 
-    # 4x4 luma region grid signed mean (BT.709 luma)
-    if diff.shape[0] >= 3:
-        luma_diff = (
-            0.2126 * diff[0] + 0.7152 * diff[1] + 0.0722 * diff[2]
-        ).unsqueeze(0).unsqueeze(0)  # (1, 1, H, W)
+    y: np.ndarray
+    c: np.ndarray
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return self.y.shape[0], self.y.shape[1]
+
+
+def held_frame_from_rgb(rgb: Tensor | np.ndarray) -> HeldFrame:
+    """Convert an RGB frame in ``[0, 1]`` (``(3, H, W)`` tensor or ``(H, W, 3)``
+    array) to the 8-bit limited-range NV12 planes libaji compares."""
+    if isinstance(rgb, Tensor):
+        arr = rgb.detach().float().cpu().permute(1, 2, 0).numpy()
     else:
-        luma_diff = diff[0:1].unsqueeze(0)
-    gh = min(4, h)
-    gw = min(4, w)
-    region_means = F.adaptive_avg_pool2d(luma_diff, (gh, gw))
-    fade = float(region_means.abs().max().item())
-    return tile_max, fade
+        arr = np.asarray(rgb, dtype=np.float32)
+    arr = np.clip(arr.astype(np.float64), 0.0, 1.0)
+    h, w = arr.shape[:2]
+    kr, kb = _YUV_COEFFS["601" if (w < 1280 and h <= 576) else "709"]
+    kg = 1.0 - kr - kb
+    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+    yl = kr * r + kg * g + kb * b
+    cb = (b - yl) / (2.0 * (1.0 - kb))
+    cr = (r - yl) / (2.0 * (1.0 - kr))
+    y8 = np.rint(16.0 + 219.0 * yl).astype(np.int32)
+    # 4:2:0 chroma: mean of each 2x2 block (edge blocks over their own pixels)
+    h2, w2 = (h + 1) // 2, (w + 1) // 2
+    pad = ((0, h2 * 2 - h), (0, w2 * 2 - w))
+    cnt = np.pad(np.ones((h, w)), pad).reshape(h2, 2, w2, 2).sum(axis=(1, 3))
+
+    def _sub(p: np.ndarray) -> np.ndarray:
+        return np.pad(p, pad).reshape(h2, 2, w2, 2).sum(axis=(1, 3)) / cnt
+
+    c8 = np.stack(
+        [
+            np.rint(128.0 + 224.0 * _sub(cb)),
+            np.rint(128.0 + 224.0 * _sub(cr)),
+        ],
+        axis=-1,
+    ).astype(np.int32)
+    return HeldFrame(y=y8, c=c8)
+
+
+def _tile_sums(d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-8x8-tile sums of ``d`` (``(H, W)`` or ``(H, W, C)``) and pixel counts."""
+    h, w = d.shape[:2]
+    ty, tx = (h + 7) // 8, (w + 7) // 8
+    pad = [(0, ty * 8 - h), (0, tx * 8 - w)] + [(0, 0)] * (d.ndim - 2)
+    dp = np.pad(d, pad)
+    sums = dp.reshape(ty, 8, tx, 8, *d.shape[2:]).sum(axis=(1, 3))
+    ny = np.minimum(8, h - np.arange(ty) * 8)
+    nx = np.minimum(8, w - np.arange(tx) * 8)
+    return sums, (ny[:, None] * nx[None, :])
+
+
+def _held_diff_255(a: HeldFrame | Tensor, b: HeldFrame | Tensor) -> tuple[float, float]:
+    """``(D(a, b), fade(a, b))`` exactly as libaji's ``aji_frame_diff`` on NV12.
+
+    - ``D``: the largest 8x8-tile mean ``|b - a|`` over the luma plane and each
+      chroma component in 8x8 tiles at chroma resolution (``k_tile_diff``),
+      in float32 as the kernel computes it.
+    - ``fade``: the largest ``|signed mean (b - a)|`` of luma over a 4x4 grid of
+      regions that follow 8x8 tile edges (``aji_frame_diff_regions``).
+    """
+    if isinstance(a, Tensor):
+        a = held_frame_from_rgb(a)
+    if isinstance(b, Tensor):
+        b = held_frame_from_rgb(b)
+    dy = b.y - a.y
+    dc = b.c - a.c
+
+    m = np.float32(0.0)
+    for plane in (np.abs(dy), np.abs(dc)):
+        sums, n = _tile_sums(plane)
+        inv = np.float32(1.0) / n.astype(np.float32)
+        if plane.ndim == 3:
+            inv = inv[..., None]
+        means = sums.astype(np.float32) * inv
+        m = max(m, np.float32(means.max()))
+
+    # 4x4 luma region grid: region rx holds the tiles tx with tx * 4 // tiles_x == rx
+    h, w = dy.shape
+    ssum, _ = _tile_sums(dy)
+    ty, tx = ssum.shape
+    ry = (np.arange(ty) * 4) // ty
+    rx = (np.arange(tx) * 4) // tx
+    region = np.zeros((4, 4), dtype=np.int64)
+    np.add.at(region, (ry[:, None], rx[None, :]), ssum.astype(np.int64))
+
+    def _spans(tiles: int, dim: int) -> list[int]:
+        out = []
+        for i in range(4):
+            lo = (i * tiles + 3) // 4
+            hi = ((i + 1) * tiles + 3) // 4
+            end = min(hi * 8, dim)
+            out.append(end - lo * 8 if hi > lo else 0)
+        return out
+
+    sx, sy = _spans(tx, w), _spans(ty, h)
+    fade = 0.0
+    for iy in range(4):
+        for ix in range(4):
+            npx = sx[ix] * sy[iy]
+            if npx > 0:
+                fade = max(fade, abs(float(np.float32(region[iy, ix] / npx))))
+    return float(m), fade
 
 
 def compute_held_skip_mask(
@@ -86,6 +181,7 @@ def compute_held_skip_mask(
     skip = torch.zeros(t_out, dtype=torch.bool)
     if t_out <= 1:
         return skip
+    frames = [held_frame_from_rgb(lq_seq[i]) for i in range(n_total)]
 
     def _is_reset(idx: int) -> bool:
         if reset_mask is None or idx >= reset_mask.shape[0]:
@@ -95,8 +191,8 @@ def compute_held_skip_mask(
     def _ahead(
         anchor_idx: int, p_idx: int, d_ap: float, n_idx: int
     ) -> tuple[bool, float, float]:
-        d_an, f_an = _held_diff_255(lq_seq[anchor_idx], lq_seq[n_idx])
-        d_pn, _ = _held_diff_255(lq_seq[p_idx], lq_seq[n_idx])
+        d_an, f_an = _held_diff_255(frames[anchor_idx], frames[n_idx])
+        d_pn, _ = _held_diff_255(frames[p_idx], frames[n_idx])
         if d_an > tile_thresh and d_pn <= tile_thresh:
             return False, d_an, f_an
         if d_an > 1.5 * max(d_ap, d_pn, 0.5):
@@ -130,7 +226,7 @@ def compute_held_skip_mask(
             and not _is_reset(t + 2)
         ):
             if not known:
-                d_ap, f_ap = _held_diff_255(lq_seq[anchor_idx], lq_seq[t])
+                d_ap, f_ap = _held_diff_255(frames[anchor_idx], frames[t])
             if d_ap <= tile_thresh and f_ap <= fade_thresh:
                 ok1, d_an, f_an = _ahead(anchor_idx, t, d_ap, t + 1)
                 if ok1:
@@ -153,9 +249,9 @@ def compute_held_skip_mask(
     return skip
 
 
-def _load_full_lq_tensor(path: str) -> Tensor:
+def _load_full_lq_frame(path: str) -> HeldFrame:
     img = img2rgb(vipsimfrompath(path).numpy())
-    return img2tensor(img, from_bgr=False, float32=True)
+    return held_frame_from_rgb(img2tensor(img, from_bgr=False, float32=True))
 
 
 def compute_held_trace_for_paths(
@@ -175,7 +271,7 @@ def compute_held_trace_for_paths(
         return trace
 
     def _ahead(
-        anchor_img: Tensor, p_img: Tensor, d_ap: float, n_img: Tensor
+        anchor_img: HeldFrame, p_img: HeldFrame, d_ap: float, n_img: HeldFrame
     ) -> tuple[bool, float, float]:
         d_an, f_an = _held_diff_255(anchor_img, n_img)
         d_pn, _ = _held_diff_255(p_img, n_img)
@@ -185,11 +281,11 @@ def compute_held_trace_for_paths(
             return False, d_an, f_an
         return True, d_an, f_an
 
-    anchor_img = _load_full_lq_tensor(lq_paths[0])
+    anchor_img = _load_full_lq_frame(lq_paths[0])
     # Sliding buffer of frames [t, t+1, t+2]
-    buf: dict[int, Tensor] = {
-        1: _load_full_lq_tensor(lq_paths[1]),
-        2: _load_full_lq_tensor(lq_paths[2]),
+    buf: dict[int, HeldFrame] = {
+        1: _load_full_lq_frame(lq_paths[1]),
+        2: _load_full_lq_frame(lq_paths[2]),
     }
     skip_run = 0
     next_known = False
@@ -200,7 +296,7 @@ def compute_held_trace_for_paths(
     for t in range(1, n):
         p_img = buf.pop(t)
         if t + 2 < n and (t + 2) not in buf:
-            buf[t + 2] = _load_full_lq_tensor(lq_paths[t + 2])
+            buf[t + 2] = _load_full_lq_frame(lq_paths[t + 2])
 
         known = next_known and t == next_id
         d_ap = next_d
@@ -212,9 +308,9 @@ def compute_held_trace_for_paths(
             n1_img = buf[t + 1]
             n2_img = buf[t + 2]
             if (
-                anchor_img.shape == p_img.shape
-                and p_img.shape == n1_img.shape
-                and p_img.shape == n2_img.shape
+                anchor_img.size == p_img.size
+                and p_img.size == n1_img.size
+                and p_img.size == n2_img.size
             ):
                 if not known:
                     d_ap, f_ap = _held_diff_255(anchor_img, p_img)
@@ -250,7 +346,7 @@ def _held_trace_cache_path(
     """Compute a deterministic cache file path keyed by paths, sizes, mtimes and params."""
     first = lq_paths[0]
     h = hashlib.sha256()
-    h.update(f"v2|T={tile_thresh}|F={fade_thresh}|M={max_run}|".encode())
+    h.update(f"v3-nv12|T={tile_thresh}|F={fade_thresh}|M={max_run}|".encode())
     if "::" in first:
         zip_file = first.split("::", 1)[0]
         if not os.path.exists(zip_file):
@@ -260,19 +356,25 @@ def _held_trace_cache_path(
         for p in lq_paths:
             h.update(p.encode("utf-8", errors="replace"))
             h.update(b"\n")
-        cache_dir = Path(zip_file).parent / ".held_traces_v2"
+        cache_dir = Path(zip_file).parent / ".held_traces_v3"
     else:
         if not os.path.exists(first):
             return None
         for p in lq_paths:
             try:
                 st = os.stat(p)
-                h.update(f"{p}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8", errors="replace"))
+                h.update(
+                    f"{p}|{st.st_size}|{st.st_mtime_ns}\n".encode(
+                        "utf-8", errors="replace"
+                    )
+                )
             except OSError:
                 return None
-        cache_dir = Path(first).parent / ".held_traces_v2"
+        cache_dir = Path(first).parent / ".held_traces_v3"
 
-    safe_key = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in scene_key[-40:])
+    safe_key = "".join(
+        c if c.isalnum() or c in ("-", "_") else "_" for c in scene_key[-40:]
+    )
     return cache_dir / f"{safe_key}_{h.hexdigest()[:16]}.json"
 
 
@@ -301,7 +403,8 @@ def load_or_compute_held_trace(
             trace = data.get("trace")
             if isinstance(trace, list) and len(trace) == len(lq_paths):
                 return [bool(x) for x in trace]
-        except Exception:
+        except (OSError, ValueError):
+            # unreadable or corrupt cache file: recompute and rewrite it
             pass
 
     trace = compute_held_trace_for_paths(
@@ -332,7 +435,7 @@ class _SlotCursor:
     aug_seed: int
     prev_raw_idx: int | None = None
     prev_was_cut: bool = False
-    is_full_scene: bool = False
+    is_long_span: bool = False
     needs_reset: bool = True
 
 
@@ -367,7 +470,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         held_tile_thresh: float = 2.5,
         held_fade_thresh: float = 0.15,
         held_max_run: int = 24,
-        full_scene_prob: float = 0.2,
+        long_span_prob: float = 0.2,
         batches_per_epoch: int = 1000,
         seed: int = 0,
         precompute_held_traces: bool = True,
@@ -440,7 +543,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         self.reset_prob = reset_prob
         self.cut_prob = cut_prob
         self.held_skip_prob = held_skip_prob
-        self.full_scene_prob = full_scene_prob
+        self.long_span_prob = long_span_prob
         self.batches_per_epoch = max(1, batches_per_epoch)
         self.seed = seed
         self.epoch = 0
@@ -462,8 +565,8 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         """Pick a span with uniform per-frame coverage across every decile,
         plus occasional long/full-scene spans exempt from mid-window cuts."""
         n = len(self.scene_indices[key])
-        is_full = rng.random() < self.full_scene_prob
-        if is_full:
+        is_long = rng.random() < self.long_span_prob
+        if is_long:
             span = n
         else:
             min_span = min(n, max(self.window_len * 2, 16))
@@ -475,11 +578,11 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         end = min(n, raw_start + span)
         if end <= start:
             end = min(n, start + 1)
-        return start, end, is_full
+        return start, end, is_long
 
     def _new_slot(self, rng: random.Random) -> _SlotCursor:
         key = rng.choice(self.scene_keys)
-        start, end, is_full = self._pick_span(key, rng)
+        start, end, is_long = self._pick_span(key, rng)
         return _SlotCursor(
             scene_key=key,
             pos=start,
@@ -487,7 +590,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
             aug_seed=rng.randint(0, 2**31 - 1),
             prev_raw_idx=None,
             prev_was_cut=False,
-            is_full_scene=is_full,
+            is_long_span=is_long,
             needs_reset=True,
         )
 
@@ -515,7 +618,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                     rng.randint(1, self.window_len - 1)
                     if (
                         self.window_len > 1
-                        and not cur.is_full_scene
+                        and not cur.is_long_span
                         and rng.random() < self.cut_prob
                     )
                     else -1
@@ -535,11 +638,11 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                     is_cut = False
                     if t == cut_step:
                         next_key = rng.choice(self.scene_keys)
-                        start, end, is_full = self._pick_span(next_key, rng)
+                        start, end, is_long = self._pick_span(next_key, rng)
                         cur.scene_key = next_key
                         cur.pos = start
                         cur.end_pos = end
-                        cur.is_full_scene = is_full
+                        cur.is_long_span = is_long
                         cur.prev_raw_idx = None
                         is_cut = True
 
@@ -547,10 +650,10 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
                     if cur.pos >= cur.end_pos or cur.pos >= len(indices):
                         cur.scene_key = rng.choice(self.scene_keys)
                         indices = self.scene_indices[cur.scene_key]
-                        start, end, is_full = self._pick_span(cur.scene_key, rng)
+                        start, end, is_long = self._pick_span(cur.scene_key, rng)
                         cur.pos = start
                         cur.end_pos = end
-                        cur.is_full_scene = is_full
+                        cur.is_long_span = is_long
                         do_reset = rng.random() < 0.5
                         cur.needs_reset = cur.needs_reset or do_reset
                         if cur.needs_reset:

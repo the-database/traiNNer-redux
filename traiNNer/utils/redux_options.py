@@ -115,12 +115,12 @@ class DatasetOptions(StrictStruct):
             description="Probability of applying precomputed full-frame core/held v2 skip traces to a recurrent training window (default 1.0).",
         ),
     ] = 1.0
-    recurrent_full_scene_prob: Annotated[
+    recurrent_long_span_prob: Annotated[
         float,
         Meta(
             ge=0.0,
             le=1.0,
-            description="Probability of drawing a full-length (cut-exempt) span for long-horizon recurrent stability training.",
+            description="Probability that a recurrent stream slot draws a long span for long-horizon stability training: as many frames as the scene has, placed so every frame is equally likely to be covered (a span starting mid-scene is cut short at its end, so it averages about half a scene), and exempt from mid-window cuts. Other spans are max(2T, 16) to max(8T, 64) frames long, for window length T.",
         ),
     ] = 0.2
     recurrent_held_tile_thresh: Annotated[

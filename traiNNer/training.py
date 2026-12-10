@@ -132,7 +132,7 @@ def create_train_val_dataloader(
                     reset_prob=dataset_opt.recurrent_reset_prob,
                     cut_prob=dataset_opt.recurrent_cut_prob,
                     held_skip_prob=dataset_opt.recurrent_held_skip_prob,
-                    full_scene_prob=dataset_opt.recurrent_full_scene_prob,
+                    long_span_prob=dataset_opt.recurrent_long_span_prob,
                     held_tile_thresh=dataset_opt.recurrent_held_tile_thresh,
                     held_fade_thresh=dataset_opt.recurrent_held_fade_thresh,
                     held_max_run=dataset_opt.recurrent_held_max_run,
