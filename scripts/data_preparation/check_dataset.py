@@ -603,26 +603,27 @@ def main() -> int:
                 f"{hr} is {'grayscale' if hb in (1, 2) else 'color'}, "
                 f"{lr} is {'grayscale' if lb in (1, 2) else 'color'}",
             )
-    if gt_patch and ds.margin:
+    if gt_patch:
         need = (gt_patch[0] + ds.margin, gt_patch[1] + ds.margin)
-        small = (
-            f"{'HR images' if ds.otf_reads_hr else 'Images'} smaller than "
-            f"{need[0]}x{need[1]}, the HR patch plus {ds.margin} pixels that the "
-            "on-the-fly dataset crops before degrading (training pads them with black)"
-        )
-    elif gt_patch:
-        need = gt_patch
-        small = (
-            f"Images smaller than the {gt_patch[0]}x{gt_patch[1]} HR patch "
-            "(training pads them with black)"
-        )
-    # the on-the-fly half of RealESRGANPairedDataset crops the HR images too
-    sized = singles + ([hr for _, hr in pairs] if ds.otf_reads_hr else [])
-    for path in sized:
-        if gt_patch and path in info:
-            w, h, _ = info[path]
-            if w < need[0] or h < need[1]:
-                report.add(small, f"{path} is {w}x{h}")
+        if ds.margin:
+            small = (
+                f"{'HR images' if ds.otf_reads_hr else 'Images'} smaller than "
+                f"{need[0]}x{need[1]}, the HR patch plus {ds.margin} pixels that "
+                "the on-the-fly dataset crops before degrading (training pads them "
+                "with black)"
+            )
+        else:
+            small = (
+                f"Images smaller than the {gt_patch[0]}x{gt_patch[1]} HR patch "
+                "(training pads them with black)"
+            )
+        # the on-the-fly half of RealESRGANPairedDataset crops the HR images too
+        sized = singles + ([hr for _, hr in pairs] if ds.otf_reads_hr else [])
+        for path in sized:
+            if path in info:
+                w, h, _ = info[path]
+                if w < need[0] or h < need[1]:
+                    report.add(small, f"{path} is {w}x{h}")
     if not files and not report:
         report.add(
             "No images found", ", ".join(str(f) for f in ds.hr) or str(ds.manifest)
