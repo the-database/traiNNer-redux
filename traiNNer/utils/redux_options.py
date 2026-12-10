@@ -326,7 +326,7 @@ class TrainOptions(StrictStruct):
     restart_scheduler: Annotated[
         bool,
         Meta(
-            description="When resuming, if restart_scheduler is true then the scheduler is recreated using the schedule in the training config. If restart_scheduler is false then scheduler is read from saved state and training config schedule is ignored."
+            description="When resuming, if restart_scheduler is false, the scheduler continues from its saved progress using the settings in the training config (such as milestones, T_max and the optimizer lr). A changed setting is logged, and the learning rate is recomputed for the resumed iteration, except for ReduceLROnPlateau, which keeps its saved learning rate. If restart_scheduler is true, the saved scheduler state is not loaded: the scheduler is created from the training config at the resumed iteration and the saved learning rate is not recomputed."
         ),
     ] = False
     scheduler: Annotated[
