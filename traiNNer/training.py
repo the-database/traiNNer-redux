@@ -294,6 +294,14 @@ def train_pipeline(root_path: str) -> None:
         raise ValueError(
             "--dry-run measures a single GPU. Run it without --launcher and torchrun."
         )
+    if dry_run is not None and isinstance(opt.num_gpu, int) and opt.num_gpu > 1:
+        # several GPUs without torchrun train with DataParallel, and the peak
+        # VRAM the dry run reports would only be the first GPU's
+        raise ValueError(
+            f"--dry-run measures a single GPU, but num_gpu is {opt.num_gpu}. Set "
+            "num_gpu: 1 in the config for the dry run, or show it one GPU with "
+            "CUDA_VISIBLE_DEVICES=0."
+        )
 
     torch.cuda.set_per_process_memory_fraction(fraction=1.0)
 

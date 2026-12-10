@@ -291,3 +291,20 @@ def test_dry_run_rejects_distributed(tmp_path: Path, monkeypatch: MonkeyPatch) -
     with pytest.raises(ValueError, match="--dry-run measures a single GPU"):
         train_pipeline(str(tmp_path))
     assert not os.path.exists(tmp_path / "experiments")
+
+
+def test_dry_run_rejects_several_gpus(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """num_gpu above 1 without torchrun means DataParallel, where the peak VRAM
+    would only be the first GPU's; it's refused before any setup."""
+    import traiNNer.training
+    from traiNNer.training import train_pipeline
+
+    cfg_path = tmp_path / f"{NAME}.yml"
+    cfg_path.write_text(yaml.safe_dump(_config(2)))
+    monkeypatch.setattr(traiNNer.training, "require_cuda", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["", "-opt", str(cfg_path), "--dry-run"])
+    monkeypatch.setattr(Config, "_config", None)
+    monkeypatch.setattr(Config, "_args", None)
+    with pytest.raises(ValueError, match="but num_gpu is 2"):
+        train_pipeline(str(tmp_path))
+    assert not os.path.exists(tmp_path / "experiments")

@@ -89,7 +89,7 @@ This builds the datasets, model, losses and optimizers as a real run does, runs 
 
 The warmup covers the data loader's startup, `use_compile`, and CUDA graph recording. With `use_cuda_graph: auto`, the warmup lasts until the CUDA graph trial has decided whether to keep the graph. To time a different number of updates, give it after the flag, such as `--dry-run 200`. If the config doesn't fit, the dry run says so, with the peak VRAM it reached, and exits with an error.
 
-A dry run writes nothing to `experiments` or `tb_logger`, and no log file: no folder is created there, and an existing experiment with the same name isn't touched. Debug options that save images, such as `high_order_degradations_debug`, `moa_debug` and the `debug` option of the line distiller loss, still save them to the `debug` folder. It always starts from scratch, so `--auto_resume` and `resume_state` are ignored. Validation datasets are built, but validation isn't run, so the memory and time it takes aren't included. It runs on a single GPU, without `torchrun`.
+A dry run writes nothing to `experiments` or `tb_logger`, and no log file: no folder is created there, and an existing experiment with the same name isn't touched. Debug options that save images, such as `high_order_degradations_debug`, `moa_debug` and the `debug` option of the line distiller loss, still save them to the `debug` folder. It always starts from scratch, so `--auto_resume` and `resume_state` are ignored. Validation datasets are built, but validation isn't run, so the memory and time it takes aren't included. It measures a single GPU: it refuses to run under `torchrun`, or with a `num_gpu` above 1.
 
 ##### Multi GPU
 
