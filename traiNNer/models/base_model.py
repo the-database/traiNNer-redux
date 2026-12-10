@@ -1175,22 +1175,27 @@ class BaseModel:
                 current_iter,
             )
 
-        # Start from the state the scheduler was created in, then step it the way
-        # update_learning_rate does, warmup included.
+        # Start from the state the scheduler was created in, then run the iterations
+        # the way update_learning_rate does: warmup follows the iteration, while the
+        # scheduler only steps when its optimizer did. adaptive_d can skip D steps,
+        # and the saved state doesn't record which ones, so the skipped steps are
+        # taken to be the first ones.
         for group, config_group in zip(
             optimizer.param_groups, config_groups, strict=True
         ):
             group.update(config_group)
+        skipped = current_iter - steps
         with warnings.catch_warnings():
             # the optimizer hasn't stepped since it was loaded
             warnings.filterwarnings(
                 "ignore", message=r"Detected call of `lr_scheduler\.step\(\)`"
             )
-            for step in range(1, steps + 1):
-                scheduler.step()
-                if step <= warmup_iter:
+            for it in range(1, current_iter + 1):
+                if it > skipped:
+                    scheduler.step()
+                if it <= warmup_iter:
                     for group in optimizer.param_groups:
-                        group["lr"] = _warmup_lr(group["initial_lr"], step, warmup_iter)
+                        group["lr"] = _warmup_lr(group["initial_lr"], it, warmup_iter)
 
         logger.info(
             "%s learning rate at iter %d is now %s (was %s).",

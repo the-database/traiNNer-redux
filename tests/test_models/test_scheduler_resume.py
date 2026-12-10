@@ -2,6 +2,7 @@
 
 import logging
 import sys
+from collections.abc import Container
 from os import path as osp
 from pathlib import Path
 from typing import Any
@@ -36,9 +37,19 @@ def _model(
     scheduler: dict[str, Any] | None,
     lr: float = LR,
     warmup_iter: int = -1,
+    d_lr: float | None = None,
 ) -> SRModel:
-    with open(osp.join(ROOT, "options/_templates/train/SPAN/SPAN_fidelity.yml")) as f:
+    """An SRModel from the SPAN template, with a discriminator and its own
+    optimizer (optimizer 2) if ``d_lr`` is given."""
+    template = "SPAN_fidelity" if d_lr is None else "SPAN_gan"
+    with open(osp.join(ROOT, f"options/_templates/train/SPAN/{template}.yml")) as f:
         cfg = yaml.safe_load(f)
+    if d_lr is not None:
+        cfg["train"]["optim_d"]["lr"] = d_lr
+        cfg["train"]["losses"] = [
+            {"type": "l1loss", "loss_weight": 1.0},
+            {"type": "ganloss", "gan_type": "vanilla", "loss_weight": 0.1},
+        ]
     cfg["datasets"].pop("val", None)
     cfg["val"]["val_enabled"] = False
     cfg["use_amp"] = False
@@ -59,19 +70,37 @@ def _model(
     return SRModel(opt)
 
 
-def _lr(model: SRModel) -> float:
-    return model.get_current_learning_rate()[0]
+def _lr(model: SRModel, optimizer: int = 0) -> float:
+    return model.optimizers[optimizer].param_groups[0]["lr"]
 
 
-def _run(model: SRModel, first: int, last: int) -> list[float]:
-    """The lr in effect for each optimizer step from ``first`` to ``last``, stepping
-    the schedule the way the training loop does."""
+def _run(
+    model: SRModel,
+    first: int,
+    last: int,
+    optimizer: int = 0,
+    skip_d: Container[int] = (),
+) -> list[float]:
+    """The lr of ``optimizer`` in effect for each step from ``first`` to ``last``,
+    stepping the schedule the way the training loop does. At the iterations in
+    ``skip_d``, the discriminator's step is skipped, as adaptive_d does."""
     assert model.opt.train is not None
     lrs = []
     for current_iter in range(first, last + 1):
-        lrs.append(_lr(model))
+        lrs.append(_lr(model, optimizer))
+        if len(model.optimizers) > 1:
+            model.optimizers_skipped[-1] = current_iter in skip_d
         model.update_learning_rate(current_iter, model.opt.train.warmup_iter)
     return lrs
+
+
+def _load_state(model: SRModel, current_iter: int) -> Any:
+    model.save_training_state(1, current_iter)
+    return torch.load(
+        Path(model.opt.path.training_states or "") / f"{current_iter}.state",
+        map_location="cpu",
+        weights_only=False,
+    )
 
 
 def _saved_state(
@@ -83,12 +112,7 @@ def _saved_state(
 ) -> Any:
     model = _model(tmp_path, monkeypatch, "first", scheduler, lr, warmup_iter)
     _run(model, 1, SAVE_ITER)
-    model.save_training_state(1, SAVE_ITER)
-    return torch.load(
-        Path(model.opt.path.training_states or "") / f"{SAVE_ITER}.state",
-        map_location="cpu",
-        weights_only=False,
-    )
+    return _load_state(model, SAVE_ITER)
 
 
 def _resumed_and_fresh(
@@ -331,3 +355,30 @@ def test_restart_scheduler_still_skips_the_saved_scheduler(
     assert f"Restarted scheduler(s) at iter {SAVE_ITER}" in caplog.text
     assert "milestones changed" not in caplog.text
 
+
+def test_changed_milestones_with_skipped_d_steps(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    """The D scheduler doesn't step when adaptive_d skips D, so it lags the
+    iteration. Warmup still follows the iteration, in the replay as in training."""
+    warmup_iter = 55
+    skip_d = range(1, 11)
+    old, new = _multistep([30, 100]), _multistep([50, 100])
+    first = _model(
+        tmp_path, monkeypatch, "first", old, warmup_iter=warmup_iter, d_lr=1e-3
+    )
+    _run(first, 1, SAVE_ITER, skip_d=skip_d)
+    state = _load_state(first, SAVE_ITER)
+    assert state["schedulers"][1]["last_epoch"] == SAVE_ITER - len(skip_d)
+
+    resumed = _model(
+        tmp_path, monkeypatch, "resumed", new, warmup_iter=warmup_iter, d_lr=1e-3
+    )
+    resumed.resume_training(state)
+    fresh = _model(
+        tmp_path, monkeypatch, "fresh", new, warmup_iter=warmup_iter, d_lr=1e-3
+    )
+    fresh_all = _run(fresh, 1, END_ITER, optimizer=1, skip_d=skip_d)
+    assert fresh_all[SAVE_ITER] == 5e-4
+    assert _run(resumed, SAVE_ITER + 1, END_ITER, optimizer=1) == fresh_all[SAVE_ITER:]
+    assert "MultiStepLR (optimizer 2) setting milestones changed" in caplog.text
