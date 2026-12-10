@@ -22,7 +22,7 @@ experiments/<name>/
 └── train_<name>_<date>_<time>.log     one log file per start
 ```
 
-This is the layout with EMA on (`ema_decay` above 0, as in the templates). With EMA off, the generator is saved as `models/net_g_<iter>` and `resume_models/` holds only the discriminator.
+This is the layout with EMA on (`ema_decay` above 0, as in most templates; the CascadedGaze templates set 0). With EMA off, the generator is saved as `models/net_g_<iter>` and `resume_models/` holds only the discriminator.
 
 - **Numbered files** are written every `logger.save_checkpoint_freq` updates, and for the last update when training ends. Nothing deletes them, so they add up over a long run; delete old ones yourself if disk space runs low. The log line `Saving update 1000 to experiments folder. Free space: ...` shows the free disk space at each save.
 - **`*_latest` files** are written once, when the run reaches `total_iter`. They have no matching `.state` file, so they can't be resumed from.
@@ -44,7 +44,7 @@ python train.py --auto_resume -opt options/train/SPAN/2x_my_model.yml
 
 Run `train.py` from the traiNNer-redux folder. `--auto_resume` looks for `experiments/` in the current folder, so from another folder it finds no state, starts a new run and archives the existing `experiments/<name>/` folder as described above.
 
-The log shows which files were loaded:
+The console shows which files were loaded:
 
 ```text
 Set pretrain_network_g_ema to .../experiments/<name>/models/net_g_ema_1000.safetensors
@@ -103,7 +103,7 @@ To train with a new learning rate, start a new run from the weights instead of r
 - **`ema_decay` and the other EMA settings.**
 - **`pretrain_network_g` and `pretrain_network_d` are ignored** while resuming, since the weights come from the checkpoint. A message says `pretrain_network path will be ignored during resuming.`
 
-**Must stay the same:** the architecture (`network_g`, `network_d`) and `scale`. The checkpoint weights are loaded strictly, so a changed architecture stops the run. For example, resuming a `span_s` run with `type: span` fails with:
+**Must stay the same:** the architecture (`network_g`, `network_d`) and `scale`. The checkpoint weights are loaded with the config's `strict_load_g`, which is `true` by default, so a changed architecture stops the run. With `strict_load_g: false` (see fine-tuning below) a changed architecture does not stop it: the layers that match are loaded and the rest start from random weights, with warnings. Set it back to `true` once a fine-tuning run has started, so a later resume can't silently load the wrong architecture. For example, resuming a `span_s` run with `type: span` fails with:
 
 ```text
 RuntimeError: Error(s) in loading state_dict for SPAN:
@@ -112,7 +112,7 @@ torch.Size([48, 3, 1, 1]) from checkpoint, the shape in current model is
 torch.Size([52, 3, 1, 1]).
 ```
 
-A checkpoint whose layer names don't match at all stops with `Unable to load pretrain network due to mismatched state dict keys (see above for missing keys)`, after warnings that list up to 10 of the missing keys. To train a different architecture, start a new run under a new `name`.
+Under strict loading, a checkpoint whose layer names differ stops with `Unable to load pretrain network due to mismatched state dict keys (see above for missing keys)`, after warnings that list up to 10 of the missing keys. To train a different architecture, start a new run under a new `name`.
 
 ## Fine-tuning from a pretrained model
 
@@ -126,7 +126,7 @@ path:
 ```
 
 - **`pretrain_network_g`** accepts `.safetensors` and `.pth` files. `pretrain_network_d` does the same for the discriminator; without it, the discriminator starts from random weights.
-- **`param_key_g`** picks the weights inside a `.pth` file that holds several sets, such as `params` and `params_ema`. With `~` (empty), the loader takes the first of `model_state_dict`, `state_dict`, `params_ema`, `params-ema`, `params`, `model` and `net` that exists, so EMA weights are preferred when a file has both. The log line `Loading SPAN model from ..., with param key: params_ema.` shows which one was used. `.safetensors` files hold one set and ignore this.
+- **`param_key_g`** picks the weights inside a `.pth` file that holds several sets, such as `params` and `params_ema`. With `~` (empty), the loader takes the first of `model_state_dict`, `state_dict`, `params_ema`, `params-ema`, `params`, `model` and `net` that exists, so EMA weights are preferred when a file has both. With `~`, the log line `Loading SPAN model from ..., with param key: params_ema.` shows which one was used. `.safetensors` files hold one set and ignore this.
 - **`strict_load_g: true`** requires every layer to match. Set it to `false` to load a model with a different scale or slightly different settings: layers with the same name and shape are loaded, and the others are listed as `Size different, ignore ...` and start from random weights. The log then reports the share of layers that loaded. Loading a SPAN_S checkpoint into the wider SPAN, for example, logs `Pretrain model ... matched 1.95% of the keys of the currently training model.`, a sign that the two don't fit. If no layers match, it warns that the pretrain will have no effect.
 
 A fine-tuning run starts with a fresh optimizer and scheduler, the learning rate from the config and the EMA warmup from step 0. See [Training Guidelines](training_guidelines.md) for which pretrain to use and the learning rates that suit each stage.

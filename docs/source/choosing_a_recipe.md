@@ -1,6 +1,6 @@
 # Choosing a Training Recipe
 
-`train.py --new` creates a config from one of four templates for each architecture variant. This page explains the choice between them, what the main losses do, and what each common option costs in speed and memory.
+`train.py --new` creates a config from one of up to four templates for each architecture variant (fidelity, GAN, and their OTF versions; some architectures have fewer). This page explains the choice between them, what the main losses do, and what each common option costs in speed and memory.
 
 ## Fidelity or GAN
 
@@ -29,15 +29,15 @@ Use OTF when you only have HR images, or when you want each image degraded diffe
 
 ## What the main losses do
 
-The GAN template turns on the first four of these. The others are in the template with `loss_weight: 0`, with the suggested weight in a comment; set a weight above 0 to use one. The [Loss Reference](loss_reference.md) lists every loss and its options.
+The SPAN GAN template turns on `mssimloss`, `perceptualloss`, `hsluvloss` and `ganloss`. `distsloss` and `ldlloss` are in it with `loss_weight: 0` and the suggested weight in a comment; set a weight above 0 to use one. The ResNet and ConvNeXt perceptual losses, `charbonnierloss` and `l1loss` aren't in the GAN template and have to be added by hand. The [Loss Reference](loss_reference.md) lists every loss and its options.
 
 - **Pixel losses** (`charbonnierloss`, `l1loss`, `mssimloss`) compare the output with the HR image pixel by pixel or by local structure. Alone they give faithful, soft results.
-- **`perceptualloss`** compares the two images in the features of a pretrained VGG19 network, which rewards matching texture and edges more than exact pixels. It is the recommended perceptual loss.
+- **`perceptualloss`** compares the two images in the features of a pretrained VGG19 network, which rewards matching texture and edges more than exact pixels. It is the one the GAN templates use.
 - **`resnetperceptualloss` and `convnextperceptualloss`** do the same with ResNet or ConvNeXt features and DISTS-style statistics, without VGG. They are alternatives to try, not replacements. Their docstrings note that on flat areas they weigh tiny differences much more heavily than VGG does, so datasets with large flat areas, such as illustrations, put more of the gradient into matching those areas exactly.
 - **`distsloss`** compares structure and texture statistics with the DISTS image quality metric.
 - **`hsluvloss`** compares hue, saturation and lightness, to keep colors from drifting.
 - **`ganloss`** trains a discriminator (`network_d`) to tell generated images from real ones, and the generator to fool it. This is what produces convincing texture, and also what makes training less stable. `gan_type: rpgan` uses a relativistic objective with R1 and R2 gradient penalties, which are on by default for it; see [Troubleshooting](troubleshooting.md) if the discriminator stays at chance.
-- **`ldlloss`** (locally discriminative learning) adds a pixel loss weighted toward areas that look like artifacts rather than detail, judged by comparing the output and the EMA model's output with the HR image. It needs `ema_decay` above 0, which the templates set.
+- **`ldlloss`** (locally discriminative learning) adds a pixel loss weighted toward areas that look like artifacts rather than detail, judged by comparing the output and the EMA model's output with the HR image. It needs `ema_decay` above 0, which most templates set (the CascadedGaze templates set 0).
 
 ## Cost of common options
 
@@ -64,7 +64,7 @@ Each row changes one thing in the SPAN_S 4x GAN template and reports training sp
 | Add `distsloss` (weight 0.3) | 3.75 | 0.63× | 8.25 GB |
 | `use_amp: false` | 2.68 | 0.45× | 7.95 GB |
 
-**How this was measured.** One RTX 5080 (16 GB) on Linux (CachyOS, kernel 7.3.7, NVIDIA driver 620.85.02) with a Ryzen 9 9950X3D, PyTorch 2.15.0+cu132 and Python 3.14.10. The desktop and other programs used about 2 GB of the GPU's memory during the runs. Each row is one `train.py` run of the SPAN_S 4x GAN template on the bundled sample data, with batch 16, `lq_size: 64` (256×256 HR patches), fp16 AMP and channels-last as in the template, 8 loader workers, no pretrain and validation off, for 400 updates. Updates/s is the mean of the four 50-update log windows ending at updates 250 to 400, after startup and the loss compilation (`compile_losses`) are over. `data wait` was 0% in those windows for every row, so the GPU set the pace. Two runs of the unchanged template measured 5.99 and 5.85 updates/s, and three runs of the fidelity template 59.7 to 61.2, so differences under about 3% are noise. Peak VRAM is the log's `peak VRAM`, the largest memory PyTorch allocated for tensors; the GPU's own memory counter shows more, since it includes the CUDA context and PyTorch's cache.
+**How this was measured.** One RTX 5080 (16 GB) on Linux (CachyOS, kernel 7.3.7, NVIDIA driver 620.85.02) with a Ryzen 9 9950X3D, PyTorch 2.15.0+cu132 and Python 3.14.10. The desktop and other programs used about 2 GB of the GPU's memory during the runs. Each row is one `train.py` run of the SPAN_S 4x GAN template on the bundled sample data, with batch 16, `lq_size: 64` (256×256 HR patches), fp16 AMP and channels-last as in the template, 8 loader workers, no pretrain and validation off, for 400 updates. Updates/s is the mean of the four 50-update log windows ending at updates 250 to 400, after startup and the loss compilation (`compile_losses`) are over. `data wait` was 0-1% in those windows for every row, so the GPU set the pace. Two runs of the unchanged template measured 5.99 and 5.85 updates/s, and three runs of the fidelity template 59.7 to 61.2, so differences under about 3% are noise. Peak VRAM is the log's `peak VRAM`, the largest memory PyTorch allocated for tensors; the GPU's own memory counter shows more, since it includes the CUDA context and PyTorch's cache.
 
 The same setup with the fidelity template:
 
@@ -82,7 +82,7 @@ What the tables show on this setup:
 - **OTF degradations** cost a third of the fidelity template's speed here, since SPAN_S itself is fast. For a larger generator they are a smaller share of each step.
 - **The perceptual loss** cost about a quarter of the template's step (7.72 to 5.92 updates/s). `resnetperceptualloss` cost about the same as VGG, and `convnextperceptualloss` cost more time and 1.6 GB more memory. DISTS was the most expensive addition.
 - **fp16 AMP** more than doubled the speed and saved 2.8 GB compared with no AMP. bf16 ran at the same speed as fp16 here.
-- **`use_compile` and `use_cuda_graph` gained nothing at batch 16**, in either template. The perceptual and HSLuv losses are already compiled by default (`compile_losses`), and at this batch the GPU is busy enough that launching kernels isn't the bottleneck. With `auto`, the trainer timed both and kept eager mode, logging `CUDA graph (auto): 162.6 ms per update with replay vs 163.5 ms eager ...; replay isn't at least 5% faster, so training continues without the graph.` CUDA graphs help most for small models at small batches: [Performance Tuning](performance_tuning.md) has the maintainer's RTX 5090 measurements, where SPAN-S at batch 2 went from 114.94 to 533.28 LR crops/s with graph replay and a decoded-image cache together.
+- **`use_compile` and `use_cuda_graph` gained nothing at batch 16**, in either template. The perceptual and HSLuv losses are already compiled by default (`compile_losses`), and at this batch the GPU is busy enough that launching kernels isn't the bottleneck. With `auto`, the trainer timed both and kept eager mode, logging `CUDA graph (auto): 162.6 ms per update with replay vs 163.5 ms eager ...; replay isn't at least 5% faster, so training continues without the graph.` CUDA graphs help most for small models at small batches: [Performance Tuning](performance_tuning.md) has RTX 5090 measurements, where SPAN-S at batch 2 went from 114.94 to 533.28 LR crops/s with graph replay and a decoded-image cache together.
 
 For a different architecture, batch or patch size, the costs change: a larger generator makes the losses and discriminator a smaller share of each step. To compare options for your own config, run it for a few hundred updates with each change and read `it/s` and `peak VRAM` from the log after the first few log lines.
 

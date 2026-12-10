@@ -87,7 +87,7 @@ YAML uses indentation to nest options. Check the indentation of that line and th
 These don't stop training, but mean the config probably doesn't do what you meant. They appear after the training statistics in the log.
 
 ```text
-WARNING  train.scheduler.milestones [400000] are past total_iter (300000), so
+WARNING  train.scheduler.milestones [400000] are past total_iter (300,000), so
          training ends before the learning rate drops there.
 ```
 
@@ -122,7 +122,7 @@ The model, its activations for the current batch, the losses and the optimizer s
 The amounts below are from the SPAN_S GAN template at batch 16 and `lq_size: 64` on an RTX 5080, where training peaked at 5.14 GB; [Choosing a Training Recipe](choosing_a_recipe.md) has the full table and setup. Other architectures and settings give other amounts.
 
 1. **`use_amp: true`**, if it's off. Turning it off raised the peak to 7.95 GB. The templates turn it on.
-2. **`batch_size_per_gpu`**. Batch 8 peaked at 2.64 GB. To keep the same effective batch, raise `accum_iter` by the same factor: for example batch 8 with `accum_iter: 2` instead of batch 16, which takes about as long per image but less memory.
+2. **`batch_size_per_gpu`**. Batch 8 peaked at 2.64 GB. To keep the same effective batch, raise `accum_iter` by the same factor, for example batch 8 with `accum_iter: 2` instead of batch 16. Its speed wasn't measured here.
 3. **`lq_size`** (the crop size). 48 instead of 64 peaked at 2.96 GB, since memory grows with the crop's area.
 4. **The discriminator and the feature losses** of a GAN config. Without the GAN loss and discriminator the peak was 2.83 GB, and `aux_crop_size: 128`, which shows them a smaller window of each patch, gave 4.27 GB. DISTS (8.25 GB) and the ConvNeXt perceptual loss (6.75 GB) added the most.
 5. **`use_cuda_graph`** uses somewhat more memory than running without it. Turn it off when memory limits the batch or crop size.
@@ -216,7 +216,7 @@ Windows limits paths to 260 characters unless long paths are turned on. A datase
 
 PyTorch on Windows doesn't include Triton, which `torch.compile` needs to generate GPU code, so the install scripts add the `triton-windows` package. Its version must match PyTorch's, and the dependency check at startup stops with a `does not satisfy` message when it doesn't; run `install.bat` again.
 
-Compiling is used in two places. `use_compile` compiles the generator and is off in the templates. `compile_losses`, on by default, compiles the perceptual, HSLuv and Oklab wavelet losses; the log says `Loss ... will be compiled (compile_losses)` and the first run takes up to a minute longer. If compiling fails on your machine, set `compile_losses: false` and `use_compile: false` in the config. Training then runs those losses without compiling, which is slower but gives the same results.
+Compiling is used in two places. `use_compile` compiles the generator and the losses, and is off in almost all templates (the HEART and NERVE fidelity templates turn it on). `compile_losses`, on by default, compiles the perceptual, HSLuv and Oklab wavelet losses; the log says `Loss ... will be compiled (compile_losses)` and the first run takes up to a minute longer. If compiling fails on your machine, set `compile_losses: false` and `use_compile: false` in the config. Training then runs those losses without compiling, which is slower but gives the same results.
 
 ### Background throttling
 
