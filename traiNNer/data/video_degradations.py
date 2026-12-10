@@ -98,11 +98,11 @@ def sample_dvd_params(seed: int, clean_prob: float = 0.1) -> DVDParams:
             q_b=4,
             x264_crf=0.0,
         )
-    # Fitted against the Seiken no Blacksmith DVD/BD pair: the DVD is softer
-    # than any plain downscale (about 1.5-2 px of extra gaussian blur at 1080p,
-    # 0.6-0.9 px on the 720x480 grid),
-    # with a wide, weak halo (radius 3-4 LR px, amount ~0.3; 13% overshoot)
-    # and 1-2 code values of noise in flat areas.
+    # Fitted against real DVD/BD pairs (extra over a plain antialiased
+    # downscale, in LR px): Seiken no Blacksmith (high-bitrate): blur ~0.7,
+    # halo r3-4 a0.3, noise 1-2. Four older discs: blur 0.8-1.1 (often
+    # horizontal-heavy), halos from none to r2 a1.0, chroma blur sigma 2-3
+    # on top of 4:2:0, flat-area noise 0.9-2.2 code values.
     halo = rng.random() < 0.6
     composite = rng.random() < 0.25
     # Non-linear MPEG-2 quantiser codes: 1-8 are the scale itself, 10 -> 12,
@@ -115,11 +115,11 @@ def sample_dvd_params(seed: int, clean_prob: float = 0.1) -> DVDParams:
         pre_blur=rng.uniform(0.3, 1.0) if rng.random() < 0.8 else 0.0,
         soft_x=rng.uniform(0.3, 1.0) if rng.random() < 0.4 else 0.0,
         halo_radius=rng.uniform(1.0, 4.0) if halo else 0.0,
-        halo_amount=rng.uniform(0.15, 0.6) if halo else 0.0,
+        halo_amount=rng.uniform(0.15, 1.0) if halo else 0.0,
         composite=rng.choice(("notch", "comb")) if composite else "",
         composite_chroma_sigma=rng.uniform(2.5, 3.5),
         composite_phase=rng.random(),
-        chroma_blur=rng.uniform(0.5, 2.0) if rng.random() < 0.4 else 0.0,
+        chroma_blur=rng.uniform(0.5, 3.0) if rng.random() < 0.75 else 0.0,
         chroma_shift=rng.uniform(-1.5, 1.5) if rng.random() < 0.3 else 0.0,
         noise_sigma=rng.uniform(0.5, 2.5) if rng.random() < 0.6 else 0.0,
         gop=rng.choice((12, 12, 15, 15, 18)),
