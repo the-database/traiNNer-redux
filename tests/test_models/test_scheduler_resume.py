@@ -351,9 +351,26 @@ def test_restart_scheduler_still_skips_the_saved_scheduler(
     assert resumed.opt.train is not None
     resumed.opt.train.restart_scheduler = True
     resumed.resume_training(state)
-    assert resumed.schedulers[0].last_epoch == SAVE_ITER - 1
+    assert resumed.schedulers[0].last_epoch == SAVE_ITER
     assert f"Restarted scheduler(s) at iter {SAVE_ITER}" in caplog.text
     assert "milestones changed" not in caplog.text
+
+
+@pytest.mark.parametrize("milestones", [[SAVE_ITER, 100], [30, SAVE_ITER + 1]])
+def test_restart_scheduler_with_unchanged_milestones_continues_the_run(
+    tmp_path: Path, monkeypatch: MonkeyPatch, milestones: list[int]
+) -> None:
+    """restart_scheduler with the same settings gives the uninterrupted run's lr:
+    a milestone at the saved iteration isn't applied twice, and the next one
+    isn't applied one update late."""
+    state = _saved_state(tmp_path, monkeypatch, _multistep(milestones))
+    resumed = _model(tmp_path, monkeypatch, "resumed", _multistep(milestones))
+    assert resumed.opt.train is not None
+    resumed.opt.train.restart_scheduler = True
+    resumed.resume_training(state)
+    resumed_lrs = _run(resumed, SAVE_ITER + 1, END_ITER)
+    fresh = _model(tmp_path, monkeypatch, "fresh", _multistep(milestones))
+    assert resumed_lrs == _run(fresh, 1, END_ITER)[SAVE_ITER:]
 
 
 def test_changed_milestones_saved_inside_warmup(

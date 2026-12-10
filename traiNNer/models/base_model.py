@@ -1070,10 +1070,12 @@ class BaseModel:
 
         current_iter = resume_state["iter"]
         if self.opt.train.restart_scheduler:
+            # After current_iter updates the training loop has stepped each
+            # scheduler current_iter times; the next update steps it once more.
             for scheduler in self.schedulers:
-                scheduler.last_epoch = current_iter - 1
+                scheduler.last_epoch = current_iter
                 if hasattr(scheduler, "_step_count"):
-                    scheduler._step_count = current_iter  # noqa: SLF001
+                    scheduler._step_count = current_iter + 1  # noqa: SLF001
             logger = get_root_logger()
             logger.info("Restarted scheduler(s) at iter %d", current_iter)
         else:
