@@ -356,6 +356,51 @@ def test_restart_scheduler_still_skips_the_saved_scheduler(
     assert "milestones changed" not in caplog.text
 
 
+def test_changed_milestones_saved_inside_warmup(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    """A state saved during warmup takes the new milestones after warmup ends."""
+    resumed, fresh, _ = _resumed_and_fresh(
+        tmp_path,
+        monkeypatch,
+        _multistep([100]),
+        _multistep([90, 110]),
+        warmup_iter=80,
+    )
+    assert resumed == fresh
+    assert "MultiStepLR setting milestones changed from [100] to [90, 110]." in (
+        caplog.text
+    )
+
+
+def test_changed_d_lr_applies(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    """With a discriminator, each optimizer's scheduler is resumed on its own, and
+    a changed optim_d lr is used."""
+    scheduler = _multistep([30, 100])
+    first = _model(tmp_path, monkeypatch, "first", dict(scheduler), d_lr=1e-4)
+    _run(first, 1, SAVE_ITER)
+    state = _load_state(first, SAVE_ITER)
+    resumed = _model(tmp_path, monkeypatch, "resumed", dict(scheduler), d_lr=2e-4)
+    resumed.resume_training(state)
+    assert _lr(resumed) == LR * 0.5  # optimizer 1 (G) is unchanged
+    fresh = _model(tmp_path, monkeypatch, "fresh", dict(scheduler), d_lr=2e-4)
+    assert (
+        _run(resumed, SAVE_ITER + 1, END_ITER, optimizer=1)
+        == (_run(fresh, 1, END_ITER, optimizer=1)[SAVE_ITER:])
+    )
+    assert (
+        "MultiStepLR (optimizer 2) setting base_lrs changed from [0.0001] to [0.0002]."
+        in caplog.text
+    )
+    assert (
+        f"MultiStepLR (optimizer 2) learning rate at iter {SAVE_ITER} is now 0.0001 "
+        "(was 5e-05)." in caplog.text
+    )
+    assert "MultiStepLR (optimizer 1)" not in caplog.text
+
+
 def test_changed_milestones_with_skipped_d_steps(
     tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
 ) -> None:
