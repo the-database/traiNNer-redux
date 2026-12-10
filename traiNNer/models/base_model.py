@@ -3,8 +3,9 @@ import json
 import os
 import stat
 import time
+import warnings
 from abc import abstractmethod
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
@@ -21,7 +22,7 @@ from spandrel.architectures.ESRGAN import ESRGAN
 from torch import Tensor, nn
 from torch.amp.grad_scaler import GradScaler
 from torch.nn.parallel import DataParallel, DistributedDataParallel
-from torch.optim.lr_scheduler import LRScheduler
+from torch.optim.lr_scheduler import LambdaLR, LRScheduler, ReduceLROnPlateau
 from torch.optim.optimizer import Optimizer, ParamsT
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard.writer import SummaryWriter
@@ -97,6 +98,66 @@ def val_dataset_identity(opt: DatasetOptions, num_images: int) -> dict[str, Any]
         "dataroot_lq": None if opt.dataroot_lq is None else list(opt.dataroot_lq),
         "num_images": num_images,
     }
+
+
+# Keys of a scheduler's state_dict that record how far it has run. All other keys
+# are its settings, which come from the training config.
+_SCHEDULER_PROGRESS_KEYS = frozenset(
+    {
+        "last_epoch",
+        "_step_count",
+        "_last_lr",
+        "_get_lr_called_within_step",
+        "_is_initial",
+        "verbose",
+        # CosineAnnealingWarmRestarts
+        "T_cur",
+        "T_i",
+        # ReduceLROnPlateau
+        "best",
+        "num_bad_epochs",
+        "cooldown_counter",
+    }
+)
+
+# Optimizer param group keys that a scheduler sets when it's created.
+_SCHEDULER_GROUP_KEYS = (
+    "lr",
+    "initial_lr",
+    "max_lr",
+    "min_lr",
+    "max_momentum",
+    "base_momentum",
+)
+
+_MISSING = object()
+
+
+def _scheduler_settings(state: dict[str, Any]) -> dict[str, Any]:
+    """The settings in a scheduler's state_dict, without its progress."""
+    settings = {k: v for k, v in state.items() if k not in _SCHEDULER_PROGRESS_KEYS}
+    if "_schedulers" in settings:  # SequentialLR, ChainedScheduler
+        settings["_schedulers"] = [
+            _scheduler_settings(s) for s in settings["_schedulers"]
+        ]
+    return settings
+
+
+def _format_setting(value: object) -> str:
+    if value is _MISSING:
+        return "(not set)"
+    if isinstance(value, Counter):  # MultiStepLR milestones
+        return str(sorted(value.elements()))
+    return str(value)
+
+
+def _format_lrs(lrs: Sequence[float | Tensor]) -> str:
+    return ", ".join(f"{float(lr):.6g}" for lr in lrs)
+
+
+def _warmup_lr(initial_lr: float, current_iter: int, warmup_iter: int) -> float:
+    """Learning rate during linear warmup."""
+    return initial_lr / warmup_iter * current_iter
 
 
 class BaseModel:
@@ -570,7 +631,9 @@ class BaseModel:
             # currently only support linearly warm up
             warm_up_lr_l = []
             for init_lr_g in init_lr_g_l:
-                warm_up_lr_l.append([v / warmup_iter * current_iter for v in init_lr_g])
+                warm_up_lr_l.append(
+                    [_warmup_lr(v, current_iter, warmup_iter) for v in init_lr_g]
+                )
             # set learning rate
             self._set_lr(warm_up_lr_l)
 
@@ -976,6 +1039,13 @@ class BaseModel:
             "Wrong lengths of schedulers"
         )
 
+        # What the config gives, before the saved state replaces it.
+        config_groups = [
+            [{k: g[k] for k in _SCHEDULER_GROUP_KEYS if k in g} for g in o.param_groups]
+            for o in self.optimizers
+        ]
+        config_settings = [_scheduler_settings(s.state_dict()) for s in self.schedulers]
+
         for i, o in enumerate(resume_optimizers):
             optimizer = self.optimizers[i]
             fused = [g.get("fused") for g in optimizer.param_groups]
@@ -1012,7 +1082,11 @@ class BaseModel:
             logger.info("Restarted scheduler(s) at iter %d", current_iter)
         else:
             for i, s in enumerate(resume_schedulers):
-                self.schedulers[i].load_state_dict(s)
+                self._resume_scheduler(
+                    i, s, config_settings[i], config_groups[i], current_iter
+                )
+        if not self.schedulers:
+            self._resume_constant_lr(config_groups)
 
         # Only a loss-scaling (fp16) scaler carries state worth restoring. The others
         # stay at scale 1, and states saved from a disabled scaler are empty.
@@ -1036,6 +1110,132 @@ class BaseModel:
             elif self.net_ae_ema is not None:
                 self.net_ae_ema.register_buffer("step", resume_state["ema_step"])
                 self.net_ae_ema.register_buffer("initted", torch.tensor(True))
+
+    def _resume_scheduler(
+        self,
+        i: int,
+        saved: dict[str, Any],
+        config_settings: dict[str, Any],
+        config_groups: list[dict[str, Any]],
+        current_iter: int,
+    ) -> None:
+        """Restore scheduler ``i`` (of optimizer ``i``) from its saved state, keeping
+        the settings from the config.
+
+        Unchanged settings load the saved state as is. Changed ones rebuild the
+        state by replaying the configured schedule up to the saved step, so the
+        learning rate is the one the new schedule gives at this iteration.
+        """
+        assert self.opt.train is not None
+        scheduler = self.schedulers[i]
+        optimizer = self.optimizers[i]
+        warmup_iter = self.opt.train.warmup_iter
+        logger = get_root_logger()
+        name = scheduler.__class__.__name__
+        if len(self.schedulers) > 1:
+            name += f" (optimizer {i + 1})"
+
+        saved_settings = _scheduler_settings(saved)
+        changed = [
+            (key, saved_settings.get(key, _MISSING), config_settings.get(key, _MISSING))
+            for key in dict.fromkeys([*saved_settings, *config_settings])
+            if saved_settings.get(key, _MISSING) != config_settings.get(key, _MISSING)
+        ]
+        saved_lrs = [g["lr"] for g in optimizer.param_groups]
+        steps = saved["last_epoch"]
+
+        # LambdaLR (WarmupStableDecayLR) doesn't save its lambdas' settings, but
+        # its learning rate depends only on the step, so compare that instead.
+        lambda_changed = (
+            not changed
+            and isinstance(scheduler, LambdaLR)
+            and steps > warmup_iter
+            and saved_lrs
+            != [
+                base_lr * lmbda(steps)
+                for lmbda, base_lr in zip(
+                    scheduler.lr_lambdas, saved["base_lrs"], strict=True
+                )
+            ]
+        )
+
+        if not changed and not lambda_changed:
+            scheduler.load_state_dict(saved)
+            return
+
+        for key, old, new in changed:
+            logger.info(
+                "%s setting %s changed from %s to %s.",
+                name,
+                key,
+                _format_setting(old),
+                _format_setting(new),
+            )
+        if lambda_changed:
+            logger.info(
+                "%s settings changed: the configured schedule gives a different "
+                "learning rate at iter %d than the saved one.",
+                name,
+                current_iter,
+            )
+
+        if isinstance(scheduler, ReduceLROnPlateau):
+            scheduler.load_state_dict(
+                {
+                    **saved,
+                    **{k: v for k, v in config_settings.items() if k in saved_settings},
+                }
+            )
+            logger.info(
+                "%s learning rate depends on past validation results, so it stays "
+                "at %s. The new settings apply from iter %d on.",
+                name,
+                _format_lrs(saved_lrs),
+                current_iter + 1,
+            )
+            return
+
+        # Start from the state the scheduler was created in, then step it the way
+        # update_learning_rate does, warmup included.
+        for group, config_group in zip(
+            optimizer.param_groups, config_groups, strict=True
+        ):
+            group.update(config_group)
+        with warnings.catch_warnings():
+            # the optimizer hasn't stepped since it was loaded
+            warnings.filterwarnings(
+                "ignore", message=r"Detected call of `lr_scheduler\.step\(\)`"
+            )
+            for step in range(1, steps + 1):
+                scheduler.step()
+                if step <= warmup_iter:
+                    for group in optimizer.param_groups:
+                        group["lr"] = _warmup_lr(group["initial_lr"], step, warmup_iter)
+
+        logger.info(
+            "%s learning rate at iter %d is now %s (was %s).",
+            name,
+            current_iter,
+            _format_lrs([g["lr"] for g in optimizer.param_groups]),
+            _format_lrs(saved_lrs),
+        )
+
+    def _resume_constant_lr(self, config_groups: list[list[dict[str, Any]]]) -> None:
+        """Without a scheduler, the learning rate is the one in the config."""
+        logger = get_root_logger()
+        for i, optimizer in enumerate(self.optimizers):
+            saved_lrs = [g["lr"] for g in optimizer.param_groups]
+            config_lrs = [g["lr"] for g in config_groups[i]]
+            if saved_lrs != config_lrs:
+                for group, lr in zip(optimizer.param_groups, config_lrs, strict=True):
+                    group["lr"] = lr
+                logger.info(
+                    "%s (optimizer %d) learning rate changed from %s to %s.",
+                    optimizer.__class__.__name__,
+                    i + 1,
+                    _format_lrs(saved_lrs),
+                    _format_lrs(config_lrs),
+                )
 
     def setup_batchaug(self) -> None:
         assert self.opt.train is not None
