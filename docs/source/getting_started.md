@@ -10,33 +10,40 @@
    - To use a GUI for git, follow the instructions for that git client. For [GitHub Desktop](https://desktop.github.com/), for example, click on the green Code button near the top of this page, click Open with GitHub Desktop and follow the instructions.
 3. For Windows users, double click `install.bat`, and for Linux users, from the terminal in the traiNNer-redux folder run `chmod +x install.sh && ./install.sh` to install all Python dependencies to a new virtual environment. The `install.sh` script is tested on Ubuntu and may need adjustments to work on other Linux distros.
 
+   Both scripts install PyTorch built for NVIDIA GPUs (CUDA 13.2). For an AMD GPU (ROCm, Linux only) or for a CPU-only install, run the script, then replace PyTorch with the build for your hardware: activate the virtual environment (see below), run `pip uninstall -y torch torchvision`, then run the `pip install` command that the [PyTorch install selector](https://pytorch.org/get-started/locally/) shows for your platform. Training needs a GPU: `train.py` stops with an error if PyTorch can't find a CUDA or ROCm device. A CPU-only install is only useful for the scripts and tests that don't train.
+
+#### Activate the virtual environment
+The install scripts create a virtual environment in the `venv` folder. Activate it in every new terminal before running the commands on this page, from the traiNNer-redux folder:
+- Windows (Command Prompt or PowerShell): `venv\Scripts\activate`
+- Linux and macOS: `source venv/bin/activate`
+
+The commands below assume the virtual environment is active.
+
 ### Training a Model
 
 #### Do a quick test run
 The repository comes with config templates that are ready to use out of the box, as well as a tiny dataset for testing purposes only. To confirm that your PC can run the training software successfully, run the following commands from the `traiNNer-redux` folder. The first command creates a config file from the SPAN_S template, and the second starts training with it:
 
 ```
-venv\Scripts\activate
 python train.py --new span_s --name test_SPAN_S
 python train.py --auto_resume -opt ./options/train/SPAN/test_SPAN_S.yml
 ```
 
-You should see the following output within a few minutes, depending on your GPU speed:
+Within a few minutes, depending on your GPU speed, you should see lines like the following. This is an example of the format: `...` stands for numbers that depend on your hardware and the run.
 
 ```
 ...
-2024-07-02 21:40:56,593 INFO: Model [SRModel] is created.
-2024-07-02 21:40:56,668 INFO: Start training from epoch: 0, iter: 0
-2024-07-02 21:41:17,816 INFO: [4x_SP..][epoch:  0, iter:     100, lr:(1.000e-04,)] [performance: 4.729] [eta: 14:11:33] l_g_mssim: 1.0000e+00 l_g_percep: 3.5436e+00 l_g_hsluv: 4.3935e-01 l_g_gan: 2.4346e+00 l_g_total: 7.4175e+00 l_d_real: 2.4136e-01 out_d_real: 2.9309e+00 l_d_fake: 5.2773e-02 out_d_fake: -2.4104e+01
+INFO: Model [SRModel] is created.
+INFO: Start training from epoch: 0, iter: 0.
+INFO: [epoch:   0, iter:     100, lr:(...)] [performance: ... it/s, ... samples/s, data wait: ...] [eta: ...] [peak VRAM: ... GB] l_g_...: ... l_g_total: ...
 ```
 
-The last line shows the progress of training after 100 iterations. If you get this far without any errors, your PC is able to train successfully. Press `ctrl+C` to end the training run.
+The last line shows the progress of training after 100 iterations, followed by the loss values. If you get this far without any errors, your PC is able to train successfully. Press `ctrl+C` to end the training run.
 
 #### Create a config file
 Training settings are stored in a YAML config file. To create a config file for the architecture you want to train, run `train.py` with `--new`, for example:
 
 ```
-venv\Scripts\activate
 python train.py --new span_s --scale 2 --name 2x_my_model
 ```
 
@@ -61,13 +68,11 @@ The templates in `options/_templates` are updated by git, so don't edit them. Th
 
 Run the following command to start training. This is the command printed by `--new`. Change `./options/train/arch/config.yml` to point to the config file you set up in the previous step.
 ```
-venv\Scripts\activate
 python train.py --auto_resume -opt ./options/train/arch/config.yml
 ```
 
 For example, to train with the config created above:
 ```
-venv\Scripts\activate
 python train.py --auto_resume -opt ./options/train/SPAN/2x_my_model.yml
 ```
 
@@ -78,7 +83,6 @@ To pause training, press `ctrl+C` or close the command window. To resume trainin
 Run the following command to start training with multiple GPUs. Change `--nproc-per-node 4` to the number of GPUs you want to use for training.
 
 ```
-venv\Scripts\activate
 torchrun --nproc-per-node 4 train.py --launcher pytorch --auto_resume -opt ./options/train/arch/config.yml
 ```
 
@@ -88,14 +92,18 @@ torchrun --nproc-per-node 4 train.py --launcher pytorch --auto_resume -opt ./opt
 
 Models are saved in the `safetensors` format to `traiNNer-redux/experiments/<name>/models`, where `name` is whatever was used in the config file. [chaiNNer](https://github.com/chaiNNer-org/chaiNNer) can be used to run most models. If you want to run the model on images during training to monitor the progress of the model, set up validation in the config file, and find the validation results in `traiNNer-redux/experiments/<name>/visualization`.
 
-The test script can also be used to test trained models, which is required to test models with architectures not yet supported by chaiNNer. For example, to test SPANPlus model, open the config file at `./options/test/SPANPlus/SPANPlus.yml`, and update the following:
+The test script can also be used to test trained models, which is required to test models with architectures not yet supported by chaiNNer. Test configs start from the templates in `options/_templates/test`. Templates are updated by git and `test.py` refuses to load them directly, so copy the one for your architecture to `options/test` first. For example, to test a SPANPlus model:
+
+- Windows: `copy options\_templates\test\SPANPlus\SPANPlus.yml options\test\SPANPlus\SPANPlus.yml`
+- Linux and macOS: `cp options/_templates/test/SPANPlus/SPANPlus.yml options/test/SPANPlus/SPANPlus.yml`
+
+The `options/test` folder is ignored by git, so `git pull` doesn't overwrite your copy. Then open the copied config file at `./options/test/SPANPlus/SPANPlus.yml`, and update the following:
 1. Edit the `dataroot_lq` option to point to a folder that contains the images you want to run the model on.
 2. Make sure the options under `network_g` match the options under `network_g` in the training config file that you used. For example, if you trained `SPANPlus_STS`, then set the type to `SPANPlus_STS` under `network_g` in the test config file as well.
 3. Update `pretrain_network_g` to point to the path of the model you want to test.
 
 Then run this command to run the model on the images as specified in the config file:
 ```
-venv\Scripts\activate
 python test.py -opt ./options/test/SPANPlus/SPANPlus.yml
 ```
 
@@ -103,11 +111,15 @@ python test.py -opt ./options/test/SPANPlus/SPANPlus.yml
 
 If you want to convert your PyTorch models to ONNX format, you can use the `convert_to_onnx.py` script to do so. First install the additional dependencies for ONNX:
 ```
-venv\Scripts\activate
-pip install .[onnx] --ignore-requires-python
+pip install .[onnx]
 ```
 
-Then open a config file corresponding to the architecture of the model you trained. For example, if you trained `SPANPlus`, open the config file at `./options/onnx/SPANPlus/SPANPlus.yml`, and update the following:
+Then copy the ONNX config template for the architecture of the model you trained from `options/_templates/onnx` to `options/onnx`, like the test configs above. For example, if you trained `SPANPlus`:
+
+- Windows: `copy options\_templates\onnx\SPANPlus\SPANPlus.yml options\onnx\SPANPlus\SPANPlus.yml`
+- Linux and macOS: `cp options/_templates/onnx/SPANPlus/SPANPlus.yml options/onnx/SPANPlus/SPANPlus.yml`
+
+Open the copied config file at `./options/onnx/SPANPlus/SPANPlus.yml`, and update the following:
 1. Set the `name` to the name of your model, the ONNX filename will include this name.
 2. Make sure the setting under `network_g` match the settings you used to train your model.
 3. Set `pretrain_network_g` to point to the path of your `.safetensors` or `.pth` model that you want to convert.
@@ -116,7 +128,6 @@ Then open a config file corresponding to the architecture of the model you train
 Then run this command to do the conversion (make sure the path points to the `.yml` file you edited):
 
 ```
-venv\Scripts\activate
 python convert_to_onnx.py -opt ./options/onnx/SPANPlus/SPANPlus.yml
 ```
 

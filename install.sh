@@ -1,4 +1,6 @@
 #!/bin/bash
+# Stop at the first failing command, so success is only reported on success.
+set -euo pipefail
 
 # Prefer the newest supported Python, fall back to older supported versions
 PYTHON=""
@@ -14,11 +16,22 @@ if [ -z "$PYTHON" ]; then
     exit 1
 fi
 
-echo "Using $PYTHON"
+echo "Using $PYTHON ($("$PYTHON" --version))"
 
 "$PYTHON" -m venv venv
+# shellcheck disable=SC1091
 source venv/bin/activate
+
+echo "Installing PyTorch for NVIDIA GPUs (CUDA 13.2)."
+echo "For AMD GPUs (ROCm) or CPU only, see the note printed at the end."
 pip install -U torch torchvision --index-url https://download.pytorch.org/whl/cu132
 pip install .
 
+echo
 echo "traiNNer-redux dependencies installed successfully!"
+echo
+echo "This installed PyTorch built for NVIDIA GPUs (CUDA 13.2). For an AMD GPU (ROCm)"
+echo "or a CPU-only install, replace it with the build for your hardware:"
+echo "  source venv/bin/activate"
+echo "  pip uninstall -y torch torchvision"
+echo "  then run the pip install command from https://pytorch.org/get-started/locally/"

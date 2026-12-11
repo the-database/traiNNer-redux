@@ -324,11 +324,11 @@ class TrainOptions(StrictStruct):
         ),
     ] = -1
     restart_scheduler: Annotated[
-        bool,
+        bool | None,
         Meta(
-            description="When resuming, if restart_scheduler is true then the scheduler is recreated using the schedule in the training config. If restart_scheduler is false then scheduler is read from saved state and training config schedule is ignored."
+            description="Deprecated and ignored; delete it from the config. A resume always continues the scheduler from its saved progress with the settings in the training config (such as milestones, T_max and the optimizer lr), logs the changed settings as warnings, and recomputes the learning rate for the resumed iteration. WarmupStableDecayLR changes are only reported when they change the learning rate at the resumed iteration, and a change to warmup_iter alone is not detected."
         ),
-    ] = False
+    ] = None
     scheduler: Annotated[
         dict[str, Any] | None,
         Meta(
