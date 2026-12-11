@@ -426,7 +426,8 @@ class ValOptions(StrictStruct):
     tile_overlap: Annotated[
         int,
         Meta(
-            description="Tile overlap to use during validation, larger is slower but reduces tile seams. Must be smaller than tile_size when tiling is on."
+            ge=0,
+            description="Tile overlap to use during validation, larger is slower but reduces tile seams. Must be 0 or more, and smaller than tile_size when tiling is on.",
         ),
     ] = 0
     val_freq: Annotated[

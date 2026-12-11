@@ -32,6 +32,14 @@ def test_overlap_not_smaller_than_tile_is_rejected(
     assert f"tile_size ({tile_size})" in message
 
 
+@pytest.mark.parametrize("tile_overlap", [-8, -32])
+def test_negative_overlap_is_rejected(tile_overlap: int) -> None:
+    # A negative overlap leaves gaps between tiles with a blend weight of 0,
+    # which made the validation output NaN.
+    with pytest.raises(msgspec.ValidationError, match=r">= 0.*tile_overlap"):
+        decode_val(64, tile_overlap)
+
+
 @pytest.mark.parametrize(
     ("tile_size", "tile_overlap"),
     [
