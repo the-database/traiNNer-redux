@@ -1431,6 +1431,25 @@ class HAT(nn.Module):
 
         return x
 
+    # RecurrentWrapper's split of forward (pixelshuffle upsampler): features, body, tail
+    def extract_features(self, x: torch.Tensor) -> torch.Tensor:
+        if self.upsampler != "pixelshuffle":
+            raise NotImplementedError(
+                "HAT's recurrent split needs the pixelshuffle upsampler"
+            )
+        mean = self.mean.to(dtype=x.dtype, device=x.device)
+        return self.conv_first(self.check_image_size((x - mean) * self.img_range))
+
+    def forward_body(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv_after_body(self.forward_features(x)) + x
+
+    def forward_tail(self, feat: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        H, W = x.shape[2:]
+        mean = self.mean.to(dtype=feat.dtype, device=feat.device)
+        y = self.conv_last(self.upsample(self.conv_before_upsample(feat)))
+        y = y / self.img_range + mean
+        return y[:, :, : H * self.upscale, : W * self.upscale]
+
     def forward(self, x):
         H, W = x.shape[2:]
         mean = self.mean.to(dtype=x.dtype, device=x.device)

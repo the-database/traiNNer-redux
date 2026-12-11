@@ -314,6 +314,9 @@ class FDAT(nn.Module):
         x_out = self.upsampler(feat)
         return x_out[:, :, : h * self.upscale, : w * self.upscale]
 
+    def forward_tail(self, feat: Tensor, x: Tensor) -> Tensor:
+        return self.upsample(feat, x)
+
     def forward(self, x: Tensor) -> Tensor:
         x_shallow = self.extract_features(x)
         x_deep = self.forward_body(x_shallow)

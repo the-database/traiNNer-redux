@@ -162,7 +162,9 @@ class RecurrentState:
     x_anchor: Tensor  # (B, 3, H_pad, W_pad)
     pyr_anchor: tuple[Tensor, Tensor, Tensor]  # cached FlowPyramidNet.encode(x_anchor)
     h: Tensor  # (B, C_h, H_trunk, W_trunk)
-    y_prev: Tensor | None = None  # (B, 3, H_out, W_out), used when skip_mask freezes a hold
+    y_prev: Tensor | None = (
+        None  # (B, 3, H_out, W_out), used when skip_mask freezes a hold
+    )
 
     def detach(self) -> RecurrentState:
         return RecurrentState(
@@ -186,7 +188,7 @@ class RecurrentWrapper(nn.Module):
     resolution.
 
     Backbones that implement ``extract_features(x)``, ``forward_body(feat)``,
-    and ``upsample(feat_deep, x)`` run in full feature-space mode with exact
+    and ``forward_tail(feat_deep, x)`` run in full feature-space mode with exact
     step-0 SISR warm-start equivalence at sizes divisible by ``align`` (32)
     (non-multiples of 32 differ slightly near the bottom/right padded border).
     """
@@ -229,11 +231,11 @@ class RecurrentWrapper(nn.Module):
         self.align = align
         self.gate_kernel_size = gate_kernel_size
 
-        for attr in ("extract_features", "forward_body", "upsample"):
+        for attr in ("extract_features", "forward_body", "forward_tail"):
             if not callable(getattr(self.backbone, attr, None)):
                 raise TypeError(
                     f"RecurrentWrapper backbone {type(self.backbone).__name__} "
-                    f"must implement extract_features, forward_body, and upsample."
+                    f"must implement extract_features, forward_body, and forward_tail."
                 )
 
         self.feat_channels = int(getattr(self.backbone, "embed_dim", 96))
@@ -272,7 +274,9 @@ class RecurrentWrapper(nn.Module):
         """Map an unprefixed SISR checkpoint into ``backbone.*`` keys for warm-start."""
         if not state_dict:
             return state_dict
-        if any(k.startswith(("backbone.", "flow_net.", "fuse_in.")) for k in state_dict):
+        if any(
+            k.startswith(("backbone.", "flow_net.", "fuse_in.")) for k in state_dict
+        ):
             return state_dict
         backbone_keys = set(self.backbone.state_dict().keys())
         if backbone_keys & set(state_dict.keys()):
@@ -306,9 +310,7 @@ class RecurrentWrapper(nn.Module):
         w_tr = w_pad // self.trunk_stride
         h_valid = (h + self.trunk_stride - 1) // self.trunk_stride
         w_valid = (w + self.trunk_stride - 1) // self.trunk_stride
-        valid_mask = torch.zeros(
-            (b, 1, h_tr, w_tr), device=x.device, dtype=x.dtype
-        )
+        valid_mask = torch.zeros((b, 1, h_tr, w_tr), device=x.device, dtype=x.dtype)
         valid_mask[:, :, :h_valid, :w_valid] = 1.0
         return x_pad, valid_mask, h, w
 
@@ -318,7 +320,9 @@ class RecurrentWrapper(nn.Module):
         h_tr = h_pad // self.trunk_stride
         w_tr = w_pad // self.trunk_stride
         h0 = torch.zeros(
-            (b, self.hidden_channels, h_tr, w_tr), device=x_pad.device, dtype=x_pad.dtype
+            (b, self.hidden_channels, h_tr, w_tr),
+            device=x_pad.device,
+            dtype=x_pad.dtype,
         )
         pyr0 = self.flow_net.encode(x_pad)
         return RecurrentState(x_anchor=x_pad, pyr_anchor=pyr0, h=h0, y_prev=None)
@@ -364,7 +368,7 @@ class RecurrentWrapper(nn.Module):
             torch.cat([feat_shallow, h_reset], dim=1)
         )
         feat_deep = self.backbone.forward_body(feat_fused)
-        y_t = self.backbone.upsample(feat_deep, x_t)
+        y_t = self.backbone.forward_tail(feat_deep, x_t)
 
         h_cand = torch.tanh(self.state_cand(torch.cat([feat_deep, h_reset], dim=1)))
         z_gate = torch.sigmoid(self.update_gate(torch.cat([feat_deep, h_reset], dim=1)))
@@ -422,9 +426,7 @@ class RecurrentWrapper(nn.Module):
 
         for t in range(t_len):
             x_pad, valid_mask, _, _ = self.pad_frame(x[:, t])
-            rm_t: Tensor | None = (
-                reset_mask[:, t] if reset_mask is not None else None
-            )
+            rm_t: Tensor | None = reset_mask[:, t] if reset_mask is not None else None
 
             if state is None:
                 state = self.init_state(x_pad)

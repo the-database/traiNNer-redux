@@ -1,11 +1,12 @@
 from pathlib import Path
+from typing import Any
 
 import onnx
 import pytest
 import torch
 from scripts.onnx.export_recurrent_onnx import export_recurrent_step_onnx
 from traiNNer.archs.fdat_arch import fdat_tiny
-from traiNNer.archs.recurrent_wrapper_arch import RecurrentWrapper, recurrent_wrapper
+from traiNNer.archs.recurrent_wrapper_arch import recurrent_wrapper
 from traiNNer.data.stateful_video_sampler import (
     StatefulVideoBatchSampler,
     compute_held_skip_mask,
@@ -93,7 +94,10 @@ def test_gradient_flow_with_checkpoint_and_aux_loss() -> None:
         if p.grad is not None
     ]
     assert len(flow_grads) > 0 and sum(flow_grads) > 0.0
-    assert rec.fuse_in.weight.grad is not None and torch.isfinite(rec.fuse_in.weight.grad).all()
+    assert (
+        rec.fuse_in.weight.grad is not None
+        and torch.isfinite(rec.fuse_in.weight.grad).all()
+    )
     assert state.detach().h.requires_grad is False
 
 
@@ -147,7 +151,9 @@ def test_stateful_sampler_and_held_skip_mask() -> None:
     # A slow fade (2 RGB levels/frame: luma moves 1-2 code values, under T) must NOT
     # be skipped: the fade guard catches it. Frames are compared as libaji sees them,
     # as 8-bit limited-range NV12, so a sub-code-value fade is not representable.
-    fade = torch.stack([torch.full((3, 16, 16), 0.5 + t * (2.0 / 255.0)) for t in range(8)])
+    fade = torch.stack(
+        [torch.full((3, 16, 16), 0.5 + t * (2.0 / 255.0)) for t in range(8)]
+    )
     assert not compute_held_skip_mask(fade).any()
 
     # Regional 16x16 fade (2 levels/frame in one region) must NOT be skipped (4x4 luma grid)
@@ -165,7 +171,9 @@ def test_stateful_sampler_and_held_skip_mask() -> None:
         noisy_threes.append((base_draws[t // 3] + noise).clamp(0.0, 1.0))
     noisy_seq = torch.stack(noisy_threes)
     noisy_skips = int(compute_held_skip_mask(noisy_seq).sum().item())
-    assert noisy_skips >= 10, f"Expected noisy holds on threes to skip >= 10, got {noisy_skips}"
+    assert noisy_skips >= 10, (
+        f"Expected noisy holds on threes to skip >= 10, got {noisy_skips}"
+    )
 
     # Look-ahead frames past out_len allow skipping the last steps of a window
     static_with_la = torch.full((8, 3, 16, 16), 0.5)
@@ -244,9 +252,7 @@ def test_paired_video_dataset_stream_spec(tmp_path: Path) -> None:
 
 def test_gap_reset_across_window_boundary() -> None:
     # Scene with HR gap between frame 3 and frame 5 (frame 4 has hr=None)
-    frames = [
-        (f"lq_{j}.png", None if j == 4 else f"hr_{j}.png") for j in range(12)
-    ]
+    frames = [(f"lq_{j}.png", None if j == 4 else f"hr_{j}.png") for j in range(12)]
     sampler = StatefulVideoBatchSampler(
         scenes={"s0": frames},
         batch_size=1,
@@ -337,3 +343,79 @@ def test_onnx_step_export(tmp_path: Path) -> None:
     onnx.checker.check_model(model_proto)
     assert len(model_proto.graph.input) == 7
     assert len(model_proto.graph.output) == 5
+
+
+# Small configs of each backbone RecurrentWrapper can wrap.
+_BACKBONES = {
+    "fdat_tiny": {
+        "type": "fdat_tiny",
+        "embed_dim": 32,
+        "num_groups": 1,
+        "depth_per_group": 1,
+        "num_heads": 2,
+        "unshuffle_mod": True,
+    },
+    "spanf3": {
+        "type": "spanf3",
+        "feature_channels": 32,
+        "num_blocks": 2,
+        "unshuffle_mod": True,
+    },
+    "spanf3_full": {
+        "type": "spanf3",
+        "feature_channels": 32,
+        "num_blocks": 2,
+        "unshuffle_mod": False,
+    },
+    "hat": {
+        "type": "hat_s",
+        "embed_dim": 48,
+        "depths": [1],
+        "num_heads": [2],
+        "window_size": 8,
+        "img_size": 32,
+        "upsampler": "pixelshuffle",
+    },
+    "dat": {
+        "type": "dat",
+        "embed_dim": 48,
+        "depth": [1],
+        "num_heads": [2],
+        "split_size": [4, 8],
+        "img_size": 32,
+        "expansion_factor": 2.0,
+    },
+}
+
+
+@pytest.mark.parametrize("name", list(_BACKBONES))
+def test_backbone_split_matches_forward(name: str) -> None:
+    from traiNNer.archs import build_network
+
+    torch.manual_seed(0)
+    net: Any = build_network({**_BACKBONES[name], "scale": 2}).eval()
+    x = torch.rand(1, 3, 64, 64)
+    with torch.no_grad():
+        y = net(x)
+        y_split = net.forward_tail(net.forward_body(net.extract_features(x)), x)
+    assert torch.allclose(y, y_split, atol=1e-6), (
+        f"{name}: max diff {(y - y_split).abs().max().item()}"
+    )
+
+
+@pytest.mark.parametrize("name", list(_BACKBONES))
+def test_wrapper_steps_any_backbone(name: str) -> None:
+    torch.manual_seed(0)
+    rec = recurrent_wrapper(
+        backbone=dict(_BACKBONES[name]), scale=2, hidden_channels=16
+    ).eval()
+    for p in (
+        rec.parameters()
+    ):  # the zero-initialised fusion and flow heads, so the state matters
+        if p.abs().sum() == 0:
+            torch.nn.init.normal_(p, std=0.02)
+    x = torch.rand(1, 3, 3, 64, 64)
+    with torch.no_grad():
+        y = rec(x)
+    assert y.shape == (1, 3, 3, 128, 128)
+    assert torch.isfinite(y).all()

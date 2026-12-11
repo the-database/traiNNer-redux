@@ -122,6 +122,9 @@ class SPANF3(nn.Module):
         self.num_blocks = num_blocks
         self.upscale = upscale
         self.pad = 0
+        # RecurrentWrapper: the trunk's width and its stride against the input
+        self.embed_dim = feature_channels
+        self.trunk_stride = 1
 
         # Head
         if unshuffle_mod and upscale < 3:
@@ -138,6 +141,7 @@ class SPANF3(nn.Module):
                 ),
             )
             self.pad = unshuffle
+            self.trunk_stride = unshuffle
         else:
             self.conv_1 = Conv3XC(
                 num_in_ch, feature_channels, gain1=2, s=1, fused_training=fused_training
@@ -175,6 +179,28 @@ class SPANF3(nn.Module):
         mod_pad_h = (self.pad - h % self.pad) % self.pad
         mod_pad_w = (self.pad - w % self.pad) % self.pad
         return F.pad(x, (0, mod_pad_w, 0, mod_pad_h), "reflect")
+
+    # RecurrentWrapper's split of forward: features, body, tail
+    def extract_features(self, x: Tensor) -> Tensor:
+        _b, _c, h, w = x.shape
+        return self.conv_1(self.check_img_size(x, h, w))
+
+    def forward_body(self, out_feature: Tensor) -> Tensor:
+        out = out_feature
+        out_b1 = out_feature
+        last_mid = out_feature
+        for i in range(1, self.num_blocks + 1):
+            block: SPABV2 = getattr(self, f"block_{i}")
+            out, mid, _att = block(out)
+            if i == 1:
+                out_b1 = out
+            last_mid = mid
+        return self.conv_cat(torch.cat([out_feature, out, out_b1, last_mid], 1))
+
+    def forward_tail(self, feat: Tensor, x: Tensor) -> Tensor:
+        _b, _c, h, w = x.shape
+        out = self.upsampler(self.to_pixel(feat))
+        return out[:, :, : h * self.upscale, : w * self.upscale]
 
     def forward(self, x: Tensor) -> Tensor:
         _b, _c, h, w = x.shape

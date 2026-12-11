@@ -1262,6 +1262,36 @@ class DAT(nn.Module):
         mod_pad_w = (self.pad - w % self.pad) % self.pad
         return F.pad(x, (0, mod_pad_w, 0, mod_pad_h), "reflect")
 
+    def _set_flex(self, x: torch.Tensor) -> None:
+        flex = self.use_flex(x)
+        if getattr(self, "_flex_on", None) is not flex:
+            for m in self.modules():
+                if isinstance(m, Spatial_Attention):
+                    m.flex = flex
+            self._flex_on = flex
+
+    # RecurrentWrapper's split of forward (pixelshuffle upsampler): features, body, tail
+    def extract_features(self, x: torch.Tensor) -> torch.Tensor:
+        if self.upsampler != "pixelshuffle":
+            raise NotImplementedError(
+                "DAT's recurrent split needs the pixelshuffle upsampler"
+            )
+        _b, _c, h, w = x.shape
+        self._set_flex(x)
+        x = self.check_img_size(x, h, w)
+        mean = self.mean.to(dtype=x.dtype, device=x.device)
+        return self.conv_first((x - mean) * self.img_range)
+
+    def forward_body(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv_after_body(self.forward_features(x)) + x
+
+    def forward_tail(self, feat: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        _b, _c, h, w = x.shape
+        mean = self.mean.to(dtype=feat.dtype, device=feat.device)
+        y = self.conv_last(self.upsample(self.conv_before_upsample(feat)))
+        y = y / self.img_range + mean
+        return y[:, :, : h * self.upscale, : w * self.upscale]
+
     def forward(self, x):
         """
         Input: x: (B, C, H, W)
