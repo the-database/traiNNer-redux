@@ -123,7 +123,7 @@ The commands in this section are the same on Windows and Linux. LR and GT images
 
 It runs on the GPU if there is one and on the CPU otherwise, which is much slower. `--model` finds the architecture and scale of a model file with spandrel, the library chaiNNer uses. For an architecture that spandrel doesn't support, use `test.py` with a test config as described above.
 
-To score images you already have, such as the outputs of `test.py` or another program, give their folder with `--sr` instead of a model. The file names must match the GT names, so leave `suffix` unset in the test config. For example, for the outputs of the SPAN_S test template:
+To score images you already have, such as the outputs of `test.py` or another program, give their folder with `--sr` instead of a model. This replaces the removed `scripts/metrics/calculate_psnr_ssim.py`. The file names must match the GT names, so leave `suffix` unset in the test config. For example, for the outputs of the SPAN_S test template:
 
 ```
 python scripts/evaluation/evaluate.py --gt datasets/val/dataset1/hr --sr "results/4x_SPAN_S/visualization/Val Dataset"
