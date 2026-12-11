@@ -25,6 +25,8 @@ cp options/_templates/onnx/SPAN/SPAN_S.yml options/onnx/SPAN/SPAN_S.yml
 python convert_to_onnx.py -opt options/onnx/SPAN/SPAN_S.yml
 ```
 
+Keep `-e` in every `pip install` of this repo: a plain `pip install .` installs a copy of `traiNNer` in site-packages, which scripts in `scripts/` and `pytest` import instead of the repo and `git pull` doesn't update.
+
 The checked-in sample dataset in `datasets/` lets shipped configs run without any data prep. Output is written to `experiments/<name>/` (train) or `results/<name>/` (test).
 
 ## Architecture

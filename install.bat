@@ -1,5 +1,7 @@
 @echo off
 setlocal
+rem Work in this script's folder, wherever it is started from.
+cd /d "%~dp0"
 
 where python >nul 2>&1
 if errorlevel 1 (
@@ -24,7 +26,13 @@ echo Installing PyTorch for NVIDIA GPUs ^(CUDA 13.2^).
 echo For CPU only, see the note printed at the end.
 pip install -U torch torchvision --index-url https://download.pytorch.org/whl/cu132
 if errorlevel 1 goto :failed
-pip install .
+rem Editable install: the venv uses the code in this folder, so git pull updates
+rem it without reinstalling. Earlier versions of this script ran pip install .,
+rem which left these folders here; Python can read the stale copy's metadata
+rem instead of the editable one.
+if exist build rmdir /s /q build
+if exist traiNNer_redux.egg-info rmdir /s /q traiNNer_redux.egg-info
+pip install -e .
 if errorlevel 1 goto :failed
 
 echo.
