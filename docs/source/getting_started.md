@@ -135,8 +135,7 @@ The converted onnx files will be saved to the `onnx` directory.
 
 ### Next steps
 
-- [Choosing a Training Recipe](choosing_a_recipe.md): fidelity or GAN template, paired or OTF data, and what each loss costs in speed and memory.
 - [Training Guidelines](training_guidelines.md): how to train a perceptual model, with or without an existing pretrain.
 - [Resuming and Checkpoints](resuming.md): what training saves, resuming, and fine-tuning from a pretrained model.
-- [Troubleshooting](troubleshooting.md): common errors and warnings and how to fix them.
+- [Troubleshooting](troubleshooting.md): errors and warnings whose message doesn't already say the fix.
 - [Performance Tuning](performance_tuning.md): making the data loader and the training step faster.

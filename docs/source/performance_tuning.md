@@ -1,6 +1,6 @@
 # Performance Tuning
 
-This page covers making training faster once a config works: finding out whether the data loader or the GPU sets the pace, dataset formats and caching, and measurements of the trainer's speed settings. For choosing losses and their cost, see [Choosing a Training Recipe](choosing_a_recipe.md); for the training process itself, see [Training Guidelines](training_guidelines.md).
+This page covers making training faster once a config works: finding out whether the data loader or the GPU sets the pace, dataset formats and caching, and measurements of the trainer's speed settings. For the training process itself, see [Training Guidelines](training_guidelines.md).
 
 ## Training throughput
 
