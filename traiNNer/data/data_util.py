@@ -278,8 +278,8 @@ def paired_paths_from_lmdb(
     Args:
         folders (tuple[list[str], list[str]]): Two lists of folder paths.
             The first list is for input folders, and the second is for GT folders.
-        keys (tuple[list[str], list[str]]): Two lists of keys identifying folders.
-            The first list corresponds to input folders, and the second to GT folders.
+        keys (tuple[str, str]): The input key and the GT key, such as
+            ``("lq", "gt")``. They name the path entries in the returned dicts.
             Note that these keys are different from LMDB keys.
 
     Returns:
@@ -346,8 +346,8 @@ def paired_paths_from_meta_info_file(
     Args:
         folders (tuple[list[str], list[str]]): Two lists of folder paths.
             The first list is for input folders, and the second is for GT folders.
-        keys (tuple[list[str], list[str]]): Two lists of keys identifying folders.
-            The first list corresponds to input folders, and the second to GT folders.
+        keys (tuple[str, str]): The input key and the GT key, such as
+            ``("lq", "gt")``. They name the path entries in the returned dicts.
         meta_info_file (str): Path to the meta information file.
         filename_tmpl (str): Template for each filename. Note that the
             template excludes the file extension. Usually the filename_tmpl is
@@ -396,8 +396,8 @@ def paired_paths_from_folder(
     Args:
         folders (tuple[list[str], list[str]]): Two lists of folder paths.
             The first list is for input folders, and the second is for GT folders.
-        keys (tuple[list[str], list[str]]): Two lists of keys identifying folders.
-            The first list corresponds to input folders, and the second to GT folders.
+        keys (tuple[str, str]): The input key and the GT key, such as
+            ``("lq", "gt")``. They name the path entries in the returned dicts.
         filename_tmpl (str): Template for each filename. Note that the template
             excludes the file extension. Usually, the filename_tmpl is for files
             in the input folders.
