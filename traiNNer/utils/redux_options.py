@@ -197,6 +197,14 @@ class DatasetOptions(StrictStruct):
             description="With `recurrent_lq_degradation: dvd`, share of streams that get only a clean downscale and a light MPEG-2 encode, so the model does not over-process good sources.",
         ),
     ] = 0.1
+    recurrent_dvd_composite_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="With `recurrent_lq_degradation: dvd`, share of degraded streams that get an NTSC composite round trip (dot crawl and cross-colour).",
+        ),
+    ] = 0.25
     recurrent_camera_prob: Annotated[
         float,
         Meta(

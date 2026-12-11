@@ -632,3 +632,202 @@ def recurrent_wrapper(
         flow_aux_anneal_iters=flow_aux_anneal_iters,
         flow_sup_weight=flow_sup_weight,
     )
+
+
+class RecurrentWrapperV2(RecurrentWrapper):
+    """``RecurrentWrapper`` with a high-resolution memory (BasicVSR++-style).
+
+    The hidden state lives at the full LR resolution (not the backbone's trunk
+    resolution) and is aligned either by the flow (``alignment: flow``) or by a
+    flow-guided deformable convolution (``alignment: dcn``: the flow gives each
+    kernel tap's base offset, a small network adds a bounded residual and a
+    modulation mask). The gates see a light LR-resolution embedding of the
+    frame. The memory enters the backbone's shallow features pixel-unshuffled to
+    the trunk resolution through a zero-initialised fusion (exact SISR at step
+    0), and is updated from the deep features pixel-shuffled back to LR.
+    """
+
+    def __init__(
+        self,
+        backbone: dict[str, Any] | None = None,
+        scale: int = 2,
+        hidden_channels: int = 64,
+        flow_base_ch: int = 32,
+        gate_kernel_size: int = 3,
+        align: int = 32,
+        alignment: str = "flow",
+        dcn_groups: int = 8,
+        dcn_max_residue: float = 10.0,
+        flow_aux_weight: float = 0.1,
+        flow_aux_smooth_weight: float = 0.1,
+        flow_aux_anneal_iters: int = 100000,
+        flow_sup_weight: float = 0.0,
+    ) -> None:
+        super().__init__(
+            backbone=backbone,
+            scale=scale,
+            hidden_channels=hidden_channels,
+            flow_base_ch=flow_base_ch,
+            gate_kernel_size=gate_kernel_size,
+            align=align,
+            flow_aux_weight=flow_aux_weight,
+            flow_aux_smooth_weight=flow_aux_smooth_weight,
+            flow_aux_anneal_iters=flow_aux_anneal_iters,
+            flow_sup_weight=flow_sup_weight,
+        )
+        if alignment not in ("flow", "dcn"):
+            raise ValueError(f"alignment must be 'flow' or 'dcn', got {alignment!r}")
+        s = self.trunk_stride
+        if self.feat_channels % (s * s):
+            raise ValueError(
+                f"feature channels {self.feat_channels} must divide by {s * s}"
+            )
+        self.alignment = alignment
+        self.dcn_groups = dcn_groups
+        self.dcn_max_residue = dcn_max_residue
+        k, p = gate_kernel_size, gate_kernel_size // 2
+        c_h, c_f = hidden_channels, self.feat_channels
+        c_d = c_f // (s * s)  # deep features shuffled to LR
+        self.lr_embed = nn.Sequential(
+            nn.Conv2d(3, c_h, 3, 1, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(c_h, c_h, 3, 1, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+        for m in self.lr_embed:
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, a=0.2, nonlinearity="leaky_relu")
+                nn.init.zeros_(m.bias)
+        self.reset_gate = nn.Conv2d(c_h + 3 + c_h, c_h, k, 1, p)
+        self.fuse_in = nn.Conv2d(c_f + c_h * s * s, c_f, k, 1, p)
+        nn.init.zeros_(self.fuse_in.weight)
+        nn.init.zeros_(self.fuse_in.bias)
+        self.state_cand = nn.Conv2d(c_d + c_h, c_h, k, 1, p)
+        self.update_gate = nn.Conv2d(c_d + c_h, c_h, k, 1, p)
+        if alignment == "dcn":
+            self.dcn_offset = nn.Sequential(
+                nn.Conv2d(2 * c_h + 2, c_h, 3, 1, 1),
+                nn.LeakyReLU(0.2, inplace=True),
+                nn.Conv2d(c_h, c_h, 3, 1, 1),
+                nn.LeakyReLU(0.2, inplace=True),
+                nn.Conv2d(c_h, dcn_groups * 9 * 3, 3, 1, 1),
+            )
+            for m in self.dcn_offset[:-1]:
+                if isinstance(
+                    m, nn.Conv2d
+                ):  # unit-scale activations (see FlowPyramidNet)
+                    nn.init.kaiming_normal_(m.weight, a=0.2, nonlinearity="leaky_relu")
+                    nn.init.zeros_(m.bias)
+            nn.init.zeros_(self.dcn_offset[-1].weight)
+            nn.init.zeros_(self.dcn_offset[-1].bias)
+            self.dcn_weight = nn.Parameter(torch.empty(c_h, c_h, 3, 3))
+            self.dcn_bias = nn.Parameter(torch.zeros(c_h))
+            nn.init.kaiming_uniform_(self.dcn_weight, a=5**0.5)
+
+    def init_state(self, x_pad: Tensor) -> RecurrentState:
+        b, _c, h_pad, w_pad = x_pad.shape
+        h0 = torch.zeros(
+            (b, self.hidden_channels, h_pad, w_pad),
+            device=x_pad.device,
+            dtype=x_pad.dtype,
+        )
+        return RecurrentState(
+            x_anchor=x_pad, pyr_anchor=self.flow_net.encode(x_pad), h=h0, y_prev=None
+        )
+
+    def _align_hidden(self, h_prev: Tensor, flow: Tensor, emb: Tensor) -> Tensor:
+        h_flow = warp_frame(h_prev, flow)
+        if self.alignment == "flow":
+            return h_flow
+        from torchvision.ops import deform_conv2d
+
+        o = self.dcn_offset(torch.cat([h_flow, emb, flow], dim=1))
+        g9 = self.dcn_groups * 9
+        o1, o2, m = o[:, :g9], o[:, g9 : 2 * g9], o[:, 2 * g9 :]
+        # torchvision offsets are (dy, dx) pairs per tap: the flow, flipped, is
+        # each tap's base displacement
+        offset = self.dcn_max_residue * torch.tanh(torch.cat([o1, o2], dim=1))
+        offset = offset + flow.flip(1).repeat(1, g9, 1, 1)
+        # torchvision's deform_conv2d has no bf16 kernel
+        with torch.autocast(device_type=h_prev.device.type, enabled=False):
+            out = deform_conv2d(
+                h_prev.float(),
+                offset.float(),
+                self.dcn_weight.float(),
+                self.dcn_bias.float(),
+                padding=1,
+                mask=torch.sigmoid(m).float(),
+            )
+        return out.to(h_prev.dtype)
+
+    def forward_step(
+        self,
+        x_t: Tensor,
+        x_anchor: Tensor,
+        pyr_anchor: tuple[Tensor, Tensor, Tensor],
+        h_prev: Tensor,
+        valid_mask: Tensor,
+    ) -> tuple[Tensor, Tensor, tuple[Tensor, Tensor, Tensor], Tensor, Tensor]:
+        s = self.trunk_stride
+        pyr_t = self.flow_net.encode(x_t)
+        flow_full, _flow1 = self.flow_net(pyr_anchor, pyr_t)
+        x_warped = warp_frame(x_anchor, flow_full)
+        occ = (x_t - x_warped).abs()
+        mask_lr = (
+            F.interpolate(valid_mask, scale_factor=s, mode="nearest")
+            if s > 1
+            else valid_mask
+        )
+        emb = self.lr_embed(x_t)
+        h_al = self._align_hidden(h_prev, flow_full, emb) * mask_lr
+
+        r_gate = torch.sigmoid(self.reset_gate(torch.cat([emb, occ, h_al], dim=1)))
+        h_reset = r_gate * h_al
+
+        feat_shallow = self.backbone.extract_features(x_t)
+        h_trunk = F.pixel_unshuffle(h_reset, s) if s > 1 else h_reset
+        feat_fused = feat_shallow + self.fuse_in(
+            torch.cat([feat_shallow, h_trunk], dim=1)
+        )
+        feat_deep = self.backbone.forward_body(feat_fused)
+        y_t = self.backbone.forward_tail(feat_deep, x_t)
+
+        deep_lr = F.pixel_shuffle(feat_deep, s) if s > 1 else feat_deep
+        gin = torch.cat([deep_lr, h_reset], dim=1)
+        h_cand = torch.tanh(self.state_cand(gin))
+        z_gate = torch.sigmoid(self.update_gate(gin))
+        h_next = ((1.0 - z_gate) * h_reset + z_gate * h_cand) * mask_lr
+        return y_t, h_next, pyr_t, x_warped, flow_full
+
+
+@ARCH_REGISTRY.register()
+def recurrent_wrapper_v2(
+    backbone: dict[str, Any] | None = None,
+    scale: int = 2,
+    hidden_channels: int = 64,
+    flow_base_ch: int = 32,
+    gate_kernel_size: int = 3,
+    align: int = 32,
+    alignment: str = "flow",
+    dcn_groups: int = 8,
+    dcn_max_residue: float = 10.0,
+    flow_aux_weight: float = 0.1,
+    flow_aux_smooth_weight: float = 0.1,
+    flow_aux_anneal_iters: int = 100000,
+    flow_sup_weight: float = 0.0,
+) -> RecurrentWrapperV2:
+    return RecurrentWrapperV2(
+        backbone=backbone,
+        scale=scale,
+        hidden_channels=hidden_channels,
+        flow_base_ch=flow_base_ch,
+        gate_kernel_size=gate_kernel_size,
+        align=align,
+        alignment=alignment,
+        dcn_groups=dcn_groups,
+        dcn_max_residue=dcn_max_residue,
+        flow_aux_weight=flow_aux_weight,
+        flow_aux_smooth_weight=flow_aux_smooth_weight,
+        flow_aux_anneal_iters=flow_aux_anneal_iters,
+        flow_sup_weight=flow_sup_weight,
+    )

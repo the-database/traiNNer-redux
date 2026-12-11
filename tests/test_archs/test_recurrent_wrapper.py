@@ -419,3 +419,53 @@ def test_wrapper_steps_any_backbone(name: str) -> None:
         y = rec(x)
     assert y.shape == (1, 3, 3, 128, 128)
     assert torch.isfinite(y).all()
+
+
+@pytest.mark.parametrize("alignment", ["flow", "dcn"])
+def test_v2_step0_sisr_equivalence_and_state(alignment: str) -> None:
+    from traiNNer.archs.recurrent_wrapper_arch import recurrent_wrapper_v2
+
+    torch.manual_seed(0)
+    sisr = fdat_tiny(
+        scale=2,
+        embed_dim=96,
+        num_groups=2,
+        depth_per_group=2,
+        num_heads=3,
+        ffn_expansion_ratio=2.0,
+        unshuffle_mod=True,
+    ).eval()
+    rec = recurrent_wrapper_v2(scale=2, hidden_channels=16, alignment=alignment).eval()
+    res = rec.load_state_dict(rec.map_state_dict(sisr.state_dict()), strict=False)
+    assert not res.unexpected_keys
+    x = torch.randn(1, 3, 3, 64, 64)
+    with torch.no_grad():
+        y = rec(x)
+        y_sisr = torch.stack([sisr(x[:, t]) for t in range(3)], 1)
+    # fuse_in is zero-initialised: every frame equals SISR until training
+    assert torch.allclose(y, y_sisr, atol=1e-5), (y - y_sisr).abs().max().item()
+    with torch.no_grad():
+        _, state = rec.forward_sequence(torch.randn(1, 3, 3, 50, 70))
+    # memory at LR resolution (padded 64x96), zero outside the 50x70 picture
+    assert state.h.shape == (1, 16, 64, 96)
+    assert (state.h[:, :, 50:] == 0).all() and (state.h[:, :, :, 70:] == 0).all()
+    assert state.h.abs().max() > 0
+
+
+@pytest.mark.parametrize("alignment", ["flow", "dcn"])
+def test_v2_gradients_reach_memory_path(alignment: str) -> None:
+    from traiNNer.archs.recurrent_wrapper_arch import recurrent_wrapper_v2
+
+    torch.manual_seed(1)
+    rec = recurrent_wrapper_v2(scale=2, hidden_channels=16, alignment=alignment).train()
+    torch.nn.init.normal_(rec.fuse_in.weight, std=1e-2)  # as after some training
+    y = rec(torch.randn(2, 3, 3, 64, 64), use_checkpoint=True)
+    y.mean().backward()
+    names = ["reset_gate.weight", "state_cand.weight", "lr_embed.0.weight"]
+    if alignment == "dcn":
+        # the offset head is zero-initialised: only its last layer learns first
+        names += ["dcn_weight", "dcn_offset.4.weight"]
+    params = dict(rec.named_parameters())
+    for n in names:
+        g = params[n].grad
+        assert g is not None and g.abs().sum() > 0, n

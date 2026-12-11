@@ -103,6 +103,7 @@ ARCHS_WITHOUT_CHANNELS_LAST = {
     "tfdat",
     "tfdatv2",
     "recurrent_wrapper",
+    "recurrent_wrapper_v2",
 }
 
 # A set of arch names whose arch requires a minimum
@@ -117,6 +118,7 @@ REQUIRE_32_HW = {
     "srformerv2",
     "temporalspanv2",
     "recurrent_wrapper",
+    "recurrent_wrapper_v2",
 }
 REQUIRE_64_HW = {
     "cascadedgaze",
@@ -135,7 +137,15 @@ REQUIRE_64_HW = {
     "swin2sr_s",
     "sst_large",
 }
-TEMPORAL_ARCHS = {"tscunet", "temporalspan", "temporalspanv2", "tfdat", "tfdatv2", "recurrent_wrapper"}
+TEMPORAL_ARCHS = {
+    "tscunet",
+    "temporalspan",
+    "temporalspanv2",
+    "tfdat",
+    "tfdatv2",
+    "recurrent_wrapper",
+    "recurrent_wrapper_v2",
+}
 
 # Deprecated archs, mapped to the reason shown to users. A deprecated arch stays
 # registered so existing models still train, test and export, but building it

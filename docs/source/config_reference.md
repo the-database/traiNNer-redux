@@ -396,6 +396,11 @@
   With `recurrent_lq_degradation: dvd`, share of streams that get only a clean downscale and a light MPEG-2 encode, so the model does not over-process good sources.
 
   Type: float
+### recurrent_dvd_composite_prob
+
+  With `recurrent_lq_degradation: dvd`, share of degraded streams that get an NTSC composite round trip (dot crawl and cross-colour).
+
+  Type: float
 ### recurrent_camera_prob
 
   With `recurrent_lq_degradation: dvd`, share of streams rendered as a synthetic camera move (pan and zoom at sub-pixel steps) over the scene's HR frames, with fresh noise and grain every frame.

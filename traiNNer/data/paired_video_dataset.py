@@ -385,7 +385,11 @@ class PairedVideoDataset(BaseDataset):
                 hashlib.blake2b(f"dvd|{aug}".encode(), digest_size=8).digest(),
                 "little",
             )
-            params = sample_dvd_params(seed, self.opt.recurrent_dvd_clean_prob)
+            params = sample_dvd_params(
+                seed,
+                self.opt.recurrent_dvd_clean_prob,
+                self.opt.recurrent_dvd_composite_prob,
+            )
             content = self._content_aug(aug)
             hflip = (
                 self.opt.use_hflip and random.Random(f"dvd-flip|{aug}").random() < 0.5
@@ -514,7 +518,9 @@ class PairedVideoDataset(BaseDataset):
         # (valid, r, tx, ty), flow(p) = (r - 1) * p + (tx, ty) on the LR crop
         cam_flow = torch.zeros((n_steps, 4))
         cam_flow[:, 1] = 1.0
-        for k, ((_scene_key, idx), cam) in enumerate(zip(spec.steps, cams, strict=True)):
+        for k, ((_scene_key, idx), cam) in enumerate(
+            zip(spec.steps, cams, strict=True)
+        ):
             if (
                 cam is None
                 or not cam.still

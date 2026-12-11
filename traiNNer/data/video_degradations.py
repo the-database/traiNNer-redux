@@ -77,7 +77,9 @@ class DVDParams:
     hold_noise: bool = False
 
 
-def sample_dvd_params(seed: int, clean_prob: float = 0.1) -> DVDParams:
+def sample_dvd_params(
+    seed: int, clean_prob: float = 0.1, composite_prob: float = 0.25
+) -> DVDParams:
     rng = random.Random(seed)
     clean = rng.random() < clean_prob
     down_filter = rng.choice(DOWN_FILTERS)
@@ -107,7 +109,7 @@ def sample_dvd_params(seed: int, clean_prob: float = 0.1) -> DVDParams:
     # horizontal-heavy), halos from none to r2 a1.0, chroma blur sigma 2-3
     # on top of 4:2:0, flat-area noise 0.9-2.2 code values.
     halo = rng.random() < 0.6
-    composite = rng.random() < 0.25
+    composite = rng.random() < composite_prob
     # Non-linear MPEG-2 quantiser codes: 1-8 are the scale itself, 10 -> 12,
     # 12 -> 16, 16 -> 24. The Blacksmith disc (~6.7 Mbps) sits at 4 on I/P
     # and 5-6 on B; budget discs with 4+ episodes go much coarser.

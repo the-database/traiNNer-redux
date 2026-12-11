@@ -111,7 +111,8 @@ def create_train_val_dataloader(
                 )
             use_stateful_video = (
                 opt.network_g is not None
-                and str(opt.network_g.get("type", "")).lower() == "recurrent_wrapper"
+                and str(opt.network_g.get("type", "")).lower()
+                in ("recurrent_wrapper", "recurrent_wrapper_v2")
                 and isinstance(train_set, PairedVideoDataset)
             )
             if use_stateful_video:
