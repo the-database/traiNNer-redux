@@ -121,9 +121,6 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
         default="none",
         help="job launcher",
     )
-    parser.add_argument("--auto_resume", action="store_true")
-    parser.add_argument("--watch", action="store_true")
-    parser.add_argument("--start-iter", type=int, default=0)
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--local_rank", type=int, default=0)
     parser.add_argument("--manual_seed", type=int, default=None)
@@ -136,6 +133,10 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
     )
 
     if is_train:
+        # train.py resumes, retest.py uses --watch/--start-iter.
+        parser.add_argument("--auto_resume", action="store_true")
+        parser.add_argument("--watch", action="store_true")
+        parser.add_argument("--start-iter", type=int, default=0)
         group = parser.add_argument_group("create a new training config")
         group.add_argument(
             "--new",
@@ -203,9 +204,10 @@ def parse_options(
     if not opt.manual_seed:
         opt.manual_seed = random.randint(1024, 10000)
 
-    opt.auto_resume = args.auto_resume
-    opt.watch = args.watch
-    opt.start_iter = args.start_iter
+    # The training-only flags exist only when is_train (see build_arg_parser).
+    opt.auto_resume = getattr(args, "auto_resume", False)
+    opt.watch = getattr(args, "watch", False)
+    opt.start_iter = getattr(args, "start_iter", 0)
     opt.is_train = is_train
 
     if opt.num_gpu == "auto":
