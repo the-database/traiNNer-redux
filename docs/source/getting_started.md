@@ -19,6 +19,11 @@ The install scripts create a virtual environment in the `venv` folder. Activate 
 
 The commands below assume the virtual environment is active.
 
+#### Updating
+The install scripts install traiNNer-redux in editable mode (`pip install -e .`), so the virtual environment uses the code in the traiNNer-redux folder and `git pull` updates it without reinstalling. Run the install script or `pip install -e .` again when a pull changes the dependencies in `pyproject.toml`; `train.py`, `test.py` and `retest.py` stop with an error that says so when one is missing or too old.
+
+If you installed traiNNer-redux before the install scripts switched to editable mode, run the install script again once. Until then, scripts in the `scripts` folder and `pytest` keep using the copy of traiNNer-redux from the first install, which `git pull` doesn't update; `python train.py` and the other scripts in the traiNNer-redux folder already use the current code. The install script also deletes the `build` and `traiNNer_redux.egg-info` folders the old install left in the traiNNer-redux folder.
+
 ### Training a Model
 
 #### Do a quick test run
@@ -111,8 +116,10 @@ python test.py -opt ./options/test/SPANPlus/SPANPlus.yml
 
 If you want to convert your PyTorch models to ONNX format, you can use the `convert_to_onnx.py` script to do so. First install the additional dependencies for ONNX:
 ```
-pip install .[onnx]
+pip install -e .[onnx]
 ```
+
+Keep the `-e`: without it, pip replaces the editable install with a copy of the code, which `git pull` doesn't update.
 
 Then copy the ONNX config template for the architecture of the model you trained from `options/_templates/onnx` to `options/onnx`, like the test configs above. For example, if you trained `SPANPlus`:
 
