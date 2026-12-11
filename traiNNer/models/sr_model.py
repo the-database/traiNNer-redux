@@ -1466,7 +1466,25 @@ class SRModel(BaseModel):
                         continue
                     is_temporal_loss = bool(getattr(loss, "is_temporal", False))
 
-                    if is_temporal_loss:
+                    if getattr(loss, "needs_cam_flow", False):
+                        cf = self._recurrent_cam_flow
+                        if output_seq is None or cf is None or gt.ndim != 5:
+                            l_g_loss = torch.zeros((), device=output.device)
+                        else:
+                            if self._recurrent_reset_mask is not None:
+                                # a reset starts a new stream: no flow from the step before
+                                cf = cf.clone()
+                                cf[..., 0] = cf[..., 0] * (
+                                    ~self._recurrent_reset_mask
+                                ).to(cf.dtype)
+                            if self._recurrent_skip_mask is not None:
+                                sm = self._recurrent_skip_mask
+                                cf = cf.clone()
+                                cf[:, 1:, 0] = cf[:, 1:, 0] * (
+                                    ~(sm[:, 1:] | sm[:, :-1])
+                                ).to(cf.dtype)
+                            l_g_loss = loss(output_seq, gt, cf, self.opt.scale)
+                    elif is_temporal_loss:
                         if output_seq is None:
                             raise ValueError(
                                 f"Temporal loss '{label}' requires 5D sequence targets "

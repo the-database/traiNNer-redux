@@ -43,6 +43,15 @@ type: bicubicloss
 criterion: l1
 loss_weight: 1.0
 ```
+## cameratemporalloss
+
+
+```yaml
+type: cameratemporalloss
+border: 8
+eps: 1e-06
+loss_weight: 1.0
+```
 ## charbonnierloss
 
 
