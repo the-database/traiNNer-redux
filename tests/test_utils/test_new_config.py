@@ -1,4 +1,7 @@
+import importlib.util
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,8 +13,10 @@ from traiNNer.archs.arch_info import (
     template_filename,
 )
 from traiNNer.utils.options import (
-    create_train_config,
-    list_train_variants,
+    ConfigKind,
+    assert_not_using_template,
+    create_config,
+    list_variants,
     yaml_load,
 )
 
@@ -20,9 +25,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
-    """A minimal repo root containing only the SPAN training templates."""
-    src = REPO_ROOT / "options/_templates/train/SPAN"
-    shutil.copytree(src, tmp_path / "options/_templates/train/SPAN")
+    """A minimal repo root containing only the SPAN templates."""
+    for kind in ("train", "test", "onnx"):
+        shutil.copytree(
+            REPO_ROOT / "options/_templates" / kind / "SPAN",
+            tmp_path / "options/_templates" / kind / "SPAN",
+        )
     return tmp_path
 
 
@@ -78,14 +86,14 @@ def test_deprecated_archs_are_still_registered() -> None:
 @pytest.mark.parametrize("variant", sorted(DEPRECATED_ARCHS))
 def test_new_rejects_deprecated_variant(root: Path, variant: str) -> None:
     with pytest.raises(ValueError, match="is deprecated"):
-        create_train_config(root, variant.upper())
+        create_config(root, variant.upper())
     assert not (root / "options/train").exists()
 
 
 def test_variant_list_hides_deprecated_archs() -> None:
     listed = {
         name.strip()
-        for line in list_train_variants().splitlines()
+        for line in list_variants().splitlines()
         for name in line.split(":", 1)[1].split(",")
     }
     assert listed.isdisjoint(DEPRECATED_ARCHS)
@@ -97,7 +105,7 @@ def test_variant_names_are_unique_case_insensitively() -> None:
 
 
 def test_creates_config_with_name_and_scale(root: Path) -> None:
-    out = create_train_config(root, "SPAN_s", scale=2, name="2x_test")
+    out = create_config(root, "SPAN_s", scale=2, name="2x_test")
 
     assert out == root / "options/train/SPAN/2x_test.yml"
     template = (root / "options/_templates/train/SPAN/SPAN_S_fidelity.yml").read_text()
@@ -134,33 +142,147 @@ def test_creates_config_with_name_and_scale(root: Path) -> None:
 def test_gan_and_otf_select_template(
     root: Path, gan: bool, otf: bool, template: str
 ) -> None:
-    out = create_train_config(root, "span", name="test", gan=gan, otf=otf)
+    out = create_config(root, "span", name="test", gan=gan, otf=otf)
     assert template in out.read_text().splitlines()[0]
     opt, _ = yaml_load(str(out))
     assert opt.high_order_degradation == otf
 
 
 def test_default_name_follows_scale(root: Path) -> None:
-    out = create_train_config(root, "span", scale=2, otf=True, gan=True)
+    out = create_config(root, "span", scale=2, otf=True, gan=True)
     assert out.name == "2x_SPAN_OTF_finetune.yml"
 
 
 def test_rejects_unsupported_scale(root: Path) -> None:
     with pytest.raises(ValueError, match="does not support scale 5"):
-        create_train_config(root, "span", scale=5)
+        create_config(root, "span", scale=5)
 
 
 def test_unknown_variant_suggests_close_matches(root: Path) -> None:
     with pytest.raises(ValueError, match="Did you mean: span_s"):
-        create_train_config(root, "spn_s")
+        create_config(root, "spn_s")
 
 
 def test_rejects_names_with_paths(root: Path) -> None:
     with pytest.raises(ValueError, match="Invalid name"):
-        create_train_config(root, "span", name="../escape")
+        create_config(root, "span", name="../escape")
 
 
 def test_does_not_overwrite(root: Path) -> None:
-    create_train_config(root, "span", name="test")
+    create_config(root, "span", name="test")
     with pytest.raises(FileExistsError):
-        create_train_config(root, "span", name="test")
+        create_config(root, "span", name="test")
+
+
+@pytest.mark.parametrize(
+    ("kind", "script"), [("test", "test.py"), ("onnx", "convert_to_onnx.py")]
+)
+def test_creates_test_and_onnx_configs(
+    root: Path, kind: ConfigKind, script: str
+) -> None:
+    out = create_config(root, "SPAN_s", kind, scale=2, name="2x_test")
+
+    assert out == root / "options" / kind / "SPAN/2x_test.yml"
+    template = (root / "options/_templates" / kind / "SPAN/SPAN_S.yml").read_text(
+        encoding="utf-8"
+    )
+    created = out.read_text(encoding="utf-8").splitlines()
+    assert created[0] == (
+        f"# Created from options/_templates/{kind}/SPAN/SPAN_S.yml by {script} --new"
+    )
+    changed = [
+        (a, b)
+        for a, b in zip(template.splitlines(), created[1:], strict=True)
+        if a != b
+    ]
+    assert changed == [
+        ("name: 4x_SPAN_S", "name: 2x_test"),
+        ("scale: 4  # 1, 2, 3, 4, 8", "scale: 2  # 1, 2, 3, 4, 8"),
+    ]
+
+    opt, _ = yaml_load(str(out))
+    assert opt.name == "2x_test"
+    assert opt.scale == 2
+    assert (opt.onnx is not None) == (kind == "onnx")
+
+
+@pytest.mark.parametrize("kind", ["test", "onnx"])
+def test_test_and_onnx_reject_gan_and_otf(root: Path, kind: ConfigKind) -> None:
+    with pytest.raises(ValueError, match="only used for training configs"):
+        create_config(root, "span", kind, gan=True)
+    with pytest.raises(ValueError, match="only used for training configs"):
+        create_config(root, "span", kind, otf=True)
+    assert not (root / "options" / kind).exists()
+
+
+@pytest.mark.parametrize("kind", ["test", "onnx"])
+def test_test_and_onnx_unknown_variant(root: Path, kind: ConfigKind) -> None:
+    with pytest.raises(ValueError, match="Did you mean: span_s"):
+        create_config(root, "spn_s", kind)
+
+
+@pytest.mark.parametrize("kind", ["test", "onnx"])
+def test_test_and_onnx_do_not_overwrite(root: Path, kind: ConfigKind) -> None:
+    out = create_config(root, "span", kind, name="test")
+    out.write_text("edited")
+    with pytest.raises(FileExistsError):
+        create_config(root, "span", kind, name="test")
+    assert out.read_text() == "edited"
+
+
+@pytest.mark.parametrize(
+    ("template", "command"),
+    [
+        ("train/SPAN/SPAN_S_fidelity.yml", "train.py --new span_s --name"),
+        ("train/SPAN/SPAN_S_OTF_gan.yml", "train.py --new span_s --otf --gan --name"),
+        ("test/SPAN/SPAN_S.yml", "test.py --new span_s --name"),
+        ("onnx/SPAN/SPAN_S.yml", "convert_to_onnx.py --new span_s --name"),
+    ],
+)
+def test_using_template_suggests_new_command(
+    template: str, command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = REPO_ROOT / "options/_templates" / template
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr(sys, "argv", ["script.py", "-opt", str(path)])
+    with pytest.raises(RuntimeError) as e:
+        assert_not_using_template(str(path))
+    assert f"python {command} my_model" in str(e.value)
+
+
+# The modules convert_to_onnx.py imports from the onnx extra.
+ONNX_EXTRA_MODULES = (
+    "onnx",
+    "onnxruntime",
+    "onnxconverter_common",
+    "onnxslim",
+    "modelopt",
+)
+
+
+@pytest.mark.parametrize(
+    ("script", "group_title"),
+    [
+        ("test.py", "create a new test config"),
+        ("convert_to_onnx.py", "create a new ONNX conversion config"),
+    ],
+)
+def test_script_offers_new_for_its_config_kind(script: str, group_title: str) -> None:
+    if script == "convert_to_onnx.py":
+        missing = [m for m in ONNX_EXTRA_MODULES if importlib.util.find_spec(m) is None]
+        if missing:
+            pytest.skip(f"onnx extra not installed: {', '.join(missing)}")
+    # Run from the repo root, as users do: check_dependencies reads pyproject.toml
+    # from the working directory.
+    result = subprocess.run(
+        [sys.executable, str(REPO_ROOT / script), "--help"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"{group_title}:" in result.stdout
+    assert "--gan" not in result.stdout
+    assert "--auto_resume" not in result.stdout
