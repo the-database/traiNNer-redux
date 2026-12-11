@@ -426,7 +426,7 @@ class ValOptions(StrictStruct):
     tile_overlap: Annotated[
         int,
         Meta(
-            description="Tile overlap to use during validation, larger is slower but reduces tile seams."
+            description="Tile overlap to use during validation, larger is slower but reduces tile seams. Must be smaller than tile_size when tiling is on."
         ),
     ] = 0
     val_freq: Annotated[
@@ -446,6 +446,15 @@ class ValOptions(StrictStruct):
         ),
     ] = None
     pbar: bool = True
+
+    def __post_init__(self) -> None:
+        # Tiles advance by tile_size - tile_overlap, so the stride must be positive.
+        if self.tile_size > 0 and self.tile_overlap >= self.tile_size:
+            raise ValueError(
+                f"tile_overlap ({self.tile_overlap}) must be smaller than tile_size "
+                f"({self.tile_size}). Lower tile_overlap, raise tile_size, or set "
+                f"tile_size to 0 to turn tiling off."
+            )
 
 
 class LogOptions(StrictStruct):
