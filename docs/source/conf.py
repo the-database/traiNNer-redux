@@ -19,11 +19,6 @@ github_username = author
 github_repository = project
 exclude_patterns = []
 
-# sphinx_toolbox.github (needed by the sidebar's GitHub link) has no
-# resolve_any_xref, so MyST warns once per build when it resolves a Markdown
-# link. Links still resolve; this hides only that one warning type.
-suppress_warnings = ["myst.domains"]
-
 
 # -- Options for HTML output -------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output
