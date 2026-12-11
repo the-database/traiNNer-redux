@@ -42,8 +42,6 @@ python train.py --auto_resume -opt options/train/SPAN/2x_my_model.yml
 
 `--auto_resume` looks in `experiments/<name>/training_states/` for the `.state` file with the highest update number and continues from it. If the folder has no `.state` file, training starts from update 0, so the same command works for the first start and every restart. The command that `train.py --new` prints already includes it.
 
-Run `train.py` from the traiNNer-redux folder. `--auto_resume` looks for `experiments/` in the current folder, so from another folder it finds no state, starts a new run and archives the existing `experiments/<name>/` folder as described above.
-
 The console shows which files were loaded:
 
 ```text
@@ -66,15 +64,13 @@ The weights are loaded from the numbered files with the same update number, so `
 
 Later numbered files from the first attempt stay in the folder and are overwritten as the new attempt reaches them. If you later switch back to `--auto_resume`, it picks the highest number in `training_states/`, which may be a file from the first attempt. Move those later files out of the folder, or keep using `resume_state`. When `--auto_resume` is given, it takes priority and `resume_state` is ignored.
 
-`train.py` also accepts a `--resume` option, but it currently has no effect. Use `--auto_resume` or `path.resume_state`.
-
 ### What a resumed run restores
 
 From the `.state` file:
 
 - The update number, the epoch and how many images of that epoch were already used.
-- The optimizer state, including its learning rate, betas and weight decay.
-- The scheduler state, unless `train.restart_scheduler` is on (see below).
+- The optimizer state, including its betas and weight decay. The learning rate comes from the config (see below).
+- How far the scheduler has stepped. Its settings come from the config (see below).
 - The fp16 loss scale, when `use_amp` is on with fp16.
 - The EMA step count, so the EMA warmup (`ema_power`) doesn't start over.
 - The best validation values and the update they were reached at. They carry over only for a metric that is still computed the same way on the same images. If its direction, its options or its validation dataset changed, the log says `Starting the best <metric> on <dataset> over: ...` and that metric's best starts again.
@@ -87,16 +83,11 @@ Everything else is read from the config as it is now.
 
 Each start reads the config again, so most changes apply to a resumed run. The exceptions come from the saved state.
 
-**Saved state wins:**
-
-- **Learning rate and other optimizer settings.** `lr`, `betas` and `weight_decay` under `optim_g` and `optim_d` are restored from the `.state` file, so changing them in the config has no effect on a resumed run.
-- **Scheduler.** With `restart_scheduler: false` (the default), the saved scheduler is used and the `scheduler` section of the config is ignored. The startup log still prints `Scheduler MultiStepLR(...) is created.` with the config's values, but the saved milestones are the ones used.
-- **`restart_scheduler: true`** creates the scheduler from the config and logs `Restarted scheduler(s) at iter <n>`. With MultiStepLR, which the templates use, changed `milestones` and `gamma` then apply from the next milestone on, but the learning rate continues from the saved value; a changed `optim_g.lr` still doesn't apply.
-
-To train with a new learning rate, start a new run from the weights instead of resuming, as described in the next section.
+**Saved state wins:** the optimizer settings other than the learning rate. `betas`, `weight_decay` and `eps` under `optim_g` and `optim_d` are restored from the `.state` file, so changing them in the config has no effect on a resumed run.
 
 **Config wins:**
 
+- **Learning rate and scheduler.** A changed `lr` under `optim_g` or `optim_d`, or a changed setting in the `scheduler` section, applies from the resumed update on: the learning rate is what a fresh run with the new config would have at that update. Each change is logged as a warning, with the learning rate before and after, so check the startup log when you resume with an edited schedule. A schedule that depends on `total_iter`, such as KneeLR, also changes when `total_iter` does. `restart_scheduler` is no longer needed; it is ignored with a warning and can be deleted from the config.
 - **`total_iter`.** Raise it to train longer than planned.
 - **Batch size, `accum_iter` and `lq_size`.** These take effect on resume.
 - **Losses and their weights, datasets, degradations, validation and logging.** These are built from the config on each start.
