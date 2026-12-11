@@ -39,7 +39,7 @@ All PRs run the checks in `.github/workflows/lint.yml` and `.github/workflows/te
 | generated-files | `python scripts/options/generate_all.py`, then `git status` must show no changes |
 | tests | `pytest ./tests`, or the [VS Code test runner](https://code.visualstudio.com/docs/python/testing#_run-tests) |
 
-CI runners have no GPU, so tests that need CUDA are skipped there. To check that your change passes without a GPU, run the tests with CUDA hidden: `CUDA_VISIBLE_DEVICES= pytest ./tests` on Linux and macOS, or `set CUDA_VISIBLE_DEVICES=-1` (Command Prompt) or `$env:CUDA_VISIBLE_DEVICES="-1"` (PowerShell) and then `pytest ./tests` on Windows. An empty value doesn't work in Command Prompt: `set CUDA_VISIBLE_DEVICES=` removes the variable, and the tests run on the GPU.
+CI runners have no GPU, so tests that need CUDA are skipped there. To check that your change passes without a GPU, run the tests with CUDA hidden: `CUDA_VISIBLE_DEVICES=-1 pytest ./tests` on Linux and macOS, or `set CUDA_VISIBLE_DEVICES=-1` (Command Prompt) or `$env:CUDA_VISIBLE_DEVICES="-1"` (PowerShell) and then `pytest ./tests` on Windows. Use `-1`, not an empty value: an empty value doesn't hide the GPU on Windows.
 
 ### Generated files
 
@@ -49,4 +49,4 @@ Some files are generated, so don't edit them by hand: change their inputs and ru
 - `schemas/redux-config.schema.json`, from `traiNNer/utils/redux_options.py`.
 - `docs/source/config_reference.md`, `arch_reference.md` and `loss_reference.md`, from the option structs and the arch and loss registries.
 
-The benchmark pages are generated too, but not by `generate_all.py` or CI, because they need a GPU: `docs/source/benchmarks.md` and `docs/source/resources/benchmark*x.csv` come from `scripts/benchmarking/benchmark_archs.py`, and the charts in `docs/source/resources/benchmark*x_*.png` from `scripts/benchmarking/generate_charts.py`. See [Scripts](scripts.md) for the other scripts in the repo.
+The benchmark pages are generated too, but not by `generate_all.py` or CI, because they need a GPU: `docs/source/benchmarks.md` and `docs/source/resources/benchmark*x.csv` come from `scripts/benchmarking/benchmark_archs.py`, and the charts in `docs/source/resources/benchmark*x_*.png` from `scripts/benchmarking/generate_charts.py`.
