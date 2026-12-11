@@ -1,5 +1,6 @@
 import os
 import pickle
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -54,7 +55,11 @@ def test_manifest_paths_expand_counts() -> None:
 
 
 def test_read_manifest_resolves_and_validates(tmp_path: Path) -> None:
-    lq = os.path.relpath(DATA / "lr" / "0007.png", tmp_path)
+    # A relative path can't cross drives on Windows (tmp_path may be on C: and
+    # the repo on D:), so the relative entry points at a copy under tmp_path.
+    (tmp_path / "lr").mkdir()
+    shutil.copy(DATA / "lr" / "0007.png", tmp_path / "lr" / "0007.png")
+    lq = os.path.join("lr", "0007.png")
     gt = DATA / "hr" / "0007.png"
     manifest = _write(
         tmp_path / "m.tsv",
@@ -68,7 +73,7 @@ def test_read_manifest_resolves_and_validates(tmp_path: Path) -> None:
     paths = read_manifest(str(manifest))
     assert len(paths) == 4
     # relative paths resolve against the manifest's folder
-    assert Path(paths[0]["lq_path"]).samefile(DATA / "lr" / "0007.png")
+    assert Path(paths[0]["lq_path"]).samefile(tmp_path / "lr" / "0007.png")
     assert paths.group_counts() == {"clean": 3, "(none)": 1}
 
 
@@ -144,6 +149,11 @@ def _symlink_or_skip(link: Path, target: Path) -> None:
 
 
 def test_symlinks_to_manifest_matches_symlink_dataset(tmp_path: Path) -> None:
+    # Link to copies under tmp_path: --relative needs the targets on the
+    # manifest's drive, and on Windows tmp_path and the repo can differ.
+    data = tmp_path / "data"
+    shutil.copytree(DATA / "hr", data / "hr")
+    shutil.copytree(DATA / "lr", data / "lr")
     hr, lr = tmp_path / "links" / "hr", tmp_path / "links" / "lr"
     hr.mkdir(parents=True)
     lr.mkdir(parents=True)
@@ -152,8 +162,8 @@ def test_symlinks_to_manifest_matches_symlink_dataset(tmp_path: Path) -> None:
     for stem, repeats in plan.items():
         for _ in range(repeats):
             n += 1
-            _symlink_or_skip(hr / f"{n:04d}.png", DATA / "hr" / f"{stem}.png")
-            _symlink_or_skip(lr / f"{n:04d}.png", DATA / "lr" / f"{stem}.png")
+            _symlink_or_skip(hr / f"{n:04d}.png", data / "hr" / f"{stem}.png")
+            _symlink_or_skip(lr / f"{n:04d}.png", data / "lr" / f"{stem}.png")
 
     out = tmp_path / "out" / "mix.tsv"
     result = subprocess.run(
@@ -179,7 +189,7 @@ def test_symlinks_to_manifest_matches_symlink_dataset(tmp_path: Path) -> None:
     got = Counter(Path(p["gt_path"]).name for p in paths)
     assert got == {"0007.png": 3, "0008.png": 2}
     # links were followed to their targets, not kept as link paths
-    assert all(Path(p["lq_path"]).parent.samefile(DATA / "lr") for p in paths)
+    assert all(Path(p["lq_path"]).parent.samefile(data / "lr") for p in paths)
 
     # an existing manifest isn't overwritten without --overwrite
     again = subprocess.run(
@@ -190,3 +200,29 @@ def test_symlinks_to_manifest_matches_symlink_dataset(tmp_path: Path) -> None:
     )
     assert again.returncode != 0
     assert "--overwrite" in again.stderr
+
+
+def test_symlinks_to_manifest_relative_across_drives_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows' relpath raises ValueError across drives; fake that here.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("symlinks_to_manifest", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def relpath(path: str, start: str) -> str:
+        raise ValueError("path is on mount 'D:', start on mount 'C:'")
+
+    monkeypatch.setattr(mod.os.path, "relpath", relpath)
+    counts = Counter({("D:/x/lr/a.png", "D:/x/hr/a.png", "x"): 1})
+    out = tmp_path / "m.tsv"
+    with pytest.raises(SystemExit) as exc:
+        mod.write(counts, out, True, "gt")
+    assert "different drives" in str(exc.value.code)
+    assert not out.exists()
+    # Absolute paths don't need relpath.
+    mod.write(counts, out, False, "gt")
+    assert "D:/x/lr/a.png" in out.read_text(encoding="utf-8")
