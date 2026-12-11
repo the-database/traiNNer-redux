@@ -106,11 +106,13 @@ def make_lr(hr: np.ndarray, scale: int, mode: str, chroma: bool) -> np.ndarray:
     if scale == 1:
         lr = hr.copy()
     else:
-        top = np.float32(65535 if hr.dtype == np.uint16 else 255)
-        img = torch.from_numpy(hr.astype(np.float32) / top).permute(2, 0, 1)[None]
+        # in torch rather than numpy: its allocator reuses the large buffers
+        top = 65535 if hr.dtype == np.uint16 else 255
+        img = torch.from_numpy(hr).permute(2, 0, 1)[None].float().div_(top)
         size = (hr.shape[0] // scale, hr.shape[1] // scale)
-        out = resize_pt(img.contiguous(), mode, size=size)[0].permute(1, 2, 0)
-        lr = np.rint(np.clip(out.numpy() * top, 0, top)).astype(hr.dtype)
+        out = resize_pt(img.contiguous(), mode, size=size)
+        out = out.mul_(top).round_().clamp_(0, top)[0].permute(1, 2, 0)
+        lr = out.numpy().astype(hr.dtype)
     if chroma:
         lr[:, :, :3] = chroma_subsample_420(np.ascontiguousarray(lr[:, :, :3]))
         lr = lr[:h, :w]
