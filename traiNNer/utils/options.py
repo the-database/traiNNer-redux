@@ -49,15 +49,24 @@ def assert_not_using_template(opt_path: str) -> None:
         new_cmd = " ".join(shlex.quote(arg) for arg in new_args)
 
         # Training templates are named <variant>[_OTF]_<fidelity|gan>.yml,
-        # test and ONNX templates <variant>.yml
+        # test and ONNX templates <variant>.yml. Only suggest --new for
+        # variants it accepts: some templates, such as HEART and NERVE, aren't
+        # named after a variant.
         new_cmd_hint = None
         match = re.fullmatch(r"(.+?)(_OTF)?_(fidelity|gan)", abs_path.stem)
-        if rel_path.parts[0] == "train" and match is not None:
+        if (
+            rel_path.parts[0] == "train"
+            and match is not None
+            and match.group(1).lower() in new_variants()
+        ):
             flags = (" --otf" if match.group(2) else "") + (
                 " --gan" if match.group(3) == "gan" else ""
             )
             new_cmd_hint = f"train.py --new {match.group(1).lower()}{flags}"
-        elif rel_path.parts[0] in ("test", "onnx"):
+        elif (
+            rel_path.parts[0] in ("test", "onnx")
+            and abs_path.stem.lower() in new_variants()
+        ):
             script = CONFIG_SCRIPTS[rel_path.parts[0]]
             new_cmd_hint = f"{script} --new {abs_path.stem.lower()}"
 
@@ -369,6 +378,19 @@ def list_variants() -> str:
     return "\n".join(sorted(lines, key=str.lower))
 
 
+def new_variants() -> dict[str, str]:
+    """The variants --new accepts: lowercase name to registered name, without
+    deprecated archs."""
+    from traiNNer.archs.arch_info import ALL_ARCHS, DEPRECATED_ARCHS
+
+    return {
+        n.lower(): n
+        for arch in ALL_ARCHS
+        for n in arch["names"]
+        if n.lower() not in DEPRECATED_ARCHS
+    }
+
+
 def create_config(
     root_path: Path,
     variant: str,
@@ -390,7 +412,6 @@ def create_config(
     script = CONFIG_SCRIPTS[kind]
 
     from traiNNer.archs.arch_info import (
-        ALL_ARCHS,
         DEPRECATED_ARCHS,
         arch_folder_name,
         template_filename,
@@ -400,12 +421,7 @@ def create_config(
     if deprecated:
         raise ValueError(f"{variant} is deprecated: {deprecated}")
 
-    variants = {
-        n.lower(): n
-        for arch in ALL_ARCHS
-        for n in arch["names"]
-        if n.lower() not in DEPRECATED_ARCHS
-    }
+    variants = new_variants()
     canonical = variants.get(variant.lower())
     if canonical is None:
         close = difflib.get_close_matches(variant.lower(), variants, n=5)

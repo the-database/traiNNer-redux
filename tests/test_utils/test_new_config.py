@@ -250,6 +250,31 @@ def test_using_template_suggests_new_command(
     assert f"python {command} my_model" in str(e.value)
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        # Templates that aren't named after a variant --new accepts.
+        "train/DocRes/DocRes_fidelity.yml",
+        "train/HEART/HEART_OTF_gan.yml",
+        "train/NERVE/NERVE_fidelity.yml",
+        "onnx/HEART/HEART.yml",
+        "onnx/NERVE/NERVE.yml",
+    ],
+)
+def test_using_template_without_variant_suggests_copy_only(
+    template: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = REPO_ROOT / "options/_templates" / template
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr(sys, "argv", ["script.py", "-opt", str(path)])
+    with pytest.raises(RuntimeError) as e:
+        assert_not_using_template(str(path))
+    message = str(e.value)
+    assert "--new" not in message
+    assert "Copy the template to another folder first" in message
+    assert f"custom_{path.name}" in message
+
+
 # The modules convert_to_onnx.py imports from the onnx extra.
 ONNX_EXTRA_MODULES = (
     "onnx",
