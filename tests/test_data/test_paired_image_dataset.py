@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+from traiNNer.data.data_util import paired_paths_from_lmdb
 from traiNNer.data.paired_image_dataset import PairedImageDataset
 from traiNNer.utils.img_util import img2rgb, vipsimfrompath
 from traiNNer.utils.options import derive_train_patch_size
@@ -131,6 +132,73 @@ phase: train
     # assert result["lq"].shape == (1, 120, 123)
     # assert result["lq_path"] == "baboon"
     # assert result["gt_path"] == "baboon"
+
+
+def test_meta_info_pairs_every_folder(tmp_path: Path) -> None:
+    """A meta_info file lists GT names; each name is paired in every dataroot pair."""
+    rng = np.random.default_rng(0)
+    names = ("0001", "0002")
+    gt_folders, lq_folders = [], []
+    for i in range(3):
+        hr, lr = tmp_path / f"hr{i}", tmp_path / f"lr{i}"
+        hr.mkdir()
+        lr.mkdir()
+        for name in names:
+            cv2.imwrite(
+                str(hr / f"{name}.png"),
+                rng.integers(0, 256, size=(16, 24, 3), dtype=np.uint8),
+            )
+            cv2.imwrite(
+                str(lr / f"{name}x2.png"),
+                rng.integers(0, 256, size=(8, 12, 3), dtype=np.uint8),
+            )
+        gt_folders.append(str(hr))
+        lq_folders.append(str(lr))
+    meta_info = tmp_path / "meta_info.txt"
+    meta_info.write_text("".join(f"{name}.png (16,24,3)\n" for name in names))
+
+    opt = DatasetOptions(
+        name="Test",
+        type="PairedImageDataset",
+        dataroot_gt=gt_folders,
+        dataroot_lq=lq_folders,
+        meta_info=str(meta_info),
+        filename_tmpl="{}x2",
+        scale=2,
+        phase="val",
+    )
+    dataset = PairedImageDataset(opt)
+
+    assert dataset.paths == [
+        {
+            "lq_path": osp.join(lq, f"{name}x2.png"),
+            "gt_path": osp.join(gt, f"{name}.png"),
+        }
+        for lq, gt in zip(lq_folders, gt_folders, strict=True)
+        for name in names
+    ]
+    result = dataset[len(dataset) - 1]
+    assert "lq" in result and "gt" in result
+    assert "lq_path" in result and "gt_path" in result
+    assert result["lq_path"] == osp.join(lq_folders[-1], f"{names[-1]}x2.png")
+    assert result["gt_path"] == osp.join(gt_folders[-1], f"{names[-1]}.png")
+    assert result["lq"].shape == (3, 8, 12)
+    assert result["gt"].shape == (3, 16, 24)
+
+
+def test_lmdb_paths_use_full_keys(tmp_path: Path) -> None:
+    """paired_paths_from_lmdb names its path keys after the full lq/gt keys."""
+    gt_folders, lq_folders = [], []
+    for i in range(3):
+        for prefix, folders in (("hr", gt_folders), ("lr", lq_folders)):
+            folder = tmp_path / f"{prefix}{i}.lmdb"
+            folder.mkdir()
+            (folder / "meta_info.txt").write_text(f"img{i}.png (8,8,3) 1\n")
+            folders.append(str(folder))
+
+    paths = paired_paths_from_lmdb((lq_folders, gt_folders), ("lq", "gt"))
+
+    assert paths == [{"lq_path": f"img{i}", "gt_path": f"img{i}"} for i in range(3)]
 
 
 def make_rect_dataset(
