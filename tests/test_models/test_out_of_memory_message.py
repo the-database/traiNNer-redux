@@ -66,6 +66,9 @@ def _train(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
         torch.cuda, "set_per_process_memory_fraction", lambda *a, **k: None
     )
     monkeypatch.setattr("traiNNer.training.get_env_info", lambda: "")
+    # `python train.py` has the repo folder first on sys.path, and training
+    # imports from scripts/ there; the `pytest` command doesn't add it.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
     train_pipeline(str(tmp_path))
 
 
