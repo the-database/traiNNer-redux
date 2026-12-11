@@ -122,7 +122,6 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
         help="job launcher",
     )
     parser.add_argument("--auto_resume", action="store_true")
-    parser.add_argument("--resume", type=int, default=0)
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("--start-iter", type=int, default=0)
     parser.add_argument("--debug", action="store_true")
@@ -205,7 +204,6 @@ def parse_options(
         opt.manual_seed = random.randint(1024, 10000)
 
     opt.auto_resume = args.auto_resume
-    # opt.resume = args.resume
     opt.watch = args.watch
     opt.start_iter = args.start_iter
     opt.is_train = is_train
