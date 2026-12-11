@@ -134,7 +134,17 @@ def write(
     base = str(out.resolve().parent)
 
     def fmt(p: str) -> str:
-        return os.path.relpath(p, base) if relative else p
+        if not relative:
+            return p
+        try:
+            return os.path.relpath(p, base)
+        except ValueError:
+            # Windows: no relative path leads to another drive.
+            sys.exit(
+                f"Error: --relative can't write {p} relative to {base}, because "
+                "they're on different drives. Save the manifest on the same drive "
+                "as the images, or leave out --relative."
+            )
 
     lines = [
         "# count\tlq_path\tgt_path" + ("\tgroup" if group != "none" else ""),
@@ -171,7 +181,8 @@ def main() -> None:
     parser.add_argument(
         "--relative",
         action="store_true",
-        help="write paths relative to the manifest's folder instead of absolute",
+        help="write paths relative to the manifest's folder instead of absolute "
+        "(on Windows, the images must be on the same drive as the manifest)",
     )
     parser.add_argument(
         "--overwrite", action="store_true", help="replace an existing manifest"

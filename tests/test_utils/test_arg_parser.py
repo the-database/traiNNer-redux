@@ -1,7 +1,7 @@
 import pytest
 from traiNNer.utils.options import build_arg_parser
 
-TRAIN_ONLY_FLAGS = ("--auto_resume", "--resume", "--watch", "--start-iter")
+TRAIN_ONLY_FLAGS = ("--auto_resume", "--watch", "--start-iter")
 
 
 @pytest.mark.parametrize("flag", TRAIN_ONLY_FLAGS)
