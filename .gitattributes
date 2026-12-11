@@ -1,3 +1,5 @@
 *        text=auto
 # cmd needs CRLF to find batch labels reliably, also in zip downloads.
 *.bat text eol=crlf
+# bash fails on CRLF line endings (WSL, Git Bash), also with core.autocrlf.
+*.sh text eol=lf
