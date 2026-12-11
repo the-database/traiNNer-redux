@@ -1,6 +1,5 @@
 import math
 import os
-import shutil
 import warnings
 from collections import OrderedDict
 from contextlib import AbstractContextManager, nullcontext
@@ -1903,7 +1902,9 @@ class SRModel(BaseModel):
                     assert save_img_dir is not None
                     lr_img_target_path = osp.join(save_img_dir, f"{img_name}_lr.png")
                     if not os.path.exists(lr_img_target_path):
-                        shutil.copy(val_data["lq_path"][0], lr_img_target_path)
+                        dataloader.dataset.save_source_image(
+                            val_data["lq_path"][0], lr_img_target_path
+                        )
 
             if run_metrics:
                 # calculate metrics

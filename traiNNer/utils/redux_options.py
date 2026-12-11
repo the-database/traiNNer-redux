@@ -22,7 +22,12 @@ class DatasetOptions(StrictStruct):
         ),
     ]
     type: str
-    io_backend: dict[str, Any] = field(default_factory=lambda: {"type": "disk"})
+    io_backend: Annotated[
+        dict[str, Any],
+        Meta(
+            description="Where the dataset's images are read from. `{type: disk}` reads image files, folders and .zip archives. `{type: lmdb}` reads LMDBs made by `scripts/data_preparation/create_lmdb.py`: set `dataroot_gt`/`dataroot_lq` to the .lmdb folders. LMDB needs `pip install -e .[lmdb]` and works with PairedImageDataset, SingleImageDataset, SingleGtDataset and RealESRGANDataset."
+        ),
+    ] = field(default_factory=lambda: {"type": "disk"})
     decoded_cache_mib: Annotated[
         int,
         Meta(

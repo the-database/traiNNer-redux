@@ -1,5 +1,4 @@
 import os
-import shutil
 import warnings
 from collections import OrderedDict
 from os import path as osp
@@ -483,7 +482,9 @@ class AEModel(BaseModel):
                     assert save_img_dir is not None
                     gt_img_target_path = osp.join(save_img_dir, f"{img_name}_gt.png")
                     if not os.path.exists(gt_img_target_path):
-                        shutil.copy(val_data["gt_path"][0], gt_img_target_path)
+                        dataloader.dataset.save_source_image(
+                            val_data["gt_path"][0], gt_img_target_path
+                        )
 
             if pbar is not None:
                 pbar.update(1)

@@ -4,8 +4,8 @@ from torch import Tensor
 
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb
-from traiNNer.utils import FileClient, img2tensor, rgb2ycbcr
-from traiNNer.utils.img_util import img2rgb, normalize_, vipsimfrompath
+from traiNNer.utils import img2tensor, rgb2ycbcr
+from traiNNer.utils.img_util import img2rgb, normalize_, vipsimread
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
@@ -30,9 +30,6 @@ class SingleImageDataset(BaseDataset):
 
     def __init__(self, opt: DatasetOptions) -> None:
         super().__init__(opt)
-        # file client (io backend)
-        self.file_client = None
-        self.io_backend_opt = opt.io_backend
         self.mean = opt.mean
         self.std = opt.std
         self.lq_folder = opt.dataroot_lq
@@ -43,7 +40,7 @@ class SingleImageDataset(BaseDataset):
 
         if self.io_backend_opt["type"] == "lmdb":
             self.io_backend_opt["db_paths"] = self.lq_folder
-            self.io_backend_opt["client_keys"] = ["lq"] * len(self.lq_folder)
+            self.io_backend_opt["client_keys"] = self.lq_folder
             self.paths = paths_from_lmdb(self.lq_folder)
 
         elif self.opt.meta_info is not None:
@@ -60,14 +57,9 @@ class SingleImageDataset(BaseDataset):
                 self.paths.extend(paths_from_folder(folder))
 
     def __getitem__(self, index: int) -> DataFeed:
-        if self.file_client is None:
-            self.file_client = FileClient(
-                self.io_backend_opt.pop("type"), **self.io_backend_opt
-            )
-
         # load lq image
         lq_path = self.paths[index]
-        img_lq = img2rgb(vipsimfrompath(lq_path).numpy())
+        img_lq = img2rgb(vipsimread(lq_path, self.get_file_client()).numpy())
 
         # color space transform
         if self.opt.color == "y":

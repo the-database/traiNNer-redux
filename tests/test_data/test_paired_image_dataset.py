@@ -188,7 +188,8 @@ def test_meta_info_pairs_every_folder(tmp_path: Path) -> None:
 
 
 def test_lmdb_paths_use_full_keys(tmp_path: Path) -> None:
-    """paired_paths_from_lmdb names its path keys after the full lq/gt keys."""
+    """paired_paths_from_lmdb names its path keys after the full lq/gt keys
+    and joins each LMDB folder with the image key."""
     gt_folders, lq_folders = [], []
     for i in range(3):
         for prefix, folders in (("hr", gt_folders), ("lr", lq_folders)):
@@ -199,7 +200,10 @@ def test_lmdb_paths_use_full_keys(tmp_path: Path) -> None:
 
     paths = paired_paths_from_lmdb((lq_folders, gt_folders), ("lq", "gt"))
 
-    assert paths == [{"lq_path": f"img{i}", "gt_path": f"img{i}"} for i in range(3)]
+    assert paths == [
+        {"lq_path": f"{lq_folders[i]}/img{i}", "gt_path": f"{gt_folders[i]}/img{i}"}
+        for i in range(3)
+    ]
 
 
 def make_rect_dataset(

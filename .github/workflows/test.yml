@@ -22,7 +22,7 @@ jobs:
               with:
                   python-version: '3.14'
                   cache: 'pip'
-            - run: pip install -e .[dev,onnx,segmentation]
+            - run: pip install -e .[dev,onnx,segmentation,lmdb]
             - run: pytest ./tests
 
     # Oldest supported Python. Skipped on PRs to keep PR checks fast; runs on
@@ -36,7 +36,7 @@ jobs:
               with:
                   python-version: '3.12'
                   cache: 'pip'
-            - run: pip install -e .[dev,onnx,segmentation]
+            - run: pip install -e .[dev,onnx,segmentation,lmdb]
             - run: pytest ./tests
 
     # Windows on CPU, for what only shows up there: spawn-started worker

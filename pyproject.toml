@@ -48,6 +48,8 @@ onnx = [
     "nvidia-modelopt>=0.47.0",
 ]
 docs = ["sphinx", "sphinx-rtd-theme", "sphinx-toolbox", "myst-parser"]
+# io_backend type lmdb and scripts/data_preparation/create_lmdb.py
+lmdb = ["lmdb"]
 scripts = ["matplotlib", "pandas"]
 segmentation = ["segmentation_models_pytorch"]
 

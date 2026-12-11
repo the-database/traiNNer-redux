@@ -1,15 +1,53 @@
 import argparse
+import os
+import sys
 from os import path as osp
 
 from traiNNer.utils import scandir
-from traiNNer.utils.lmdb_util import make_lmdb_from_imgs
+from traiNNer.utils.lmdb_util import make_lmdb_from_files, make_lmdb_from_imgs
+from traiNNer.utils.zip_util import is_image_name
+
+
+def prepare_keys_folder(folder_path: str) -> tuple[list[str], list[str]]:
+    """Prepare image path list and keys for any folder of images.
+
+    Subfolders are included. The key is the path relative to folder_path,
+    with ``/`` separators and without extension, the same name a folder dataset
+    reports for the image.
+    """
+    print("Reading image path list ...")
+    img_path_list = sorted(
+        path for path in scandir(folder_path, recursive=True) if is_image_name(path)
+    )
+    if not img_path_list:
+        raise SystemExit(f"No images found in {folder_path}.")
+    vips_files = [
+        path for path in img_path_list if path.lower().endswith((".v", ".vips"))
+    ]
+    if vips_files:
+        raise SystemExit(
+            f"{vips_files[0]}: libvips .v files can only be read from disk, "
+            "convert them to PNG first."
+        )
+    keys = [osp.splitext(path)[0].replace(os.sep, "/") for path in img_path_list]
+
+    seen: dict[str, str] = {}
+    for path, key in zip(img_path_list, keys, strict=True):
+        if not key.isascii():
+            raise SystemExit(f"LMDB keys must be ASCII, rename {path}.")
+        if key in seen:
+            raise SystemExit(
+                f"{seen[key]} and {path} would share the LMDB key {key}; rename one."
+            )
+        seen[key] = path
+    return img_path_list, keys
 
 
 def create_lmdb_for_div2k() -> None:
     """Create lmdb files for DIV2K dataset.
 
     Usage:
-        Before run this script, please run `extract_subimages.py`.
+        Before running this script, cut the images into tiles with `tile_dataset.py`.
         Typically, there are four folders to be processed for DIV2K dataset.
 
             * DIV2K_train_HR_sub
@@ -168,16 +206,39 @@ def prepare_keys_vimeo90k(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-
+    parser = argparse.ArgumentParser(
+        description=(
+            "Pack a folder of images into an LMDB for io_backend type lmdb. The files "
+            "are stored unchanged. "
+            "For paired datasets, run it once for the HR folder and once for the LR "
+            "folder: both folders need the same file names."
+        )
+    )
+    parser.add_argument("--input", help="Folder of images, subfolders included.")
+    parser.add_argument("--output", help="LMDB folder to create, ending in .lmdb.")
     parser.add_argument(
         "--dataset",
         type=str,
         help=(
-            "Options: 'DIV2K', 'REDS', 'Vimeo90K' You may need to modify the corresponding configurations in codes."
+            "Instead of --input/--output, convert one of the BasicSR layouts under "
+            "datasets/: 'DIV2K', 'REDS' or 'Vimeo90K'."
         ),
     )
     args = parser.parse_args()
+
+    if args.input is not None or args.output is not None:
+        if args.input is None or args.output is None or args.dataset is not None:
+            parser.error("use --input and --output together, without --dataset")
+        if not osp.isdir(args.input):
+            parser.error(f"{args.input} is not a folder")
+        if not args.output.rstrip("/\\").endswith(".lmdb"):
+            parser.error("--output must end with .lmdb")
+        img_path_list, keys = prepare_keys_folder(args.input)
+        make_lmdb_from_files(args.input, args.output.rstrip("/\\"), img_path_list, keys)
+        sys.exit(0)
+
+    if args.dataset is None:
+        parser.error("give --input and --output, or --dataset")
     dataset = args.dataset.lower()
     if dataset == "div2k":
         create_lmdb_for_div2k()
