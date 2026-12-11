@@ -131,6 +131,13 @@ class FlowPyramidNet(nn.Module):
         self.dec3 = _flow_head(c3 * 2, c3)
         self.dec2 = _flow_head(c2 * 2 + 2, c2)
         self.dec1 = _flow_head(c1 * 2 + 2, c1)
+        # PyTorch's default conv init shrinks activations at every layer: the
+        # 1/8 features came out ~0.016 RMS, too small for Adam to ever grow the
+        # heads, and the flow stayed at zero. He init keeps them near unit scale.
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, a=0.2, nonlinearity="leaky_relu")
+                nn.init.zeros_(m.bias)
         self.zero_init_flow_heads()
 
     def zero_init_flow_heads(self) -> None:
