@@ -1,3 +1,13 @@
+"""Write a text file with one line per HR/LR pair, for an HR folder and an LR
+folder that holds one subfolder per degradation. LR files are matched to HR
+files by name with a .png extension.
+
+Each line is the HR path, a comma and a space, then the LR path. The paired
+dataset's meta_info option can't read this format: it takes the text before
+the first space as the file name, which here is the HR path with a trailing
+comma.
+"""
+
 import argparse
 import os
 
