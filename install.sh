@@ -1,6 +1,8 @@
 #!/bin/bash
 # Stop at the first failing command, so success is only reported on success.
 set -euo pipefail
+# Work in this script's folder, wherever it is started from.
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
 # Prefer the newest supported Python, fall back to older supported versions
 PYTHON=""
@@ -25,7 +27,12 @@ source venv/bin/activate
 echo "Installing PyTorch for NVIDIA GPUs (CUDA 13.2)."
 echo "For AMD GPUs (ROCm) or CPU only, see the note printed at the end."
 pip install -U torch torchvision --index-url https://download.pytorch.org/whl/cu132
-pip install .
+# Editable install: the venv uses the code in this folder, so git pull updates
+# it without reinstalling. Earlier versions of this script ran pip install .,
+# which left these folders here; Python can read the stale copy's metadata
+# instead of the editable one.
+rm -rf build traiNNer_redux.egg-info
+pip install -e .
 
 echo
 echo "traiNNer-redux dependencies installed successfully!"
