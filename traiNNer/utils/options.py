@@ -132,17 +132,12 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
         "the file name of the new config.",
     )
 
-    # Training only: train.py resumes, retest.py uses --watch/--start-iter.
-    # test.py and convert_to_onnx.py still accept them, so commands copied from
-    # a training command keep working, but hide them from --help and warn that
-    # they're ignored (see ignored_train_only_flags).
-    train_only_help = None if is_train else argparse.SUPPRESS
-    parser.add_argument("--auto_resume", action="store_true", help=train_only_help)
-    parser.add_argument("--resume", type=int, default=0, help=train_only_help)
-    parser.add_argument("--watch", action="store_true", help=train_only_help)
-    parser.add_argument("--start-iter", type=int, default=0, help=train_only_help)
-
     if is_train:
+        # train.py resumes, retest.py uses --watch/--start-iter.
+        parser.add_argument("--auto_resume", action="store_true")
+        parser.add_argument("--resume", type=int, default=0)
+        parser.add_argument("--watch", action="store_true")
+        parser.add_argument("--start-iter", type=int, default=0)
         group = parser.add_argument_group("create a new training config")
         group.add_argument(
             "--new",
@@ -174,24 +169,6 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
     return parser
 
 
-TRAIN_ONLY_FLAGS = {
-    "auto_resume": "--auto_resume",
-    "resume": "--resume",
-    "watch": "--watch",
-    "start_iter": "--start-iter",
-}
-
-
-def ignored_train_only_flags(args: argparse.Namespace) -> list[str]:
-    """The training-only flags given to test.py or convert_to_onnx.py."""
-    defaults = {"auto_resume": False, "resume": 0, "watch": False, "start_iter": 0}
-    return [
-        flag
-        for key, flag in TRAIN_ONLY_FLAGS.items()
-        if getattr(args, key) != defaults[key]
-    ]
-
-
 def parse_options(
     root_path: str, is_train: bool = True
 ) -> tuple[ReduxOptions, argparse.Namespace]:
@@ -199,15 +176,6 @@ def parse_options(
     args = parser.parse_args()
     if args.opt is None:
         parser.error("the following arguments are required: -opt")
-    if not is_train:
-        ignored = ignored_train_only_flags(args)
-        if ignored:
-            print(
-                f"Warning: ignoring {', '.join(ignored)}: only train.py and "
-                "retest.py use these options.",
-                file=sys.stderr,
-                flush=True,
-            )
 
     # parse yml to dict
     assert_not_using_template(args.opt)
@@ -237,10 +205,11 @@ def parse_options(
     if not opt.manual_seed:
         opt.manual_seed = random.randint(1024, 10000)
 
-    opt.auto_resume = args.auto_resume
+    # The training-only flags exist only when is_train (see build_arg_parser).
+    opt.auto_resume = getattr(args, "auto_resume", False)
     # opt.resume = args.resume
-    opt.watch = args.watch
-    opt.start_iter = args.start_iter
+    opt.watch = getattr(args, "watch", False)
+    opt.start_iter = getattr(args, "start_iter", 0)
     opt.is_train = is_train
 
     if opt.num_gpu == "auto":
