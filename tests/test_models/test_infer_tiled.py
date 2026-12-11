@@ -3,16 +3,16 @@ import torch
 from torch import Tensor, nn
 from traiNNer.models.sr_model import infer_tiled
 
-SCALE = 2
+SCALES = [1, 2, 4]
 
 
 class PixelNet(nn.Module):
     """Upscales each pixel on its own, so tiling must not change any value."""
 
-    def __init__(self) -> None:
+    def __init__(self, scale: int) -> None:
         super().__init__()
         self.conv = nn.Conv2d(3, 3, 1)
-        self.up = nn.Upsample(scale_factor=SCALE, mode="nearest")
+        self.up = nn.Upsample(scale_factor=scale, mode="nearest")
 
     def forward(self, x: Tensor) -> Tensor:
         return self.up(self.conv(x))
@@ -21,10 +21,10 @@ class PixelNet(nn.Module):
 class NeighbourNet(nn.Module):
     """Looks at neighbouring pixels, so tile edges show up in the output."""
 
-    def __init__(self) -> None:
+    def __init__(self, scale: int) -> None:
         super().__init__()
-        self.conv = nn.Conv2d(3, 3 * SCALE * SCALE, 3, padding=1)
-        self.shuffle = nn.PixelShuffle(SCALE)
+        self.conv = nn.Conv2d(3, 3 * scale * scale, 3, padding=1)
+        self.shuffle = nn.PixelShuffle(scale)
 
     def forward(self, x: Tensor) -> Tensor:
         return self.shuffle(self.conv(x))
@@ -33,8 +33,9 @@ class NeighbourNet(nn.Module):
 def old_srmodel_infer_tiled(
     net: nn.Module, lq: Tensor, tile_size: int, tile_overlap: int, scale: int
 ) -> Tensor:
-    """Copy of the tiling in the old ``SRModel.infer_tiled`` method, with the
-    ``self.opt`` lookups turned into arguments and autocast left out."""
+    """Copy of the tiling in the old ``SRModel.infer_tiled`` method (as fixed
+    by #378), with the ``self.opt`` lookups turned into arguments and autocast
+    left out."""
     b, c, h, w = lq.shape
     assert b == 1
 
@@ -51,11 +52,9 @@ def old_srmodel_infer_tiled(
     weight_map = torch.zeros_like(output)
 
     hr_tile = tile_size * scale
-    wy = torch.linspace(0, 1, hr_tile, device=lq.device)
-    wx = torch.linspace(0, 1, hr_tile, device=lq.device)
-    wy = 1 - torch.abs(wy - 0.5) * 2
-    wx = 1 - torch.abs(wx - 0.5) * 2
-    weight = torch.outer(wy, wx).unsqueeze(0).unsqueeze(0)
+    ramp = (torch.arange(hr_tile, device=lq.device) + 0.5) / hr_tile
+    ramp = 1 - torch.abs(ramp - 0.5) * 2
+    weight = torch.outer(ramp, ramp).unsqueeze(0).unsqueeze(0)
 
     stride = tile_size - tile_overlap
     tiles_y = max(1, (h_pad - tile_overlap + stride - 1) // stride)
@@ -95,39 +94,63 @@ def old_srmodel_infer_tiled(
             output[:, :, out_y0:out_y1, out_x0:out_x1] += out_patch * w_patch
             weight_map[:, :, out_y0:out_y1, out_x0:out_x1] += w_patch
 
-    out_final = output / weight_map.clamp(min=1e-6)
+    out_final = output / weight_map
     return out_final[:, :, : h * scale, : w * scale]
 
 
-TILE_CASES = [(20, 14, 8, 2), (17, 23, 8, 4), (16, 9, 6, 2), (8, 6, 8, 2)]
-
-
-@pytest.mark.parametrize(("h", "w", "tile", "overlap"), TILE_CASES)
+@pytest.mark.parametrize("scale", [2, 4])
+@pytest.mark.parametrize(
+    ("h", "w", "tile", "overlap"),
+    [(20, 14, 8, 2), (17, 23, 8, 4), (16, 9, 6, 2), (8, 6, 8, 2)],
+)
 def test_matches_the_old_srmodel_method(
-    h: int, w: int, tile: int, overlap: int
+    h: int, w: int, tile: int, overlap: int, scale: int
 ) -> None:
     torch.manual_seed(0)
-    net = NeighbourNet().eval()
+    net = NeighbourNet(scale).eval()
     lq = torch.rand(1, 3, h, w)
     with torch.inference_mode():
-        new = infer_tiled(net, lq, tile, overlap, SCALE)
-        old = old_srmodel_infer_tiled(net, lq, tile, overlap, SCALE)
-    assert new.shape == (1, 3, h * SCALE, w * SCALE)
+        new = infer_tiled(net, lq, tile, overlap, scale)
+        old = old_srmodel_infer_tiled(net, lq, tile, overlap, scale)
+    assert new.shape == (1, 3, h * scale, w * scale)
     assert torch.equal(new, old)
 
 
-@pytest.mark.parametrize(("h", "w", "tile", "overlap"), TILE_CASES[:3])
-def test_tiles_blend_back_to_the_whole_image_output(
-    h: int, w: int, tile: int, overlap: int
+@pytest.mark.parametrize("scale", SCALES)
+@pytest.mark.parametrize(
+    ("h", "w", "tile", "overlap"),
+    [
+        (64, 64, 32, 8),
+        (64, 64, 32, 0),
+        (17, 23, 8, 4),
+        (100, 100, 32, 16),
+        # smaller than a tile in one dimension only
+        (5, 20, 8, 4),
+        (20, 5, 8, 0),
+        # hr_tile = 1024 * scale: corner weights are below 1e-6
+        (1030, 3, 1024, 0),
+    ],
+)
+def test_tiled_output_matches_the_whole_image_everywhere(
+    h: int, w: int, tile: int, overlap: int, scale: int
 ) -> None:
+    """Every output pixel, including the image border and the seams between
+    tiles, must be the network's output: a per-pixel network gives the same
+    image tiled and whole."""
     torch.manual_seed(0)
-    net = PixelNet().eval()
+    net = PixelNet(scale).eval()
     lq = torch.rand(1, 3, h, w)
     with torch.inference_mode():
-        tiled = infer_tiled(net, lq, tile, overlap, SCALE)
+        tiled = infer_tiled(net, lq, tile, overlap, scale)
         whole = net(lq)
     assert tiled.shape == whole.shape
-    # Away from the image border, every pixel is covered by a tile with a
-    # nonzero weight, so a per-pixel network gives the same values.
-    inner = (slice(None), slice(None), slice(1, -1), slice(1, -1))
-    torch.testing.assert_close(tiled[inner], whole[inner], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(tiled, whole, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("scale", SCALES)
+def test_image_that_fits_one_tile_goes_through_whole(scale: int) -> None:
+    torch.manual_seed(0)
+    net = PixelNet(scale).eval()
+    lq = torch.rand(1, 3, 8, 6)
+    with torch.inference_mode():
+        assert torch.equal(infer_tiled(net, lq, 8, 2, scale), net(lq))

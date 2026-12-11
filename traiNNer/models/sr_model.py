@@ -131,11 +131,12 @@ def infer_tiled(
     weight_map = torch.zeros_like(output)
 
     hr_tile = tile_size * scale
-    wy = torch.linspace(0, 1, hr_tile, device=lq.device)
-    wx = torch.linspace(0, 1, hr_tile, device=lq.device)
-    wy = 1 - torch.abs(wy - 0.5) * 2
-    wx = 1 - torch.abs(wx - 0.5) * 2
-    weight = torch.outer(wy, wx).unsqueeze(0).unsqueeze(0)
+    # Linear ramp sampled at pixel centers, highest in the middle of the
+    # tile. It never reaches 0: a pixel covered by only one tile (the image
+    # border, or every seam with tile_overlap 0) must keep that tile's output.
+    ramp = (torch.arange(hr_tile, device=lq.device) + 0.5) / hr_tile
+    ramp = 1 - torch.abs(ramp - 0.5) * 2
+    weight = torch.outer(ramp, ramp).unsqueeze(0).unsqueeze(0)
 
     stride = tile_size - tile_overlap
     tiles_y = max(1, (h_pad - tile_overlap + stride - 1) // stride)
@@ -175,7 +176,10 @@ def infer_tiled(
             output[:, :, out_y0:out_y1, out_x0:out_x1] += out_patch * w_patch
             weight_map[:, :, out_y0:out_y1, out_x0:out_x1] += w_patch
 
-    out_final = output / weight_map.clamp(min=1e-6)
+    # Every output pixel is covered by at least one tile, with a weight of
+    # at least 1 / hr_tile**2, so no clamp is needed (a clamp at a fixed
+    # floor would darken tile corners once hr_tile reaches 1024).
+    out_final = output / weight_map
     return out_final[:, :, : h * scale, : w * scale]
 
 
