@@ -30,6 +30,13 @@ def caplog(caplog: LogCaptureFixture, monkeypatch: MonkeyPatch) -> LogCaptureFix
     return caplog
 
 
+def _warnings(caplog: LogCaptureFixture) -> str:
+    """The messages logged at WARNING level or above."""
+    return "\n".join(
+        r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+    )
+
+
 def _model(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
@@ -38,6 +45,8 @@ def _model(
     lr: float = LR,
     warmup_iter: int = -1,
     d_lr: float | None = None,
+    total_iter: int = END_ITER,
+    restart_scheduler: bool | None = None,
 ) -> SRModel:
     """An SRModel from the SPAN template, with a discriminator and its own
     optimizer (optimizer 2) if ``d_lr`` is given."""
@@ -56,7 +65,9 @@ def _model(
     cfg["train"]["scheduler"] = scheduler
     cfg["train"]["optim_g"]["lr"] = lr
     cfg["train"]["warmup_iter"] = warmup_iter
-    cfg["train"]["total_iter"] = END_ITER
+    cfg["train"]["total_iter"] = total_iter
+    if restart_scheduler is not None:
+        cfg["train"]["restart_scheduler"] = restart_scheduler
     cfg_path = tmp_path / f"{name}.yml"
     cfg_path.write_text(yaml.safe_dump(cfg))
     monkeypatch.setattr(sys, "argv", ["", "-opt", str(cfg_path)])
@@ -109,8 +120,17 @@ def _saved_state(
     scheduler: dict[str, Any] | None,
     lr: float = LR,
     warmup_iter: int = -1,
+    total_iter: int = END_ITER,
 ) -> Any:
-    model = _model(tmp_path, monkeypatch, "first", scheduler, lr, warmup_iter)
+    model = _model(
+        tmp_path,
+        monkeypatch,
+        "first",
+        scheduler,
+        lr,
+        warmup_iter,
+        total_iter=total_iter,
+    )
     _run(model, 1, SAVE_ITER)
     return _load_state(model, SAVE_ITER)
 
@@ -225,10 +245,13 @@ def test_changed_milestones_apply(
     assert resumed == fresh
     old_all = _run(_model(tmp_path, monkeypatch, "old", _multistep(old)), 1, END_ITER)
     assert old_all[SAVE_ITER] != fresh_all[SAVE_ITER]
-    assert f"MultiStepLR setting milestones changed from {old} to {new}." in caplog.text
+    assert f"MultiStepLR setting milestones changed from {old} to {new}." in _warnings(
+        caplog
+    )
     assert (
         f"MultiStepLR learning rate at iter {SAVE_ITER} is now "
-        f"{fresh_all[SAVE_ITER]:.6g} (was {old_all[SAVE_ITER]:.6g})" in caplog.text
+        f"{fresh_all[SAVE_ITER]:.6g} (was {old_all[SAVE_ITER]:.6g})"
+        in _warnings(caplog)
     )
 
 
@@ -257,7 +280,7 @@ def test_changed_milestones_apply(
         pytest.param(
             SCHEDULERS["MultiStepLR"],
             {"type": "CosineAnnealingLR", "T_max": 100},
-            "CosineAnnealingLR setting T_max changed from (not set) to 100.",
+            "Scheduler changed from MultiStepLR to CosineAnnealingLR.",
             id="different_type",
         ),
     ],
@@ -272,7 +295,7 @@ def test_changed_scheduler_settings_apply(
 ) -> None:
     resumed, fresh, _ = _resumed_and_fresh(tmp_path, monkeypatch, dict(old), dict(new))
     assert resumed == fresh
-    assert log in caplog.text
+    assert log in _warnings(caplog)
 
 
 def test_changed_wsd_settings_apply(
@@ -286,7 +309,7 @@ def test_changed_wsd_settings_apply(
     assert resumed == fresh
     assert (
         "LambdaLR settings changed: the configured schedule gives a different "
-        f"learning rate at iter {SAVE_ITER} than the saved one." in caplog.text
+        f"learning rate at iter {SAVE_ITER} than the saved one." in _warnings(caplog)
     )
 
 
@@ -302,7 +325,7 @@ def test_changed_milestones_with_warmup(
         warmup_iter=20,
     )
     assert resumed == fresh
-    assert "milestones changed" in caplog.text
+    assert "milestones changed" in _warnings(caplog)
 
 
 @pytest.mark.parametrize(
@@ -330,47 +353,118 @@ def test_changed_base_lr_applies(
     assert resumed == fresh
     if scheduler is None:
         assert "AdamW (optimizer 1) learning rate changed from 0.0005 to 0.0001." in (
-            caplog.text
+            _warnings(caplog)
         )
     else:
         assert (
             "MultiStepLR setting base_lrs changed from [0.0005] to [0.0001]."
-            in caplog.text
+            in _warnings(caplog)
         )
         assert (
             f"MultiStepLR learning rate at iter {SAVE_ITER} is now 5e-05 (was 0.00025)"
-            in caplog.text
+            in _warnings(caplog)
         )
 
 
-def test_restart_scheduler_still_skips_the_saved_scheduler(
-    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+@pytest.mark.parametrize("restart_scheduler", [True, False])
+def test_restart_scheduler_is_ignored(
+    restart_scheduler: bool,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
 ) -> None:
+    """restart_scheduler is deprecated: setting it logs a warning, and the resume
+    applies the changed milestones like the default."""
     state = _saved_state(tmp_path, monkeypatch, _multistep([30, 100]))
-    resumed = _model(tmp_path, monkeypatch, "resumed", _multistep([80, 100]))
-    assert resumed.opt.train is not None
-    resumed.opt.train.restart_scheduler = True
-    resumed.resume_training(state)
-    assert resumed.schedulers[0].last_epoch == SAVE_ITER
-    assert f"Restarted scheduler(s) at iter {SAVE_ITER}" in caplog.text
-    assert "milestones changed" not in caplog.text
-
-
-@pytest.mark.parametrize("milestones", [[SAVE_ITER, 100], [30, SAVE_ITER + 1]])
-def test_restart_scheduler_with_unchanged_milestones_continues_the_run(
-    tmp_path: Path, monkeypatch: MonkeyPatch, milestones: list[int]
-) -> None:
-    """restart_scheduler with the same settings gives the uninterrupted run's lr:
-    a milestone at the saved iteration isn't applied twice, and the next one
-    isn't applied one update late."""
-    state = _saved_state(tmp_path, monkeypatch, _multistep(milestones))
-    resumed = _model(tmp_path, monkeypatch, "resumed", _multistep(milestones))
-    assert resumed.opt.train is not None
-    resumed.opt.train.restart_scheduler = True
+    resumed = _model(
+        tmp_path,
+        monkeypatch,
+        "resumed",
+        _multistep([80, 100]),
+        restart_scheduler=restart_scheduler,
+    )
+    assert (
+        "restart_scheduler is ignored and can be deleted from the config"
+        in _warnings(caplog)
+    )
     resumed.resume_training(state)
     resumed_lrs = _run(resumed, SAVE_ITER + 1, END_ITER)
-    fresh = _model(tmp_path, monkeypatch, "fresh", _multistep(milestones))
+    fresh = _model(tmp_path, monkeypatch, "fresh", _multistep([80, 100]))
     assert resumed_lrs == _run(fresh, 1, END_ITER)[SAVE_ITER:]
+    assert "MultiStepLR setting milestones changed" in _warnings(caplog)
+
+
+def test_restart_scheduler_unset_logs_nothing(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    _model(tmp_path, monkeypatch, "model", _multistep([30, 100]))
+    assert "restart_scheduler" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("old_total_iter", "old_lr", "log"),
+    [
+        pytest.param(
+            100,
+            LR,
+            f"KneeLR: total_iter changed from 100 to {END_ITER}, and KneeLR takes "
+            "total_steps from it.",
+            id="total_iter",
+        ),
+        pytest.param(
+            END_ITER,
+            1e-3,
+            "KneeLR: optim_g lr changed from 0.001 to 0.0005, and KneeLR takes "
+            "peak_lr from it.",
+            id="optim_g_lr",
+        ),
+    ],
+)
+def test_kneelr_change_names_the_cause(
+    old_total_iter: int,
+    old_lr: float,
+    log: str,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    caplog: LogCaptureFixture,
+) -> None:
+    """KneeLR takes total_steps from total_iter and peak_lr from the optim_g lr,
+    so a change there is logged as the cause, not as KneeLR settings the user
+    didn't touch."""
+    scheduler = SCHEDULERS["KneeLR"]
+    state = _saved_state(
+        tmp_path, monkeypatch, dict(scheduler), old_lr, total_iter=old_total_iter
+    )
+    resumed = _model(tmp_path, monkeypatch, "resumed", dict(scheduler))
+    resumed.resume_training(state)
+    fresh = _model(tmp_path, monkeypatch, "fresh", dict(scheduler))
+    fresh_all = _run(fresh, 1, END_ITER)
+    assert _run(resumed, SAVE_ITER + 1, END_ITER) == fresh_all[SAVE_ITER:]
+    warnings = _warnings(caplog)
+    assert log in warnings
+    for derived in ("total_steps", "peak_lr", "explore_steps", "decay_steps"):
+        assert f"setting {derived}" not in warnings
+    assert f"KneeLR learning rate at iter {SAVE_ITER} is now" in warnings
+
+
+def test_key_on_one_side_is_not_a_change(
+    tmp_path: Path, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    """A state_dict key that only the saved state or only the new scheduler has,
+    as after a torch update, isn't a changed setting. States saved before the
+    scheduler types were recorded still resume."""
+    scheduler = _multistep([40, 80])
+    state = _saved_state(tmp_path, monkeypatch, dict(scheduler))
+    state["schedulers"][0]["added_by_a_newer_torch"] = 1
+    del state["schedulers"][0]["gamma"]
+    state.pop("scheduler_types", None)
+    resumed = _model(tmp_path, monkeypatch, "resumed", dict(scheduler))
+    resumed.resume_training(state)
+    resumed_lrs = _run(resumed, SAVE_ITER + 1, END_ITER)
+    full = _run(_model(tmp_path, monkeypatch, "full", dict(scheduler)), 1, END_ITER)
+    assert resumed_lrs == full[SAVE_ITER:]
+    assert "changed" not in caplog.text
+    assert "is now" not in caplog.text
 
 
 def test_changed_milestones_saved_inside_warmup(
@@ -386,7 +480,7 @@ def test_changed_milestones_saved_inside_warmup(
     )
     assert resumed == fresh
     assert "MultiStepLR setting milestones changed from [100] to [90, 110]." in (
-        caplog.text
+        _warnings(caplog)
     )
 
 
@@ -409,11 +503,11 @@ def test_changed_d_lr_applies(
     )
     assert (
         "MultiStepLR (optimizer 2) setting base_lrs changed from [0.0001] to [0.0002]."
-        in caplog.text
+        in _warnings(caplog)
     )
     assert (
         f"MultiStepLR (optimizer 2) learning rate at iter {SAVE_ITER} is now 0.0001 "
-        "(was 5e-05)." in caplog.text
+        "(was 5e-05)." in _warnings(caplog)
     )
     assert "MultiStepLR (optimizer 1)" not in caplog.text
 
@@ -443,4 +537,4 @@ def test_changed_milestones_with_skipped_d_steps(
     fresh_all = _run(fresh, 1, END_ITER, optimizer=1, skip_d=skip_d)
     assert fresh_all[SAVE_ITER] == 5e-4
     assert _run(resumed, SAVE_ITER + 1, END_ITER, optimizer=1) == fresh_all[SAVE_ITER:]
-    assert "MultiStepLR (optimizer 2) setting milestones changed" in caplog.text
+    assert "MultiStepLR (optimizer 2) setting milestones changed" in _warnings(caplog)

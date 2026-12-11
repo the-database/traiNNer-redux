@@ -126,7 +126,11 @@ _SCHEDULER_GROUP_KEYS = (
     "base_momentum",
 )
 
-_MISSING = object()
+# KneeLR takes these settings from elsewhere in the config, unless the scheduler
+# block sets them.
+_KNEELR_SOURCES = {"total_steps": "total_iter", "peak_lr": "optim_g lr"}
+# KneeLR settings computed from total_steps and explore_ratio.
+_KNEELR_DERIVED = frozenset({"explore_steps", "decay_steps"})
 
 
 def _scheduler_settings(state: dict[str, Any]) -> dict[str, Any]:
@@ -140,8 +144,6 @@ def _scheduler_settings(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def _format_setting(value: object) -> str:
-    if value is _MISSING:
-        return "(not set)"
     if isinstance(value, Counter):  # MultiStepLR milestones
         return str(sorted(value.elements()))
     return str(value)
@@ -500,6 +502,12 @@ class BaseModel:
 
         """Set up schedulers."""
         assert self.opt.train is not None
+        if self.opt.train.restart_scheduler is not None:
+            get_root_logger().warning(
+                "restart_scheduler is ignored and can be deleted from the config: "
+                "a resume applies the configured scheduler settings and recomputes "
+                "the learning rate."
+            )
         if self.opt.train.scheduler is not None:
             scheduler_opts = self.opt.train.scheduler
             scheduler_type = scheduler_opts.pop("type")
@@ -978,6 +986,7 @@ class BaseModel:
             with self._checkpoint_weights():
                 state["optimizers"] = [o.state_dict() for o in self.optimizers]
                 state["schedulers"] = [s.state_dict() for s in self.schedulers]
+                state["scheduler_types"] = [type(s).__name__ for s in self.schedulers]
                 if self.net_g_ema is not None:
                     state["ema_step"] = self.net_g_ema.step
                 elif self.net_ae_ema is not None:
@@ -1069,20 +1078,17 @@ class BaseModel:
                 optimizer.train()  # pyright: ignore[reportAttributeAccessIssue]
 
         current_iter = resume_state["iter"]
-        if self.opt.train.restart_scheduler:
-            # After current_iter updates the training loop has stepped each
-            # scheduler current_iter times; the next update steps it once more.
-            for scheduler in self.schedulers:
-                scheduler.last_epoch = current_iter
-                if hasattr(scheduler, "_step_count"):
-                    scheduler._step_count = current_iter + 1  # noqa: SLF001
-            logger = get_root_logger()
-            logger.info("Restarted scheduler(s) at iter %d", current_iter)
-        else:
-            for i, s in enumerate(resume_schedulers):
-                self._resume_scheduler(
-                    i, s, config_settings[i], config_groups[i], current_iter
-                )
+        # Older states don't record the scheduler types.
+        saved_types = resume_state.get("scheduler_types")
+        for i, s in enumerate(resume_schedulers):
+            self._resume_scheduler(
+                i,
+                s,
+                saved_types[i] if saved_types else None,
+                config_settings[i],
+                config_groups[i],
+                current_iter,
+            )
         if not self.schedulers:
             self._resume_constant_lr(config_groups)
 
@@ -1113,6 +1119,7 @@ class BaseModel:
         self,
         i: int,
         saved: dict[str, Any],
+        saved_type: str | None,
         config_settings: dict[str, Any],
         config_groups: list[dict[str, Any]],
         current_iter: int,
@@ -1122,22 +1129,24 @@ class BaseModel:
 
         Unchanged settings load the saved state as is. Changed ones rebuild the
         state by replaying the configured schedule up to the saved step, so the
-        learning rate is the one the new schedule gives at this iteration.
+        learning rate is the one the new schedule gives at this iteration. Only
+        settings in both the saved state and the new scheduler are compared, so a
+        torch version that adds or removes a state_dict key isn't a change.
         """
         assert self.opt.train is not None
         scheduler = self.schedulers[i]
         optimizer = self.optimizers[i]
         warmup_iter = self.opt.train.warmup_iter
         logger = get_root_logger()
-        name = scheduler.__class__.__name__
-        if len(self.schedulers) > 1:
-            name += f" (optimizer {i + 1})"
+        which = f" (optimizer {i + 1})" if len(self.schedulers) > 1 else ""
+        name = scheduler.__class__.__name__ + which
 
+        type_changed = saved_type is not None and saved_type != type(scheduler).__name__
         saved_settings = _scheduler_settings(saved)
         changed = [
-            (key, saved_settings.get(key, _MISSING), config_settings.get(key, _MISSING))
-            for key in dict.fromkeys([*saved_settings, *config_settings])
-            if saved_settings.get(key, _MISSING) != config_settings.get(key, _MISSING)
+            (key, saved_settings[key], config_settings[key])
+            for key in saved_settings
+            if key in config_settings and saved_settings[key] != config_settings[key]
         ]
         saved_lrs = [g["lr"] for g in optimizer.param_groups]
         steps = saved["last_epoch"]
@@ -1146,6 +1155,7 @@ class BaseModel:
         # its learning rate depends only on the step, so compare that instead.
         lambda_changed = (
             not changed
+            and not type_changed
             and isinstance(scheduler, LambdaLR)
             and steps > warmup_iter
             and saved_lrs
@@ -1157,12 +1167,36 @@ class BaseModel:
             ]
         )
 
-        if not changed and not lambda_changed:
+        if not changed and not lambda_changed and not type_changed:
             scheduler.load_state_dict(saved)
             return
 
+        if type_changed:
+            logger.warning(
+                "Scheduler%s changed from %s to %s.",
+                which,
+                saved_type,
+                scheduler.__class__.__name__,
+            )
+        kneelr_opts = (
+            self.opt.train.scheduler or {} if isinstance(scheduler, KneeLR) else None
+        )
         for key, old, new in changed:
-            logger.info(
+            if kneelr_opts is not None and key not in kneelr_opts:
+                if key in _KNEELR_DERIVED:
+                    # follows from total_steps and explore_ratio, whose changes are logged
+                    continue
+                if key in _KNEELR_SOURCES:
+                    logger.warning(
+                        "%s: %s changed from %s to %s, and KneeLR takes %s from it.",
+                        name,
+                        _KNEELR_SOURCES[key],
+                        _format_setting(old),
+                        _format_setting(new),
+                        key,
+                    )
+                    continue
+            logger.warning(
                 "%s setting %s changed from %s to %s.",
                 name,
                 key,
@@ -1170,7 +1204,7 @@ class BaseModel:
                 _format_setting(new),
             )
         if lambda_changed:
-            logger.info(
+            logger.warning(
                 "%s settings changed: the configured schedule gives a different "
                 "learning rate at iter %d than the saved one.",
                 name,
@@ -1199,7 +1233,7 @@ class BaseModel:
                     for group in optimizer.param_groups:
                         group["lr"] = _warmup_lr(group["initial_lr"], it, warmup_iter)
 
-        logger.info(
+        logger.warning(
             "%s learning rate at iter %d is now %s (was %s).",
             name,
             current_iter,
@@ -1216,7 +1250,7 @@ class BaseModel:
             if saved_lrs != config_lrs:
                 for group, lr in zip(optimizer.param_groups, config_lrs, strict=True):
                     group["lr"] = lr
-                logger.info(
+                logger.warning(
                     "%s (optimizer %d) learning rate changed from %s to %s.",
                     optimizer.__class__.__name__,
                     i + 1,
