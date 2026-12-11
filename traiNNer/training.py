@@ -223,7 +223,9 @@ def training_batches(
 def load_resume_state(opt: ReduxOptions) -> Any | None:
     resume_state_path = None
     if opt.auto_resume:
-        state_path = osp.join("experiments", opt.name, "training_states")
+        # the same folder the run saves its states in, not one relative to the cwd
+        state_path = opt.path.training_states
+        assert state_path is not None
         if osp.isdir(state_path):
             states = list(
                 scandir(state_path, suffix="state", recursive=False, full_path=False)

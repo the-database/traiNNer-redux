@@ -163,7 +163,6 @@ def build_arg_parser(new_kind: ConfigKind | None) -> argparse.ArgumentParser:
     if new_kind == "train":
         # train.py resumes, retest.py uses --watch/--start-iter.
         parser.add_argument("--auto_resume", action="store_true")
-        parser.add_argument("--resume", type=int, default=0)
         parser.add_argument("--watch", action="store_true")
         parser.add_argument("--start-iter", type=int, default=0)
 
@@ -245,7 +244,6 @@ def parse_options(
 
     # The training-only flags exist only when is_train (see build_arg_parser).
     opt.auto_resume = getattr(args, "auto_resume", False)
-    # opt.resume = args.resume
     opt.watch = getattr(args, "watch", False)
     opt.start_iter = getattr(args, "start_iter", 0)
     opt.is_train = is_train
