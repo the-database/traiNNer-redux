@@ -291,6 +291,7 @@ class SRModel(BaseModel):
         self._recurrent_reset_mask: Tensor | None = None
         self._recurrent_skip_mask: Tensor | None = None
         self._recurrent_cut_mask: Tensor | None = None
+        self._recurrent_cam_flow: Tensor | None = None
         self._recurrent_slot_key: tuple[int, ...] | None = None
         self._recurrent_scene_key: str | None = None
         # Whether any rank had a kept (non-skipped) frame in any microbatch of the
@@ -961,6 +962,12 @@ class SRModel(BaseModel):
             rm = data.get("reset_mask")
             sm = data.get("skip_mask")
             cm = data.get("cut_mask")
+            cf = data.get("cam_flow")
+            self._recurrent_cam_flow = (
+                cf.to(self.device, non_blocking=True)
+                if isinstance(cf, Tensor)
+                else None
+            )
             self._recurrent_reset_mask = (
                 rm.to(self.device, non_blocking=True)
                 if isinstance(rm, Tensor)
@@ -1351,6 +1358,7 @@ class SRModel(BaseModel):
                         cut_mask=self._recurrent_cut_mask,
                         use_checkpoint=True,
                         return_state=True,
+                        cam_flow=self._recurrent_cam_flow,
                     )
                     self._recurrent_train_states[slot_key] = next_state.detach()
                     b_r, t_r = raw_seq.shape[0], raw_seq.shape[1]

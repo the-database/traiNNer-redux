@@ -396,6 +396,31 @@
   With `recurrent_lq_degradation: dvd`, share of streams that get only a clean downscale and a light MPEG-2 encode, so the model does not over-process good sources.
 
   Type: float
+### recurrent_camera_prob
+
+  With `recurrent_lq_degradation: dvd`, share of streams rendered as a synthetic camera move (pan and zoom at sub-pixel steps) over the scene's HR frames, with fresh noise and grain every frame.
+
+  Type: float
+### recurrent_camera_still_prob
+
+  Share of camera streams that move over a single HR frame, like an anime pan over one cel. Their frame-to-frame motion is exact and supervises the recurrent wrapper's flow (`flow_sup_weight`).
+
+  Type: float
+### recurrent_camera_max_speed
+
+  Fastest camera pan, in LR px per frame. Speeds are drawn skewed towards slow, sub-pixel moves.
+
+  Type: float
+### recurrent_camera_zoom_prob
+
+  Share of camera streams that also zoom.
+
+  Type: float
+### recurrent_camera_max_zoom
+
+  Widest camera zoom, as source px per output px; the output never upsamples the source.
+
+  Type: float
 ### dataroot_gt
 
   Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.)

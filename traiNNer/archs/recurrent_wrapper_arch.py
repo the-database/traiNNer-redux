@@ -72,6 +72,23 @@ def flow_smoothness(flow: Tensor, img: Tensor, edge_lambda: float = 10.0) -> Ten
     ).mean()
 
 
+def camera_flow_loss(flow: Tensor, cam: Tensor) -> Tensor:
+    """Mean end-point error of ``flow`` (B, 2, H, W) against the exact flow of
+    a camera move, ``(r - 1) * p + (tx, ty)`` for pixel p, with ``cam`` (B, 3)
+    holding (r, tx, ty). Pixels whose source lies outside the frame are left out."""
+    b, _, h, w = flow.shape
+    xs = torch.arange(w, device=flow.device, dtype=flow.dtype).view(1, 1, w)
+    ys = torch.arange(h, device=flow.device, dtype=flow.dtype).view(1, h, 1)
+    r1 = (cam[:, 0] - 1).view(b, 1, 1).to(flow.dtype)
+    gx = (r1 * xs + cam[:, 1].view(b, 1, 1).to(flow.dtype)).expand(b, h, w)
+    gy = (r1 * ys + cam[:, 2].view(b, 1, 1).to(flow.dtype)).expand(b, h, w)
+    inside = (
+        (xs + gx >= 0) & (xs + gx <= w - 1) & (ys + gy >= 0) & (ys + gy <= h - 1)
+    ).to(flow.dtype)
+    epe = torch.sqrt((flow[:, 0] - gx) ** 2 + (flow[:, 1] - gy) ** 2 + 1e-6)
+    return (epe * inside).sum() / inside.sum().clamp_min(1.0)
+
+
 def _flow_head(in_ch: int, hidden_ch: int) -> nn.Sequential:
     return nn.Sequential(
         nn.Conv2d(in_ch, hidden_ch, 3, 1, 1),
@@ -206,6 +223,7 @@ class RecurrentWrapper(nn.Module):
         flow_aux_weight: float = 0.1,
         flow_aux_smooth_weight: float = 0.1,
         flow_aux_anneal_iters: int = 100000,
+        flow_sup_weight: float = 0.0,
     ) -> None:
         super().__init__()
         from traiNNer.archs import build_network
@@ -269,6 +287,9 @@ class RecurrentWrapper(nn.Module):
         self.flow_aux_anneal_iters = flow_aux_anneal_iters
         self.flow_aux_loss: Tensor | None = None
         self._flow_aux_ended: bool = False
+        # Supervised flow on synthetic camera moves (``cam_flow``), not annealed
+        self.flow_sup_weight = flow_sup_weight
+        self.flow_sup_loss: Tensor | None = None
 
     def map_state_dict(self, state_dict: StateDict) -> StateDict:
         """Map an unprefixed SISR checkpoint into ``backbone.*`` keys for warm-start."""
@@ -284,16 +305,20 @@ class RecurrentWrapper(nn.Module):
         return state_dict
 
     def get_aux_losses(self, current_iter: int | None = None) -> dict[str, Tensor]:
+        out: dict[str, Tensor] = {}
+        if self.flow_sup_loss is not None and self.flow_sup_weight > 0:
+            out["l_g_flow_sup"] = self.flow_sup_loss * self.flow_sup_weight
         if self.flow_aux_loss is None or self.flow_aux_weight <= 0:
-            return {}
+            return out
         if current_iter is not None and self.flow_aux_anneal_iters > 0:
             if current_iter >= self.flow_aux_anneal_iters:
                 self._flow_aux_ended = True
-                return {}
+                return out
             factor = 1.0 - current_iter / self.flow_aux_anneal_iters
         else:
             factor = 1.0
-        return {"l_g_flow_aux": self.flow_aux_loss * (self.flow_aux_weight * factor)}
+        out["l_g_flow_aux"] = self.flow_aux_loss * (self.flow_aux_weight * factor)
+        return out
 
     def pad_frame(self, x: Tensor) -> tuple[Tensor, Tensor, int, int]:
         """Pad (B, 3, H, W) to multiple of ``self.align`` and build trunk ``valid_mask``."""
@@ -399,6 +424,7 @@ class RecurrentWrapper(nn.Module):
         skip_mask: Tensor | None = None,
         cut_mask: Tensor | None = None,
         use_checkpoint: bool = False,
+        cam_flow: Tensor | None = None,
     ) -> tuple[Tensor, RecurrentState]:
         """Unroll ``forward_step`` over a 5D clip ``(B, T, 3, H, W)``.
 
@@ -410,6 +436,10 @@ class RecurrentWrapper(nn.Module):
             skip_mask: Optional bool tensor ``(B, T)`` freezing state and
                 reusing ``y_prev`` on held frames.
             use_checkpoint: Apply per-step gradient checkpointing during training.
+            cam_flow: Optional ``(B, T, 4)`` exact flow to the previous frame on
+                synthetic camera moves, ``(valid, r, tx, ty)`` (see
+                ``camera_flow_loss``); supervises the flow net when
+                ``flow_sup_weight`` > 0.
         """
         b, t_len, _c, orig_h, orig_w = x.shape
         out_h = orig_h * self.upscale
@@ -421,6 +451,12 @@ class RecurrentWrapper(nn.Module):
         aux_sum: Tensor | None = None
         aux_count = 0
         self.flow_aux_loss = None
+        compute_sup = (
+            self.training and self.flow_sup_weight > 0 and cam_flow is not None
+        )
+        sup_sum: Tensor | None = None
+        sup_count = 0
+        self.flow_sup_loss = None
 
         outputs: list[Tensor] = []
 
@@ -498,6 +534,17 @@ class RecurrentWrapper(nn.Module):
                     aux_sum = step_aux if aux_sum is None else aux_sum + step_aux
                     aux_count += 1
 
+            if compute_sup:
+                assert cam_flow is not None
+                sup = (cam_flow[:, t, 0] > 0) & (~is_reset) & (~eff_skip)
+                if bool(sup.any()):
+                    step_sup = camera_flow_loss(
+                        flow_full[sup, :, :orig_h, :orig_w].float(),
+                        cam_flow[sup, t, 1:],
+                    )
+                    sup_sum = step_sup if sup_sum is None else sup_sum + step_sup
+                    sup_count += 1
+
             # Per-slot held-frame freeze when only a subset of slots are skipped
             if state.y_prev is not None and bool(eff_skip.any()):
                 sm4 = eff_skip.view(b, 1, 1, 1)
@@ -521,6 +568,8 @@ class RecurrentWrapper(nn.Module):
 
         if aux_sum is not None and aux_count > 0:
             self.flow_aux_loss = aux_sum / aux_count
+        if sup_sum is not None and sup_count > 0:
+            self.flow_sup_loss = sup_sum / sup_count
 
         assert state is not None
         return torch.stack(outputs, dim=1), state
@@ -534,6 +583,7 @@ class RecurrentWrapper(nn.Module):
         cut_mask: Tensor | None = None,
         use_checkpoint: bool = False,
         return_state: bool = False,
+        cam_flow: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, RecurrentState]:
         """Unrolling 5D forward ``(B, T, 3, H, W) -> (B, T, 3, sH, sW)``."""
         y_seq, next_state = self.forward_sequence(
@@ -543,6 +593,7 @@ class RecurrentWrapper(nn.Module):
             skip_mask=skip_mask,
             cut_mask=cut_mask,
             use_checkpoint=use_checkpoint,
+            cam_flow=cam_flow,
         )
         if return_state:
             return y_seq, next_state
@@ -560,6 +611,7 @@ def recurrent_wrapper(
     flow_aux_weight: float = 0.1,
     flow_aux_smooth_weight: float = 0.1,
     flow_aux_anneal_iters: int = 100000,
+    flow_sup_weight: float = 0.0,
 ) -> RecurrentWrapper:
     return RecurrentWrapper(
         backbone=backbone,
@@ -571,4 +623,5 @@ def recurrent_wrapper(
         flow_aux_weight=flow_aux_weight,
         flow_aux_smooth_weight=flow_aux_smooth_weight,
         flow_aux_anneal_iters=flow_aux_anneal_iters,
+        flow_sup_weight=flow_sup_weight,
     )

@@ -197,6 +197,40 @@ class DatasetOptions(StrictStruct):
             description="With `recurrent_lq_degradation: dvd`, share of streams that get only a clean downscale and a light MPEG-2 encode, so the model does not over-process good sources.",
         ),
     ] = 0.1
+    recurrent_camera_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="With `recurrent_lq_degradation: dvd`, share of streams rendered as a synthetic camera move (pan and zoom at sub-pixel steps) over the scene's HR frames, with fresh noise and grain every frame.",
+        ),
+    ] = 0.0
+    recurrent_camera_still_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="Share of camera streams that move over a single HR frame, like an anime pan over one cel. Their frame-to-frame motion is exact and supervises the recurrent wrapper's flow (`flow_sup_weight`).",
+        ),
+    ] = 0.75
+    recurrent_camera_max_speed: Annotated[
+        float,
+        Meta(
+            gt=0,
+            description="Fastest camera pan, in LR px per frame. Speeds are drawn skewed towards slow, sub-pixel moves.",
+        ),
+    ] = 3.0
+    recurrent_camera_zoom_prob: Annotated[
+        float,
+        Meta(ge=0, le=1, description="Share of camera streams that also zoom."),
+    ] = 0.4
+    recurrent_camera_max_zoom: Annotated[
+        float,
+        Meta(
+            ge=1,
+            description="Widest camera zoom, as source px per output px; the output never upsamples the source.",
+        ),
+    ] = 1.3
 
     dataroot_gt: Annotated[
         str | list[str] | None,

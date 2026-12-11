@@ -9,6 +9,12 @@ import numpy as np
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
+from traiNNer.data.camera_motion import (
+    CameraOptions,
+    CameraPath,
+    hflip_flow,
+    sample_camera,
+)
 from traiNNer.data.content_augment import (
     ContentAug,
     ContentAugProbs,
@@ -82,6 +88,13 @@ class PairedVideoDataset(BaseDataset):
         self._dvd: DVDDegrader | None = None
         self._scene_sizes: dict[str, tuple[int, int]] = {}
         self._hold_anchors: dict[str, list[int]] = {}
+        self.camera = CameraOptions(
+            prob=opt.recurrent_camera_prob,
+            still_prob=opt.recurrent_camera_still_prob,
+            max_speed=opt.recurrent_camera_max_speed,
+            zoom_prob=opt.recurrent_camera_zoom_prob,
+            max_zoom=opt.recurrent_camera_max_zoom,
+        )
         if self.otf_dvd:
             self._init_hr_only(opt)
             return
@@ -359,6 +372,7 @@ class PairedVideoDataset(BaseDataset):
         lr_out: list[np.ndarray] = [np.empty(0)] * n_steps
         gt_out: list[np.ndarray] = [np.empty(0)] * n_steps
         flips: list[bool] = [False] * n_steps
+        cams: list[CameraPath | None] = [None] * n_steps
         hr_paths: list[str] = []
         prev0: np.ndarray | None = None  # frame before step 0, for the veto
         t = 0
@@ -377,6 +391,26 @@ class PairedVideoDataset(BaseDataset):
                 self.opt.use_hflip and random.Random(f"dvd-flip|{aug}").random() < 0.5
             )
             cache: dict[tuple[str, int], np.ndarray] = {}
+            scene_cams: dict[str, CameraPath | None] = {}
+
+            def camera(
+                scene_key: str, aug: int = aug, scene_cams: dict = scene_cams
+            ) -> CameraPath | None:
+                if scene_key not in scene_cams:
+                    scene_cams[scene_key] = sample_camera(
+                        random.Random(f"camera|{aug}|{scene_key}"),
+                        self.camera,
+                        self._scene_size(scene_key),
+                        (rw * scale, rh * scale),
+                        scale,
+                        len(self.frames[scene_key]),
+                    )
+                return scene_cams[scene_key]
+
+            def noise_key(scene_key: str, idx: int, camera=camera) -> int:  # noqa: ANN001
+                # a camera move changes every frame: fresh noise and grain
+                return idx if camera(scene_key) else self._hold_anchor(scene_key, idx)
+
             # only window frames are kept for the GT; lead frames of a GOP
             # are mastered once and dropped
             keep = set(spec.steps[t:u])
@@ -400,16 +434,26 @@ class PairedVideoDataset(BaseDataset):
                 origin=origin,  # noqa: ANN001
                 content: ContentAug = content,
                 aug: int = aug,
+                camera=camera,  # noqa: ANN001
+                noise_key=noise_key,  # noqa: ANN001
             ) -> np.ndarray:
                 hit = cache.get((scene_key, idx))
                 if hit is not None:
                     return hit
-                x0, y0 = origin(scene_key)
-                img = vipsimfrompath(self._hr_path(scene_key, idx))
-                img = img.crop(x0 * scale, y0 * scale, rw * scale, rh * scale)
+                cam = camera(scene_key)
+                if cam is not None:
+                    x0, y0, cw, ch = cam.footprint(idx)
+                    img = vipsimfrompath(self._hr_path(scene_key, cam.source_idx(idx)))
+                    img = img.crop(x0, y0, cw, ch)
+                else:
+                    x0, y0 = origin(scene_key)
+                    img = vipsimfrompath(self._hr_path(scene_key, idx))
+                    img = img.crop(x0 * scale, y0 * scale, rw * scale, rh * scale)
                 arr = img2rgb(img.numpy())
                 peak = 65535.0 if arr.dtype == np.uint16 else 255.0
                 out = np.ascontiguousarray(arr, dtype=np.float32) / peak
+                if cam is not None:
+                    out = cam.render(out, idx, (x0, y0))
                 if content.active:
                     # on the HR before mastering, so grain and overlays are
                     # degraded with the picture; held frames share grain
@@ -417,9 +461,7 @@ class PairedVideoDataset(BaseDataset):
                         content,
                         out,
                         None,
-                        seeded_rng(
-                            "grain", aug, scene_key, self._hold_anchor(scene_key, idx)
-                        ),
+                        seeded_rng("grain", aug, scene_key, noise_key(scene_key, idx)),
                         self.content_probs.size_scale,
                     )
                 if (scene_key, idx) in keep:
@@ -437,7 +479,7 @@ class PairedVideoDataset(BaseDataset):
                 run_end,
                 segs[t:u],
                 params,
-                noise_key=self._hold_anchor,
+                noise_key=noise_key,
             )
             if t == 0 and spec.skip_steps[0]:
                 scene_key, idx = spec.steps[0]
@@ -450,7 +492,7 @@ class PairedVideoDataset(BaseDataset):
                         run_end,
                         [segs[0]],
                         params,
-                        noise_key=self._hold_anchor,
+                        noise_key=noise_key,
                     )[0][m : m + lr_h, m : m + lr_w]
             for k in range(t, u):
                 scene_key, idx = spec.steps[k]
@@ -459,6 +501,7 @@ class PairedVideoDataset(BaseDataset):
                     m * scale : (m + lr_h) * scale, m * scale : (m + lr_w) * scale
                 ]
                 flips[k] = hflip
+                cams[k] = camera(scene_key)
                 hr_paths.append(self._hr_path(scene_key, idx))
             t = u
 
@@ -466,7 +509,24 @@ class PairedVideoDataset(BaseDataset):
         # synthetic crop visibly changed from the previous frame. Tile
         # differences on a crop roughly bound the full frame's; the fade test
         # on a small crop can over-veto (fine at gt_size >= 256).
-        skips = list(spec.skip_steps)
+        skips = [s and cams[k] is None for k, s in enumerate(spec.skip_steps)]
+        # Exact backward flow to the previous frame on still camera streams:
+        # (valid, r, tx, ty), flow(p) = (r - 1) * p + (tx, ty) on the LR crop
+        cam_flow = torch.zeros((n_steps, 4))
+        cam_flow[:, 1] = 1.0
+        for k, ((_scene_key, idx), cam) in enumerate(zip(spec.steps, cams, strict=True)):
+            if (
+                cam is None
+                or not cam.still
+                or spec.reset_steps[k]
+                or spec.cut_steps[k]
+                or segs[k] >= idx  # opens a segment: no previous frame
+            ):
+                continue
+            r, tx, ty = cam.backward_flow(idx, idx - 1, scale, m)
+            if flips[k]:
+                tx = hflip_flow(r, tx, lr_w)
+            cam_flow[k] = torch.tensor((1.0, r, tx, ty))
         for k in range(n_steps):
             if not skips[k]:
                 continue
@@ -496,6 +556,7 @@ class PairedVideoDataset(BaseDataset):
             "reset_mask": torch.tensor(spec.reset_steps, dtype=torch.bool),
             "skip_mask": torch.tensor(skips, dtype=torch.bool),
             "cut_mask": torch.tensor(spec.cut_steps, dtype=torch.bool),
+            "cam_flow": cam_flow,
             "stream_slot": spec.slot_id,
             "scene_key": spec.steps[0][0],
             "gt_path": hr_paths[0],
