@@ -380,3 +380,107 @@ def test_vipsimfrompath_matches_always_transforming(
     expected = img2rgb(master.numpy())
     assert actual.dtype == expected.dtype
     np.testing.assert_array_equal(actual, expected)
+
+
+SAMPLE = Path(__file__).resolve().parents[2] / "datasets" / "train" / "dataset1"
+
+
+def _write_pairs(root: Path, sizes: list[tuple[int, int, int, int]]) -> Path:
+    """One PNG pair per (lr_w, lr_h, hr_w, hr_h), in root/lr and root/hr."""
+    for folder in ("lr", "hr"):
+        (root / folder).mkdir(parents=True)
+    for i, (lr_w, lr_h, hr_w, hr_h) in enumerate(sizes):
+        for folder, (w, h) in (("lr", (lr_w, lr_h)), ("hr", (hr_w, hr_h))):
+            img = np.full((h, w, 3), 128, dtype=np.uint8)
+            cv2.imwrite(str(root / folder / f"{i:04d}.png"), img)
+    return root
+
+
+def _pair_opt(
+    root: Path, lq_size: int = 16, phase: str = "train", scale: int = 2
+) -> DatasetOptions:
+    opt = DatasetOptions(
+        name="Sizes",
+        type="PairedImageDataset",
+        dataroot_gt=[str(root / "hr")],
+        dataroot_lq=[str(root / "lr")],
+        scale=scale,
+        lq_size=lq_size,
+        use_hflip=True,
+        use_rot=True,
+        phase=phase,
+    )
+    if phase == "train":
+        derive_train_patch_size(opt, scale, high_order_degradation=False)
+    return opt
+
+
+def test_pair_sizes_pass_when_every_crop_fits(tmp_path: Path) -> None:
+    # exactly 2x, LR as large as the crop in one dimension, and a rectangle
+    root = _write_pairs(tmp_path, [(16, 16, 32, 32), (40, 16, 80, 32)])
+    dataset = PairedImageDataset(_pair_opt(root))
+    assert len(dataset) == 2
+    for i in range(2):
+        item = dataset[i]
+        assert "lq" in item and item["lq"].shape == (3, 16, 16)
+
+
+def test_wrong_scale_pair_fails_at_build(tmp_path: Path) -> None:
+    root = _write_pairs(tmp_path, [(16, 16, 32, 32), (16, 16, 34, 32)])
+    with pytest.raises(ValueError) as info:
+        PairedImageDataset(_pair_opt(root))
+    message = str(info.value)
+    assert "1 of 2 training pairs" in message
+    assert "HR 34x32 is not 2x LR 16x16" in message
+    assert str(root / "hr" / "0001.png") in message
+    assert "0000.png" not in message
+
+
+def test_small_lr_fails_at_build(tmp_path: Path) -> None:
+    root = _write_pairs(tmp_path, [(16, 15, 32, 30)])
+    with pytest.raises(ValueError, match=r"LR 16x15 is smaller than the 16x16 LR crop"):
+        PairedImageDataset(_pair_opt(root))
+
+
+def test_unreadable_image_fails_at_build(tmp_path: Path) -> None:
+    root = _write_pairs(tmp_path, [(16, 16, 32, 32)])
+    (root / "hr" / "0000.png").write_bytes(b"not an image")
+    with pytest.raises(ValueError, match="can't read the image size"):
+        PairedImageDataset(_pair_opt(root))
+
+
+def test_size_error_lists_the_first_pairs(tmp_path: Path) -> None:
+    root = _write_pairs(tmp_path, [(16, 16, 30, 30)] * 8)
+    with pytest.raises(ValueError) as info:
+        PairedImageDataset(_pair_opt(root))
+    message = str(info.value)
+    assert "8 of 8 training pairs" in message
+    assert message.count("is not 2x") == 5
+    assert "and 3 more" in message
+
+
+def test_validation_pairs_are_not_size_checked(tmp_path: Path) -> None:
+    # validation crops HR to scale x LR, so a slightly larger HR works there
+    root = _write_pairs(tmp_path, [(8, 8, 18, 17)])
+    item = PairedImageDataset(_pair_opt(root, phase="val"))[0]
+    assert "gt" in item and item["gt"].shape == (3, 16, 16)
+
+
+def test_sample_dataset_passes_size_check() -> None:
+    opt = DatasetOptions(
+        name="Sample",
+        type="PairedImageDataset",
+        dataroot_gt=[str(SAMPLE / "hr"), str(SAMPLE / "hr2")],
+        dataroot_lq=[str(SAMPLE / "lr"), str(SAMPLE / "lr2")],
+        scale=4,
+        lq_size=128,
+        use_hflip=True,
+        use_rot=True,
+        phase="train",
+    )
+    derive_train_patch_size(opt, 4, high_order_degradation=False)
+    assert len(PairedImageDataset(opt)) == 6
+    opt = msgspec.structs.replace(opt, lq_size=129, gt_size=None)
+    derive_train_patch_size(opt, 4, high_order_degradation=False)
+    with pytest.raises(ValueError, match="6 of 6 training pairs"):
+        PairedImageDataset(opt)
