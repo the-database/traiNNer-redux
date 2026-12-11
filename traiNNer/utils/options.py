@@ -133,12 +133,11 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
     )
 
     if is_train:
-        # Training only: train.py resumes, retest.py uses --watch/--start-iter.
+        # train.py resumes, retest.py uses --watch/--start-iter.
         parser.add_argument("--auto_resume", action="store_true")
         parser.add_argument("--resume", type=int, default=0)
         parser.add_argument("--watch", action="store_true")
         parser.add_argument("--start-iter", type=int, default=0)
-
         group = parser.add_argument_group("create a new training config")
         group.add_argument(
             "--new",
@@ -166,10 +165,6 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
             help="With --new, use the template with on-the-fly degradations, "
             "which only needs HR images, instead of a paired HR/LR dataset.",
         )
-    else:
-        # test.py and convert_to_onnx.py don't take the training flags, but
-        # parse_options still reads them, so keep their defaults.
-        parser.set_defaults(auto_resume=False, resume=0, watch=False, start_iter=0)
 
     return parser
 
@@ -210,10 +205,11 @@ def parse_options(
     if not opt.manual_seed:
         opt.manual_seed = random.randint(1024, 10000)
 
-    opt.auto_resume = args.auto_resume
+    # The training-only flags exist only when is_train (see build_arg_parser).
+    opt.auto_resume = getattr(args, "auto_resume", False)
     # opt.resume = args.resume
-    opt.watch = args.watch
-    opt.start_iter = args.start_iter
+    opt.watch = getattr(args, "watch", False)
+    opt.start_iter = getattr(args, "start_iter", 0)
     opt.is_train = is_train
 
     if opt.num_gpu == "auto":

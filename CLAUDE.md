@@ -25,8 +25,6 @@ cp options/_templates/onnx/SPAN/SPAN_S.yml options/onnx/SPAN/SPAN_S.yml
 python convert_to_onnx.py -opt options/onnx/SPAN/SPAN_S.yml
 ```
 
-`scripts/README.md` lists every helper script with its status and how to run it.
-
 The checked-in sample dataset in `datasets/` lets shipped configs run without any data prep. Output is written to `experiments/<name>/` (train) or `results/<name>/` (test).
 
 ## Architecture
