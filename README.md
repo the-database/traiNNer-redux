@@ -4,26 +4,8 @@
 ## Overview
 [traiNNer-redux](https://trainner-redux.readthedocs.io/en/latest/index.html) is a deep learning training framework for image super resolution and restoration which allows you to train PyTorch models for upscaling and restoring images and videos. NVIDIA graphics card is recommended, but AMD works on Linux machines with ROCm.
 
-## Quick start
-1. Install Python 3.12, 3.13 or 3.14 and clone this repository. Then, in the traiNNer-redux folder, double click `install.bat` on Windows, or run `chmod +x install.sh && ./install.sh` on Linux. This installs the dependencies into a new `venv` folder. See [getting started](https://trainner-redux.readthedocs.io/en/latest/getting_started.html#initial-setup) for details.
-2. From the traiNNer-redux folder, activate the virtual environment, create a config from the SPAN_S template and start training on the small sample dataset in `datasets/`, which the templates point to. On Windows:
-   ```
-   venv\Scripts\activate
-   python train.py --new span_s --name test_SPAN_S
-   python train.py --auto_resume -opt options\train\SPAN\test_SPAN_S.yml
-   ```
-   On Linux:
-   ```
-   source venv/bin/activate
-   python train.py --new span_s --name test_SPAN_S
-   python train.py --auto_resume -opt options/train/SPAN/test_SPAN_S.yml
-   ```
-   Training needs an NVIDIA GPU, or an AMD GPU with ROCm on Linux, so it doesn't run on macOS. The install scripts install PyTorch for NVIDIA GPUs; on an AMD GPU, replace it with the ROCm build from the [PyTorch install selector](https://pytorch.org/get-started/locally/) before training. Press `ctrl+C` to stop: the current update is saved, and running the same command again resumes from it.
-3. Output goes to `experiments/test_SPAN_S/`: the trained models in `models/`, the state for resuming in `training_states/`, and the training log. TensorBoard logs are in `tb_logger/test_SPAN_S/`, and `tensorboard --logdir tb_logger` shows them.
-4. To train on your own images, create a config with your own `--name` (and `--scale`, `--gan` or `--otf` if needed), then set your dataset paths in it. Run `python train.py --new` to list all architecture variants. See [getting started](https://trainner-redux.readthedocs.io/en/latest/getting_started.html) for the full guide and the [config reference](https://trainner-redux.readthedocs.io/en/latest/config_reference.html) for every option.
-
 ## Usage Instructions
-Please see the [getting started](https://trainner-redux.readthedocs.io/en/latest/getting_started.html) page for instructions on how to use traiNNer-redux.
+Please see the [getting started](https://trainner-redux.readthedocs.io/en/latest/getting_started.html) page for instructions on how to use traiNNer-redux, starting with its [quick test run](https://trainner-redux.readthedocs.io/en/latest/getting_started.html#do-a-quick-test-run).
 
 ## Contributing
 Please see the [contributing](https://trainner-redux.readthedocs.io/en/latest/contributing.html) page for more info on how to contribute.

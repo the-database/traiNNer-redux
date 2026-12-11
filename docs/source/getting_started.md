@@ -9,14 +9,25 @@
       ```
    - To use a GUI for git, follow the instructions for that git client. For [GitHub Desktop](https://desktop.github.com/), for example, click on the green Code button near the top of this page, click Open with GitHub Desktop and follow the instructions.
 3. For Windows users, double click `install.bat`, and for Linux users, from the terminal in the traiNNer-redux folder run `chmod +x install.sh && ./install.sh` to install all Python dependencies to a new virtual environment. The `install.sh` script is tested on Ubuntu and may need adjustments to work on other Linux distros.
+4. The install scripts install the CUDA build of PyTorch, for NVIDIA GPUs. On an AMD GPU (Linux only), replace it with the ROCm build from the [PyTorch install selector](https://pytorch.org/get-started/locally/) before training.
 
 ### Training a Model
 
 #### Do a quick test run
-The repository comes with config templates that are ready to use out of the box, as well as a tiny dataset for testing purposes only. To confirm that your PC can run the training software successfully, run the following commands from the `traiNNer-redux` folder. The first command creates a config file from the SPAN_S template, and the second starts training with it:
+The repository comes with config templates that are ready to use out of the box, as well as a tiny dataset for testing purposes only. To confirm that your PC can run the training software successfully, run the following commands from the `traiNNer-redux` folder. The first command creates a config file from the SPAN_S template, and the second starts training with it.
+
+On Windows:
 
 ```
 venv\Scripts\activate
+python train.py --new span_s --name test_SPAN_S
+python train.py --auto_resume -opt ./options/train/SPAN/test_SPAN_S.yml
+```
+
+On Linux:
+
+```
+source venv/bin/activate
 python train.py --new span_s --name test_SPAN_S
 python train.py --auto_resume -opt ./options/train/SPAN/test_SPAN_S.yml
 ```
