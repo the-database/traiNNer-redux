@@ -1,20 +1,22 @@
 import csv
-import os
 import sys
 import time
 from collections.abc import Callable
 from io import TextIOWrapper
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 from torch import Tensor, memory_format, nn
 
-sys.path.append(
-    os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), r"..\.."))
-)
+# Make traiNNer importable when this file is run directly from any folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from traiNNer.archs import ARCH_REGISTRY, SPANDREL_REGISTRY
 from traiNNer.archs.arch_info import ARCHS_WITHOUT_FP16, OFFICIAL_METRICS
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RESOURCES_DIR = REPO_ROOT / "docs" / "source" / "resources"
 
 ALL_REGISTRIES = list(ARCH_REGISTRY)
 EXCLUDE_BENCHMARK_ARCHS = {
@@ -336,7 +338,7 @@ if __name__ == "__main__":
         "ssim_df2k",
     ]
 
-    with open("docs/source/benchmarks.md", "w") as f:
+    with open(REPO_ROOT / "docs" / "source" / "benchmarks.md", "w") as f:
         f.write("""# PyTorch Inference Benchmarks by Architecture (AMP & channels last)
 
 All benchmarks were generated using [benchmark_archs.py](https://github.com/the-database/traiNNer-redux/blob/master/scripts/benchmarking/benchmark_archs.py). The benchmarks were done on a Windows 11 PC with RTX 4090 + i9-13000K.
@@ -349,7 +351,7 @@ PSNR and SSIM scores are a rough measure of quality, higher is better. These sco
         for use_amp in [True]:
             for scale in ALL_SCALES:
                 with open(
-                    f"docs/source/resources/benchmark{scale}x.csv", "w", newline=""
+                    RESOURCES_DIR / f"benchmark{scale}x.csv", "w", newline=""
                 ) as csvfile:
                     csvwriter = csv.writer(csvfile)
                     csvwriter.writerow(csv_header_row)

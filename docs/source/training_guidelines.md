@@ -181,7 +181,7 @@ When training a perceptual model, a pretrain model should always be used for the
 
 1. Train a perceptual model with degradations:
    - Download an official pretrain for the architecture you want to train, and move it to `experiments/pretrained_models`
-   - Open the `*_gan.yml` template and set the `pretrain_network_g` path to the pretrain you downloaded
+   - Create a config from the GAN template with `python train.py --new <variant> --gan --name <name>` (see [Getting Started](getting_started.md)), open the created config in `options/train/<ARCH>/` and set the `pretrain_network_g` path to the pretrain you downloaded
 
 ## Training a Perceptual Model from Scratch
 
@@ -200,14 +200,14 @@ While using an existing pretrain is recommended when training a perceptual model
    - This model is your 2x fidelity pretrain
 2. Train 4x bicubic:
    - Use the 2x pretrain from the previous step as a pretrain for this 4x model, with `strict_load_g` set to `False`
-   - The LR images are bicubic downcsales of the HR images
+   - The LR images are bicubic downscales of the HR images
    - Only Charbonnier loss is enabled
    - The same batch and lq crop size (`lq_size`) from the 2x training settings are used for the 4x training settings. The training settings of the official paper models are a safe choice for scheduler milestones and total iterations. The milestones and total iterations are usually cut in half from the previous step.
        - This model is trained until distortion validation metrics (PSNR and SSIM) peak, which is often at least 250,000 iterations, depending on the architecture.
        - The learning rate typically is reduced to 1e-4 when finetuning.
    - This model is your 4x fidelity pretrain
 
-3. Train 4x with degadations
+3. Train 4x with degradations
    - Use the 4x pretrain from the previous step as a pretrain for this 4x model, with `strict_load_g` set to `True`
    - The LR images are degraded with the types of degradations you want the model to handle, such as JPEG or h264
    - All of the typical losses are enabled for this step: MSSIM, Perceptual, HSLuv, GAN

@@ -2,6 +2,13 @@
   // Use IntelliSense to learn about possible attributes.
   // Hover to view descriptions of existing attributes.
   // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
+  //
+  // "Create SPAN_S training config" writes options/train/SPAN/debug_SPAN_S.yml
+  // from the SPAN_S template; run it once before "Train SPAN_S". It stops with
+  // an error if that file already exists.
+  // "Test SPAN_S" needs options/test/SPAN/SPAN_S.yml, copied from
+  // options/_templates/test/SPAN/SPAN_S.yml, and a trained model at the path
+  // set in pretrain_network_g.
   "version": "0.2.0",
   "configurations": [
     {
@@ -13,65 +20,32 @@
       "justMyCode": false
     },
     {
-      "name": "Train ESRGAN",
+      "name": "Create SPAN_S training config",
       "type": "debugpy",
       "request": "launch",
-      "program": "train.py",
-      "args": ["-opt", "./options/train/ESRGAN/ESRGAN_finetune.yml"],
+      "program": "${workspaceFolder}/train.py",
+      "cwd": "${workspaceFolder}",
+      "args": ["--new", "span_s", "--name", "debug_SPAN_S"],
       "console": "integratedTerminal",
       "justMyCode": false
     },
     {
-      "name": "Train SPAN",
+      "name": "Train SPAN_S",
       "type": "debugpy",
       "request": "launch",
-      "program": "train.py",
-      "args": ["-opt", "./options/train/SPAN/SPAN.yml"],
+      "program": "${workspaceFolder}/train.py",
+      "cwd": "${workspaceFolder}",
+      "args": ["--auto_resume", "-opt", "./options/train/SPAN/debug_SPAN_S.yml"],
       "console": "integratedTerminal",
       "justMyCode": false
     },
     {
-      "name": "Train RealPLKSR",
+      "name": "Test SPAN_S",
       "type": "debugpy",
       "request": "launch",
-      "program": "train.py",
-      "args": ["-opt", "./options/train/RealPLKSR/RealPLKSR_finetune.yml"],
-      "console": "integratedTerminal",
-      "justMyCode": false
-    },
-    {
-      "name": "Train TSCUNet",
-      "type": "debugpy",
-      "request": "launch",
-      "program": "train.py",
-      "args": ["-opt", "./options/train/TSCUNet/TSCUNet_fromscratch.yml"],
-      "console": "integratedTerminal",
-      "justMyCode": false
-    },
-    {
-      "name": "Train DAT",
-      "type": "debugpy",
-      "request": "launch",
-      "program": "train.py",
-      "args": ["--auto_resume", "-opt", "./options/train/DAT/DAT.yml"],
-      "console": "integratedTerminal",
-      "justMyCode": false
-    },
-    {
-      "name": "Train ESRGAN OTF",
-      "type": "debugpy",
-      "request": "launch",
-      "program": "train.py",
-      "args": ["-opt", "./options/train/ESRGAN/ESRGAN_otf.yml"],
-      "console": "integratedTerminal",
-      "justMyCode": false
-    },
-    {
-      "name": "Test RealPLKSR",
-      "type": "debugpy",
-      "request": "launch",
-      "program": "test.py",
-      "args": ["-opt", "./options/test/RealPLKSR/4x_boorujanaiv11_realplksr_finetune4xmssim_single.yml"],
+      "program": "${workspaceFolder}/test.py",
+      "cwd": "${workspaceFolder}",
+      "args": ["-opt", "./options/test/SPAN/SPAN_S.yml"],
       "console": "integratedTerminal",
       "justMyCode": false
     }

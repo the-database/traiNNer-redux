@@ -278,8 +278,8 @@ def paired_paths_from_lmdb(
     Args:
         folders (tuple[list[str], list[str]]): Two lists of folder paths.
             The first list is for input folders, and the second is for GT folders.
-        keys (tuple[list[str], list[str]]): Two lists of keys identifying folders.
-            The first list corresponds to input folders, and the second to GT folders.
+        keys (tuple[str, str]): The input key and the GT key, such as
+            ``("lq", "gt")``. They name the path entries in the returned dicts.
             Note that these keys are different from LMDB keys.
 
     Returns:
@@ -293,9 +293,7 @@ def paired_paths_from_lmdb(
         "The lengths of input_folders and gt_folders must be the same."
     )
 
-    def process_folder_pair(
-        input_folder: str, gt_folder: str, input_key: str, gt_key: str
-    ) -> list[dict[str, str]]:
+    def process_folder_pair(input_folder: str, gt_folder: str) -> list[dict[str, str]]:
         if not (input_folder.endswith(".lmdb") and gt_folder.endswith(".lmdb")):
             raise ValueError(
                 f"{input_key} folder and {gt_key} folder should both be in LMDB formats. "
@@ -320,13 +318,7 @@ def paired_paths_from_lmdb(
         ]
 
     with ThreadPoolExecutor() as executor:
-        future_paths = executor.map(
-            process_folder_pair,
-            input_folders,
-            gt_folders,
-            input_key,
-            gt_key,
-        )
+        future_paths = executor.map(process_folder_pair, input_folders, gt_folders)
 
         for paths in future_paths:
             paired_paths.extend(paths)
@@ -354,8 +346,8 @@ def paired_paths_from_meta_info_file(
     Args:
         folders (tuple[list[str], list[str]]): Two lists of folder paths.
             The first list is for input folders, and the second is for GT folders.
-        keys (tuple[list[str], list[str]]): Two lists of keys identifying folders.
-            The first list corresponds to input folders, and the second to GT folders.
+        keys (tuple[str, str]): The input key and the GT key, such as
+            ``("lq", "gt")``. They name the path entries in the returned dicts.
         meta_info_file (str): Path to the meta information file.
         filename_tmpl (str): Template for each filename. Note that the
             template excludes the file extension. Usually the filename_tmpl is
@@ -375,9 +367,7 @@ def paired_paths_from_meta_info_file(
     with open(meta_info_file) as fin:
         gt_names = [line.strip().split(" ")[0] for line in fin]
 
-    def process_paths(
-        input_folder: str, gt_folder: str, input_key: str, gt_key: str
-    ) -> list[dict[str, str]]:
+    def process_paths(input_folder: str, gt_folder: str) -> list[dict[str, str]]:
         paths = []
         for gt_name in gt_names:
             basename, ext = osp.splitext(osp.basename(gt_name))
@@ -388,9 +378,7 @@ def paired_paths_from_meta_info_file(
         return paths
 
     with ThreadPoolExecutor() as executor:
-        results = executor.map(
-            process_paths, input_folders, gt_folders, input_key, gt_key
-        )
+        results = executor.map(process_paths, input_folders, gt_folders)
 
     for res in results:
         paired_paths.extend(res)
@@ -408,8 +396,8 @@ def paired_paths_from_folder(
     Args:
         folders (tuple[list[str], list[str]]): Two lists of folder paths.
             The first list is for input folders, and the second is for GT folders.
-        keys (tuple[list[str], list[str]]): Two lists of keys identifying folders.
-            The first list corresponds to input folders, and the second to GT folders.
+        keys (tuple[str, str]): The input key and the GT key, such as
+            ``("lq", "gt")``. They name the path entries in the returned dicts.
         filename_tmpl (str): Template for each filename. Note that the template
             excludes the file extension. Usually, the filename_tmpl is for files
             in the input folders.
