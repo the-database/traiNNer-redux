@@ -3,6 +3,7 @@ import hashlib
 import os
 import posixpath
 import random
+from typing import cast
 
 import numpy as np
 import torch
@@ -501,6 +502,49 @@ class PairedVideoDataset(BaseDataset):
             "lq_path": hr_paths[0],
         }
 
+    def _getitem_index_dvd(self, idx: int) -> DataFeed:
+        """One clip for single-frame and sliding-window archs: a short stream
+        around the indexed frame, so it carries real GOP context (it can be
+        an I, P or B frame, after up to a GOP of predicted frames)."""
+        scene_key, i = self.index_mapping[idx]
+        n_scene = len(self.frames[scene_key])
+        n_lr = self.clip_size + self.temporal_window - 1
+        if n_scene < n_lr:
+            raise ValueError(
+                f"Scene {scene_key} has {n_scene} frames; clip_size + "
+                f"temporal_window - 1 = {n_lr} are needed."
+            )
+        first = min(max(i - n_lr // 2, 0), n_scene - n_lr)
+        aug = random.getrandbits(63)
+        # encode from a random earlier frame: the window lands anywhere in a GOP
+        seg = max(0, first - random.Random(f"dvd-lead|{aug}").randint(0, 30))
+        spec = StreamSpec(
+            slot_id=0,
+            steps=tuple((scene_key, first + k) for k in range(n_lr)),
+            aug_seeds=(aug,) * n_lr,
+            reset_steps=(True,) + (False,) * (n_lr - 1),
+            cut_steps=(False,) * n_lr,
+            skip_steps=(False,) * n_lr,
+            seg_starts=(seg,) * n_lr,
+        )
+        s = self._getitem_stream_dvd(spec)
+        lq, gt = s.get("lq"), s.get("gt")
+        assert lq is not None and gt is not None
+        half_clip = self.clip_size // 2
+        gt = gt[half_clip : half_clip + self.temporal_window]
+        hr_path = self._hr_path(
+            scene_key, first + half_clip + self.temporal_window // 2
+        )
+        feed = {
+            # a 1-frame clip is a plain image pair, as single-frame archs take it
+            "lq": lq[0] if n_lr == 1 else lq,
+            "gt": gt[0] if self.temporal_window == 1 else gt,
+            "scene_key": scene_key,
+            "gt_path": hr_path,
+            "lq_path": hr_path,
+        }
+        return cast(DataFeed, feed)
+
     def _getitem_stream(self, spec: StreamSpec) -> DataFeed:
         """Load a T-frame stateful TBPTT window with deterministic per-stream crop/aug."""
         scale = self.opt.scale
@@ -626,10 +670,7 @@ class PairedVideoDataset(BaseDataset):
                 return self._getitem_stream_dvd(idx)
             return self._getitem_stream(idx)
         if self.otf_dvd:
-            raise TypeError(
-                "recurrent_lq_degradation: dvd streams windows through the "
-                "stateful sampler (network_g type recurrent_wrapper)."
-            )
+            return self._getitem_index_dvd(idx)
         scale = self.opt.scale
         assert scale is not None
         assert self.clip_size > 0

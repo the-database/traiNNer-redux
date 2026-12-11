@@ -122,9 +122,26 @@ def test_moving_scene_never_skips(hr_root: Path) -> None:
         assert not ds[b[0]]["skip_mask"].any()
 
 
-def test_requires_train_phase_and_rejects_index_access(hr_root: Path) -> None:
+def test_requires_train_phase(hr_root: Path) -> None:
     with pytest.raises(ValueError):
         PairedVideoDataset(_opt(hr_root, phase="val"))
-    ds = PairedVideoDataset(_opt(hr_root))
-    with pytest.raises(TypeError):
-        ds[0]
+
+
+def test_index_access_single_frame_pairs(hr_root: Path) -> None:
+    ds = PairedVideoDataset(_opt(hr_root, temporal_window=1))
+    assert len(ds) == 60
+    for idx in (0, 17, 29, 45):
+        s = ds[idx]
+        # plain image pairs, as single-frame archs take them
+        assert s["lq"].shape == (3, 32, 32) and s["gt"].shape == (3, 64, 64)
+        down = torch.nn.functional.avg_pool2d(s["gt"][None], 2)[0]
+        err = (s["lq"] - down).abs().mean().item()
+        assert 0.0 < err < 0.08
+        shifted = (s["lq"][:, :, 2:] - down[:, :, :-2]).abs().mean().item()
+        assert err < shifted
+
+
+def test_index_access_windows(hr_root: Path) -> None:
+    ds = PairedVideoDataset(_opt(hr_root, clip_size=3, temporal_window=2))
+    s = ds[29]  # last frame of a scene: the window is moved inside it
+    assert s["lq"].shape == (4, 3, 32, 32) and s["gt"].shape == (2, 3, 64, 64)
