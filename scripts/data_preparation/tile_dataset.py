@@ -277,6 +277,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         if "{}" not in args.filename_tmpl:
             parser.error(f"--filename-tmpl {args.filename_tmpl!r} needs a {{}}")
+        if args.output.resolve() == args.lr_output.resolve():
+            parser.error(
+                "--output and --lr-output must be different folders: HR and LR "
+                "tiles have the same names, so the LR tiles would replace the HR ones"
+            )
     elif args.lr_output is not None or args.scale is not None:
         parser.error("--lr-output and --scale are for paired datasets, with --lr")
     inputs = [args.input] + ([args.lr] if is_paired else [])

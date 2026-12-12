@@ -139,6 +139,25 @@ def test_paired_tiles_line_up_with_filename_tmpl(
         np.testing.assert_array_equal(lr_tile, lr[ly : ly + 4, lx : lx + 4])
 
 
+def test_paired_outputs_must_differ(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_image(tmp_path / "hr" / "0001.png", 32, 32)
+    write_image(tmp_path / "lr" / "0001.png", 8, 8)
+    with pytest.raises(SystemExit):
+        run(
+            capsys,
+            "--input", tmp_path / "hr",
+            "--output", tmp_path / "tiles",
+            "--lr", tmp_path / "lr",
+            "--lr-output", tmp_path / "tiles" / ".." / "tiles",
+            "--scale", 4,
+            "--size", 16,
+        )  # fmt: skip
+    assert "must be different folders" in capsys.readouterr().err
+    assert not (tmp_path / "tiles").exists()
+
+
 def test_small_images_are_skipped_and_listed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
