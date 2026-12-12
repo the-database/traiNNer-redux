@@ -173,7 +173,7 @@ def make_lmdb_from_files(
         "img_path_list and keys should have the same length, "
         f"but got {len(img_path_list)} and {len(keys)}"
     )
-    if not lmdb_path.endswith(".lmdb"):
+    if not lmdb_path.lower().endswith(".lmdb"):
         raise ValueError("lmdb_path must end with '.lmdb'.")
     if osp.exists(lmdb_path):
         raise FileExistsError(f"{lmdb_path} already exists.")
@@ -194,12 +194,14 @@ def make_lmdb_from_files(
 
     print(f"Create lmdb for {data_path}, save to {lmdb_path}...")
     print(f"Total images: {len(paths)}")
-    env = lmdb.open(lmdb_path, map_size=map_size)
+    env = None
     try:
+        env = lmdb.open(lmdb_path, map_size=map_size)
         _write_files(env, lmdb_path, paths, img_path_list, keys, batch)
     except BaseException:
         # a partial LMDB would block the next run with "already exists"
-        env.close()
+        if env is not None:
+            env.close()
         shutil.rmtree(lmdb_path, ignore_errors=True)
         raise
     env.close()

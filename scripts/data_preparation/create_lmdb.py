@@ -229,7 +229,7 @@ if __name__ == "__main__":
             parser.error("use --input and --output together, without --dataset")
         if not osp.isdir(args.input):
             parser.error(f"{args.input} is not a folder")
-        if not args.output.rstrip("/\\").endswith(".lmdb"):
+        if not args.output.rstrip("/\\").lower().endswith(".lmdb"):
             parser.error("--output must end with .lmdb")
         img_path_list, keys = prepare_keys_folder(args.input)
         make_lmdb_from_files(args.input, args.output.rstrip("/\\"), img_path_list, keys)

@@ -360,3 +360,19 @@ def test_lmdb_folder_with_a_trailing_separator(
     item = dataset[0]
     assert "lq" in item
     assert torch.equal(item["lq"], _disk_tensor(TRAIN / "lr" / "0001.png"))
+
+
+def test_create_lmdb_cleans_up_when_lmdb_open_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traiNNer.utils import lmdb_util
+
+    def failing_open(path: str, **kwargs: object) -> None:
+        os.makedirs(path)
+        raise lmdb_util.lmdb.Error("disk full")
+
+    monkeypatch.setattr(lmdb_util.lmdb, "open", failing_open)
+    out = tmp_path / "full.lmdb"
+    with pytest.raises(lmdb_util.lmdb.Error):
+        _make_lmdb(TRAIN / "lr", out)
+    assert not out.exists()
