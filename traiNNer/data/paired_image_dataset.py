@@ -23,7 +23,7 @@ from traiNNer.data.transforms import (
     paired_random_crop_vips,
     patch_wh,
 )
-from traiNNer.utils import get_root_logger, img2tensor
+from traiNNer.utils import get_root_logger
 from traiNNer.utils.img_util import (
     img2rgb,
     normalize_,
@@ -334,8 +334,8 @@ class PairedImageDataset(BaseDataset):
             img_gt = img_gt[0 : img_lq.shape[0] * scale, 0 : img_lq.shape[1] * scale, :]
 
         # BGR to RGB, HWC to CHW, numpy to tensor
-        img_gt_tensor = img2tensor(img_gt, float32=True, from_bgr=False)
-        img_lq_tensor = img2tensor(img_lq, float32=True, from_bgr=False)
+        img_gt_tensor = self.to_tensor(img_gt)
+        img_lq_tensor = self.to_tensor(img_lq)
 
         # normalize
         if self.mean is not None and self.std is not None:

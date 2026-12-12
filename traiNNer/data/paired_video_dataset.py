@@ -14,7 +14,7 @@ from traiNNer.data.transforms import (
     patch_wh,
     single_crop_vips,
 )
-from traiNNer.utils.img_util import img2rgb, img2tensor, vipsimfrompath
+from traiNNer.utils.img_util import img2rgb, same_dtype, vipsimfrompath
 from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
@@ -291,13 +291,7 @@ class PairedVideoDataset(BaseDataset):
                         force_vflip=force_vflip,
                         force_rot90=force_rot90,
                     )
-                    hr_clip.append(
-                        img2tensor(
-                            img_gt,
-                            from_bgr=False,
-                            float32=True,
-                        )
-                    )
+                    hr_clip.append(self.to_tensor(img_gt))
                 else:
                     assert force_hflip is not None
                     assert force_vflip is not None
@@ -318,27 +312,20 @@ class PairedVideoDataset(BaseDataset):
                 if has_hr:
                     vips_img_gt = vipsimfrompath(hr_paths[hr_offset])
                     img_gt = img2rgb(vips_img_gt.numpy())
-                    hr_clip.append(
-                        img2tensor(
-                            img_gt,
-                            from_bgr=False,
-                            float32=True,
-                        )
-                    )
+                    hr_clip.append(self.to_tensor(img_gt))
 
-            img_lq = img2tensor(
-                img_lq,
-                from_bgr=False,
-                float32=True,
-            )
-            lr_clip.append(img_lq)
+            lr_clip.append(self.to_tensor(img_lq))
 
-        gt_tensor = hr_clip[0] if self.temporal_window == 1 else torch.stack(hr_clip)
+        gt_tensor = (
+            hr_clip[0]
+            if self.temporal_window == 1
+            else torch.stack(same_dtype(hr_clip))
+        )
         center_hr_idx = self.temporal_window // 2
         center_lr_idx = half_clip + center_hr_idx
 
         return {
-            "lq": torch.stack(lr_clip),
+            "lq": torch.stack(same_dtype(lr_clip)),
             "gt": gt_tensor,
             "gt_path": hr_paths[center_hr_idx],
             "lq_path": lr_paths[center_lr_idx],

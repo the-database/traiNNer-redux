@@ -36,6 +36,8 @@ The checked-in sample dataset in `datasets/` lets shipped configs run without an
 
 **Config.** YAML is decoded into strict msgspec Structs (`traiNNer/utils/redux_options.py`, `forbid_unknown_fields`), so every new YAML key needs a Struct field. Derived values are filled in by `traiNNer/utils/options.py`. The parsed config is a global singleton (`traiNNer/utils/config.py`). Loading a config from `options/_templates/` is rejected. User configs live in `options/{train,test,onnx}/<ARCH>/`, which are gitignored; `--new` on `train.py`, `test.py` and `convert_to_onnx.py` creates them from a template (`create_config` in `options.py`).
 
+**Training batches are uint8.** `build_dataloader` sets `keep_uint8` on the training dataset, so `BaseDataset.to_tensor` returns 8-bit images as uint8 there (float32 everywhere else) and the model's `feed_data` makes them float32 on the GPU through `batch_to_device`. Call `to_tensor` last in a dataset's `__getitem__`, and move batch tensors with `batch_to_device`.
+
 **Model class.** `build_model` chooses it from config flags, not from a `type` key: `high_order_degradation` → `RealESRGANModel`/`RealESRGANPairedModel`, `network_ae` alone → `AEModel`, otherwise `SRModel`.
 
 **`traiNNer/archs/arch_info.py`** catalogs every arch: variants, scales, official training settings, and capability sets (`ARCHS_WITHOUT_FP16`, `ARCHS_WITHOUT_CHANNELS_LAST`, `REQUIRE_32_HW`/`REQUIRE_64_HW`, `TEMPORAL_ARCHS`). The options generator, tests and ONNX export all read it, so add an entry for each new arch. New archs are picked up by `tests/test_archs/test_archs.py` automatically; list exclusions and unsupported scales in that file.

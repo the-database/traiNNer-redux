@@ -1,10 +1,8 @@
 from os import path as osp
 
-from torch import Tensor
-
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb, read_meta_info
-from traiNNer.utils import img2tensor, rgb2ycbcr
+from traiNNer.utils import rgb2ycbcr
 from traiNNer.utils.img_util import img2rgb, normalize_, vipsimread
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
@@ -65,12 +63,7 @@ class SingleImageDataset(BaseDataset):
             img_lq = rgb2ycbcr(img_lq, y_only=True)[..., None]
 
         # BGR to RGB, HWC to CHW, numpy to tensor
-        img_lq = img2tensor(
-            img_lq,
-            from_bgr=False,
-            float32=True,
-        )
-        assert isinstance(img_lq, Tensor)
+        img_lq = self.to_tensor(img_lq)
         # normalize
         if self.mean is not None and self.std is not None:
             normalize_(img_lq, self.mean, self.std)

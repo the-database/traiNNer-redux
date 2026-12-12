@@ -121,6 +121,36 @@ def tensor2float32(tensor: Tensor) -> Tensor:
     return tensor
 
 
+def same_dtype(tensors: Sequence[Tensor]) -> list[Tensor]:
+    """``tensors`` with any uint8 ones made float32 by tensor2float32 when their
+    dtypes differ, so a stack of 8-bit and 16-bit images keeps every value in [0, 1]
+    instead of promoting the 8-bit ones to 0-255 floats."""
+    if len({t.dtype for t in tensors}) <= 1:
+        return list(tensors)
+    return [tensor2float32(t) if t.dtype == torch.uint8 else t for t in tensors]
+
+
+def batch_to_device(
+    tensor: Tensor,
+    device: torch.device,
+    memory_format: torch.memory_format = torch.preserve_format,
+) -> Tensor:
+    """Move a batch tensor to ``device`` without blocking, in ``memory_format`` when
+    it is 4-D. A uint8 image batch from the training loader becomes float32 in
+    [0, 1] there, with the same values tensor2float32 gives on the CPU."""
+    tensor = tensor.to(
+        device,
+        memory_format=memory_format if tensor.ndim == 4 else torch.preserve_format,
+        non_blocking=True,
+    )
+    if tensor.dtype == torch.uint8:
+        # A float32 tensor divisor, not the number: CUDA multiplies by the
+        # reciprocal of a Python scalar, which is 1 ulp off the CPU's division for
+        # half the values. Dividing the uint8 tensor directly gives float32.
+        tensor = tensor / torch.full((), 255.0, device=tensor.device)
+    return tensor
+
+
 def img2float32(image: np.ndarray) -> np.ndarray:
     """
     Convert a NumPy image to float32 and adjust the range correctly.

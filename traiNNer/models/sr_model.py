@@ -55,6 +55,7 @@ from traiNNer.utils.color_util import pixelformat2rgb_pt, rgb2pixelformat_pt
 from traiNNer.utils.cuda_graph import AutoTrial, CudaGraphStep, supports_cuda_graph
 from traiNNer.utils.eco import compute_alpha, eco_synthesize
 from traiNNer.utils.grad_sync import GradSync
+from traiNNer.utils.img_util import batch_to_device
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import loss_type_to_label
 from traiNNer.utils.redux_options import ReduxOptions
@@ -965,11 +966,7 @@ class SRModel(BaseModel):
                 "either supply LQ images or set `lq_resize_mode` on a GT-only dataset "
                 "such as `SingleGtDataset`."
             )
-            gt = data["gt"].to(
-                self.device,
-                memory_format=self.memory_format,
-                non_blocking=True,
-            )
+            gt = batch_to_device(data["gt"], self.device, self.memory_format)
             h, w = gt.shape[-2:]
             assert h % self.opt.scale == 0 and w % self.opt.scale == 0, (
                 f"gt size ({h}x{w}) must be divisible by scale ({self.opt.scale})"
@@ -983,14 +980,7 @@ class SRModel(BaseModel):
                 mode=mode,
             ).to(memory_format=self.memory_format)
         else:
-            lq_raw = data["lq"]
-            self.lq = lq_raw.to(
-                self.device,
-                memory_format=self.memory_format
-                if lq_raw.ndim == 4
-                else torch.preserve_format,
-                non_blocking=True,
-            )
+            self.lq = batch_to_device(data["lq"], self.device, self.memory_format)
             if self.net_g_teacher is not None and not self._eco_enabled:
                 with torch.inference_mode():
                     teacher_out = self.net_g_teacher(self.lq)
@@ -1000,14 +990,7 @@ class SRModel(BaseModel):
                 # update overwrites.
                 self.gt = teacher_out.clone(memory_format=self.memory_format)
             elif "gt" in data:
-                gt_raw = data["gt"]
-                self.gt = gt_raw.to(
-                    self.device,
-                    memory_format=self.memory_format
-                    if gt_raw.ndim == 4
-                    else torch.preserve_format,
-                    non_blocking=True,
-                )
+                self.gt = batch_to_device(data["gt"], self.device, self.memory_format)
 
         # moa
         if self.is_train and self.batch_augment and self.gt is not None:
@@ -1970,10 +1953,9 @@ class SRModel(BaseModel):
 
     def get_current_visuals(self) -> dict[str, Tensor]:
         assert self.output is not None
-        assert self.lq is not None
 
+        # No lq: nothing reads it, and validation saves the source file as _lr.png.
         out_dict = OrderedDict()
-        out_dict["lq"] = self.lq.detach().cpu()
         out_dict["result"] = self.output.detach().cpu()
 
         if self.gt is not None:

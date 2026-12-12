@@ -3,10 +3,12 @@ from abc import abstractmethod
 from os import path as osp
 from typing import Any
 
+import numpy as np
+from torch import Tensor
 from torch.utils import data
 
 from traiNNer.utils.file_client import FileClient
-from traiNNer.utils.img_util import vipsimread
+from traiNNer.utils.img_util import img2tensor, vipsimread
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
@@ -19,6 +21,31 @@ class BaseDataset(data.Dataset):
         self.opt = opt
         self.file_client: FileClient | None = None
         self.io_backend_opt: dict[str, Any] = dict(opt.io_backend)
+        # Set by build_dataloader for the training loader; see keep_uint8.
+        self.uint8_images = False
+
+    def keep_uint8(self) -> None:
+        """Return 8-bit images as uint8 tensors, which the model makes float on the
+        GPU (batch_to_device). The workers then hand the trainer a quarter of the
+        bytes. Off by default, so a dataset built directly still returns float32."""
+        self.uint8_images = True
+
+    def to_tensor(self, img: np.ndarray) -> Tensor:
+        """An RGB HWC image as a CHW tensor: float32 in [0, 1], or uint8 when
+        keep_uint8 is on, the image is 8-bit and no mean/std normalization is set.
+
+        Make it the last step on the image (mean/std normalization, which keeps
+        float32, is the only exception): in the training loader the result can
+        be uint8 in 0-255, so float math after it would differ in training only.
+        Do such work on the numpy image before, or on the GPU after
+        batch_to_device."""
+        keep = (
+            self.uint8_images
+            and img.dtype == np.uint8
+            and self.opt.mean is None
+            and self.opt.std is None
+        )
+        return img2tensor(img, float32=not keep, from_bgr=False)
 
     def get_file_client(self) -> FileClient:
         """The io_backend's file client, opened on first use in each worker."""
