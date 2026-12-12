@@ -350,7 +350,11 @@
   If set, synthesize LQ from GT on the GPU each batch using this resize mode. Intended for GT-only datasets such as `SingleGtDataset`. Skips all other degradations, so it runs faster and is simpler to configure than the full on-the-fly (`high_order_degradation`) pipeline when you only need a plain downsample.
 
   Options: bilinear, bicubic, nearest-exact, lanczos, area
+### meta_info
 
+  Path to a text file listing the images to use instead of every image in the dataroot folders. Each line is an image path relative to each folder (`dataroot_gt` for paired datasets, whose LQ names follow `filename_tmpl`), optionally followed by ` (h,w,c)` and a compression level as in the `meta_info.txt` that `create_lmdb.py` writes. Blank lines are skipped.
+
+  Type: str
 ### manifest
 
   Path to a manifest file listing the training pairs of `PairedImageDataset`, used instead of `dataroot_gt` and `dataroot_lq`. Each line is `count<TAB>lq_path<TAB>gt_path`, with an optional fourth `group` column; the pair is used `count` times per epoch, so the counts set each category's share without a folder of symlinks. Relative paths are resolved against the manifest's folder, and lines starting with `#` are skipped. Training only, with the default `disk` io_backend. `scripts/data_preparation/symlinks_to_manifest.py` converts an existing symlink dataset.

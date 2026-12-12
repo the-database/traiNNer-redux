@@ -7,6 +7,7 @@ from os import path as osp
 from pathlib import Path
 from types import ModuleType
 
+import cv2
 import numpy as np
 import pytest
 import torch
@@ -376,3 +377,52 @@ def test_create_lmdb_cleans_up_when_lmdb_open_fails(
     with pytest.raises(lmdb_util.lmdb.Error):
         _make_lmdb(TRAIN / "lr", out)
     assert not out.exists()
+
+
+def test_lmdb_training_pairs_get_the_size_check(tmp_path: Path) -> None:
+    rng = np.random.default_rng(0)
+    for side, size in (("hr", 256), ("lr", 60)):
+        folder = tmp_path / side
+        folder.mkdir()
+        ok, data = cv2.imencode(
+            ".png", rng.integers(0, 256, size=(size, size, 3), dtype=np.uint8)
+        )
+        assert ok
+        (folder / "a.png").write_bytes(data.tobytes())
+    opt = DatasetOptions(
+        name="LmdbSizes",
+        type="PairedImageDataset",
+        dataroot_gt=[_make_lmdb(tmp_path / "hr", tmp_path / "hr.lmdb")],
+        dataroot_lq=[_make_lmdb(tmp_path / "lr", tmp_path / "lr.lmdb")],
+        io_backend={"type": "lmdb"},
+        scale=4,
+        gt_size=128,
+        phase="train",
+    )
+    with pytest.raises(ValueError, match="HR 256x256 is not 4x LR 60x60"):
+        PairedImageDataset(opt)
+    opt.check_image_sizes = False
+    assert len(PairedImageDataset(opt)) == 1
+
+
+def test_lmdb_without_stored_sizes_still_builds(tmp_path: Path) -> None:
+    hr = _make_lmdb(TRAIN / "hr", tmp_path / "hr.lmdb")
+    lr = _make_lmdb(TRAIN / "lr", tmp_path / "lr.lmdb")
+    # an older meta_info.txt with bare names
+    for folder in (hr, lr):
+        meta = Path(folder) / "meta_info.txt"
+        names = [line.split(" (")[0] for line in meta.read_text("utf-8").splitlines()]
+        meta.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
+    dataset = PairedImageDataset(
+        DatasetOptions(
+            name="LmdbBare",
+            type="PairedImageDataset",
+            dataroot_gt=[hr],
+            dataroot_lq=[lr],
+            io_backend={"type": "lmdb"},
+            scale=4,
+            gt_size=128,
+            phase="train",
+        )
+    )
+    assert len(dataset) == 5

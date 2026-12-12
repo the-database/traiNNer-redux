@@ -42,7 +42,8 @@ class RealESRGANPairedDataset(BaseDataset):
         return paired | otf  # type: ignore
 
     def __len__(self) -> int:
-        return len(self.otf_dataset)
+        # The paired side drops GT images without an LQ, so it can be shorter.
+        return min(len(self.otf_dataset), len(self.paired_dataset))
 
     @property
     def label(self) -> str:

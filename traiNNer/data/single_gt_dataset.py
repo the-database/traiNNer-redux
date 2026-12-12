@@ -3,7 +3,7 @@ import os
 import pyvips
 
 from traiNNer.data.base_dataset import BaseDataset
-from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb
+from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb, read_meta_info
 from traiNNer.data.transforms import augment_np, single_random_crop_vips
 from traiNNer.utils import img2tensor
 from traiNNer.utils.img_util import img2rgb, vipsimread
@@ -47,11 +47,12 @@ class SingleGtDataset(BaseDataset):
             self.paths = paths_from_lmdb(self.gt_folders)
 
         elif self.opt.meta_info is not None:
-            self.paths = []
-            for folder in self.gt_folders:
-                with open(self.opt.meta_info) as fin:
-                    paths = [line.strip().split(" ")[0] for line in fin]
-                    self.paths.extend([os.path.join(folder, v) for v in paths])
+            names = read_meta_info(self.opt.meta_info)
+            self.paths = [
+                os.path.join(folder, name)
+                for folder in self.gt_folders
+                for name in names
+            ]
         else:
             self.paths = []
             for folder in self.gt_folders:

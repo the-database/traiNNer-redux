@@ -31,7 +31,12 @@ _VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".v")
 def _list_video_files(root: str, is_zip: bool) -> list[str]:
     if is_zip:
         return list_zip_members(root, suffix=_VIDEO_IMAGE_EXTS)
-    return sorted(f for f in os.listdir(root) if f.lower().endswith(_VIDEO_IMAGE_EXTS))
+    # dot files such as macOS "._" twins aren't frames
+    return sorted(
+        f
+        for f in os.listdir(root)
+        if f.lower().endswith(_VIDEO_IMAGE_EXTS) and not f.startswith(".")
+    )
 
 
 def _join_video_path(root: str, member: str, is_zip: bool) -> str:

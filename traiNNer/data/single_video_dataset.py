@@ -61,7 +61,8 @@ class SingleVideoDataset(BaseDataset):
                 files = sorted(
                     f
                     for f in os.listdir(lq_path)
-                    if f.lower().endswith(_VIDEO_IMAGE_EXTS)
+                    # dot files such as macOS "._" twins aren't frames
+                    if f.lower().endswith(_VIDEO_IMAGE_EXTS) and not f.startswith(".")
                 )
                 for f in files:
                     show_prefix = os.path.basename(f).split("_")[0]
