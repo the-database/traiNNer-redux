@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import pytest
 import torch
@@ -401,3 +401,27 @@ class TestLosses:
             actual = loss_fn(pred, gt)
         assert actual.dtype == torch.float32
         torch.testing.assert_close(actual, expected)
+
+
+def test_adists_does_not_swallow_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from traiNNer.losses import adists_loss
+
+    loss = ADISTSLoss(1.0)
+    x, y = torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64)
+    # small feature maps fall back to global statistics, large ones still work
+    assert torch.isfinite(loss(x, y))
+    assert torch.isfinite(loss(x[..., :24, :24], y[..., :24, :24]))
+
+    conv2d = adists_loss.F.conv2d
+
+    windows = {id(w) for w in loss.windows}
+
+    def out_of_memory(*args: Any, **kwargs: Any) -> torch.Tensor:
+        # only the windowed statistics, which used to sit in a bare except
+        if id(args[1]) in windows:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return conv2d(*args, **kwargs)
+
+    monkeypatch.setattr(adists_loss.F, "conv2d", out_of_memory)
+    with pytest.raises(torch.OutOfMemoryError):
+        loss(x, y)

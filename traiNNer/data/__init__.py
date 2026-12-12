@@ -109,7 +109,6 @@ def build_dataloader(
             dataloader_args["shuffle"] = True
         dataloader_args["worker_init_fn"] = partial(
             worker_init_fn,
-            num_workers=num_workers,
             rank=rank,
             seed=seed,
         )
@@ -169,7 +168,6 @@ def limit_worker_threads() -> None:
 
 def worker_init_fn(
     worker_id: int,
-    num_workers: int,
     rank: int,
     seed: int | None,
 ) -> None:
@@ -178,8 +176,9 @@ def worker_init_fn(
     limit_worker_threads()
     if seed is None:
         return
-    # Set the worker seed to num_workers * rank + worker_id + seed
-    worker_seed = num_workers * rank + worker_id + seed
-    np.random.seed(worker_seed)  # noqa: NPY002
-    random.seed(worker_seed)
-    RNG.init_rng(worker_seed)
+    # Distinct from every other worker's and from the ranks' own [seed, rank].
+    worker_seed = [seed, rank, worker_id + 1]
+    legacy_seed = int(np.random.SeedSequence(worker_seed).generate_state(1)[0])
+    np.random.seed(legacy_seed)  # noqa: NPY002
+    random.seed(legacy_seed)
+    RNG.reseed(worker_seed)

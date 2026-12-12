@@ -65,7 +65,7 @@ def make_exp_dirs(opt: ReduxOptions, is_resume: bool = False) -> None:
             ("strict_load" in key)
             or ("pretrain_network" in key)
             or ("resume_state" in key)
-            or ("ignore_reusme_networks" in key)
+            or ("ignore_resume_networks" in key)
             or ("param_key" in key)
         ):
             continue

@@ -55,6 +55,7 @@ from traiNNer.utils.options import (
     format_patch_size,
 )
 from traiNNer.utils.redux_options import ReduxOptions
+from traiNNer.utils.rng import RNG
 from traiNNer.utils.types import DataFeed, TrainingState
 from traiNNer.utils.win_qos import disable_power_throttling
 
@@ -360,6 +361,8 @@ def train_pipeline(root_path: str) -> None:
         torch.backends.cudnn.benchmark = True
     assert opt.manual_seed is not None
     set_random_seed(opt.manual_seed + opt.rank)
+    # each rank draws its own on-the-fly degradations
+    RNG.reseed([opt.manual_seed, opt.rank])
 
     # load resume states if necessary
     resume_state = load_resume_state(opt)

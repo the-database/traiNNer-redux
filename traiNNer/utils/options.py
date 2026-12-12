@@ -27,14 +27,19 @@ CONFIG_SCRIPTS: dict[ConfigKind, str] = {
 }
 
 
+# traiNNer/utils/options.py -> repo root, independent of the cwd
+TEMPLATE_ROOT = Path(__file__).resolve().parents[2] / "options" / "_templates"
+
+
 def assert_not_using_template(opt_path: str) -> None:
     abs_path = Path(opt_path).resolve()
-    template_root = Path("options/_templates").resolve()
 
-    if template_root in abs_path.parents:
-        rel_path = abs_path.relative_to(template_root)
+    if TEMPLATE_ROOT in abs_path.parents:
+        rel_path = abs_path.relative_to(TEMPLATE_ROOT)
         custom_filename = "custom_" + rel_path.name
-        suggested_path = Path("options") / rel_path.parent / custom_filename
+        suggested_path = TEMPLATE_ROOT.parent / rel_path.parent / custom_filename
+        if suggested_path.is_relative_to(Path.cwd()):
+            suggested_path = suggested_path.relative_to(Path.cwd())
 
         if platform.system() == "Windows":
             copy_cmd = f'copy "{abs_path}" "{suggested_path}"'
@@ -306,7 +311,7 @@ def copy_opt_file(opt_file: str, experiments_root: str) -> None:
     filename = osp.join(experiments_root, osp.basename(opt_file))
     copyfile(opt_file, filename)
 
-    with open(filename, "r+") as f:
+    with open(filename, "r+", encoding="utf-8") as f:
         lines = f.readlines()
         lines.insert(0, f"# GENERATE TIME: {time.asctime()}\n# CMD:\n# {cmd}\n\n")
         f.seek(0)
@@ -697,7 +702,7 @@ def diff_user_vs_template(user_yaml_path: Path) -> tuple[str, str]:
     if template_str and template_filename:
         template_cfg = yaml.safe_load(template_str)
 
-        with open(user_yaml_path) as f:
+        with open(user_yaml_path, encoding="utf-8") as f:
             user_cfg = yaml.safe_load(f)
 
         diffs = recursive_diff(user_cfg, template_cfg)

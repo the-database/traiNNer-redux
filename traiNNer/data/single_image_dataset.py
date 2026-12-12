@@ -3,7 +3,7 @@ from os import path as osp
 from torch import Tensor
 
 from traiNNer.data.base_dataset import BaseDataset
-from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb
+from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb, read_meta_info
 from traiNNer.utils import img2tensor, rgb2ycbcr
 from traiNNer.utils.img_util import img2rgb, normalize_, vipsimread
 from traiNNer.utils.redux_options import DatasetOptions
@@ -44,12 +44,11 @@ class SingleImageDataset(BaseDataset):
             self.paths = paths_from_lmdb(self.lq_folder)
 
         elif self.opt.meta_info is not None:
-            self.paths = []
-            with open(self.opt.meta_info) as fin:
-                for line in fin:
-                    filename = line.rstrip().split(" ")[0]
-                    for folder in self.lq_folder:
-                        self.paths.append(osp.join(folder, filename))
+            self.paths = [
+                osp.join(folder, name)
+                for name in read_meta_info(self.opt.meta_info)
+                for folder in self.lq_folder
+            ]
 
         else:
             self.paths = []

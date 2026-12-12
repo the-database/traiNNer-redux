@@ -471,13 +471,25 @@ def test_size_check_can_be_turned_off(tmp_path: Path) -> None:
     assert len(PairedImageDataset(opt)) == 1
 
 
+@pytest.fixture
+def app_log(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> pytest.LogCaptureFixture:
+    """caplog that also sees the traiNNer logger, which doesn't propagate once
+    another test has set it up."""
+    from traiNNer.utils.logger import get_root_logger
+
+    monkeypatch.setattr(get_root_logger(), "propagate", True)
+    return caplog
+
+
 def test_size_check_log_names_the_option(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, app_log: pytest.LogCaptureFixture
 ) -> None:
     root = _write_pairs(tmp_path, [(16, 16, 32, 32)])
-    with caplog.at_level(logging.INFO, logger="traiNNer"):
+    with app_log.at_level(logging.INFO, logger="traiNNer"):
         PairedImageDataset(_pair_opt(root))
-    assert "check_image_sizes: false" in caplog.text
+    assert "check_image_sizes: false" in app_log.text
 
 
 def test_validation_pairs_are_not_size_checked(tmp_path: Path) -> None:
@@ -505,3 +517,100 @@ def test_sample_dataset_passes_size_check() -> None:
     derive_train_patch_size(opt, 4, high_order_degradation=False)
     with pytest.raises(ValueError, match="6 of 6 training pairs"):
         PairedImageDataset(opt)
+
+
+def _write_pair(hr: Path, lr: Path, name: str, seed: int = 0) -> None:
+    rng = np.random.default_rng(seed)
+    for folder, size in ((hr, (16, 24, 3)), (lr, (8, 12, 3))):
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ok, data = cv2.imencode(".png", rng.integers(0, 256, size=size, dtype=np.uint8))
+        assert ok
+        path.write_bytes(data.tobytes())
+
+
+def test_meta_info_names_with_spaces_subfolders_and_non_ascii(
+    tmp_path: Path,
+) -> None:
+    hr, lr = tmp_path / "hr", tmp_path / "lr"
+    names = ["a b.png", "sub/c.png", "é.png"]
+    for name in names:
+        _write_pair(hr, lr, name)
+    meta_info = tmp_path / "meta_info.txt"
+    # one line as create_lmdb.py writes it, one bare name, and a blank line
+    meta_info.write_text(
+        "a b.png (16,24,3) raw\nsub/c.png\n\né.png (16,24,3)\n", encoding="utf-8"
+    )
+
+    dataset = PairedImageDataset(
+        DatasetOptions(
+            name="Test",
+            type="PairedImageDataset",
+            dataroot_gt=[str(hr)],
+            dataroot_lq=[str(lr)],
+            meta_info=str(meta_info),
+            scale=2,
+            phase="val",
+        )
+    )
+
+    assert [
+        (osp.normpath(p["lq_path"]), osp.normpath(p["gt_path"])) for p in dataset.paths
+    ] == [(osp.normpath(lr / n), osp.normpath(hr / n)) for n in names]
+    for i in range(len(dataset)):
+        assert "lq" in dataset[i]
+
+
+def test_unmatched_dataroots_are_rejected(tmp_path: Path) -> None:
+    for side in ("hr", "hr2", "lr"):
+        (tmp_path / side).mkdir()
+    with pytest.raises(ValueError, match="list them in matching pairs"):
+        PairedImageDataset(
+            DatasetOptions(
+                name="Test",
+                type="PairedImageDataset",
+                dataroot_gt=[str(tmp_path / "hr"), str(tmp_path / "hr2")],
+                dataroot_lq=[str(tmp_path / "lr")],
+                scale=2,
+                phase="val",
+            )
+        )
+
+
+def test_images_differing_only_in_extension_are_warned_about(
+    tmp_path: Path, app_log: pytest.LogCaptureFixture
+) -> None:
+    hr, lr = tmp_path / "hr", tmp_path / "lr"
+    _write_pair(hr, lr, "0001.png")
+    _write_pair(hr, lr, "0002.png")
+    (hr / "0001.jpg").write_bytes((hr / "0001.png").read_bytes())
+
+    with app_log.at_level(logging.WARNING, logger="traiNNer"):
+        PairedImageDataset(
+            DatasetOptions(
+                name="Test",
+                type="PairedImageDataset",
+                dataroot_gt=[str(hr)],
+                dataroot_lq=[str(lr)],
+                scale=2,
+                phase="val",
+            )
+        )
+
+    assert "differ only in extension" in app_log.text
+    assert "1 clashes, such as 0001.jpg and 0001.png" in app_log.text
+
+
+def test_meta_info_tolerates_bom_and_trailing_spaces(tmp_path: Path) -> None:
+    from traiNNer.data.data_util import read_meta_info, read_meta_info_sizes
+
+    meta_info = tmp_path / "meta_info.txt"
+    meta_info.write_bytes("﻿a.png (4,8,3) 1 \r\nb c.png  \r\n".encode())
+    assert read_meta_info_sizes(str(meta_info)) == [
+        ("a.png", (8, 4)),
+        ("b c.png", None),
+    ]
+
+    meta_info.write_bytes("é.png\n".encode("cp1252"))
+    with pytest.raises(ValueError, match="isn't UTF-8 text"):
+        read_meta_info(str(meta_info))

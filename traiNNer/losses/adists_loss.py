@@ -102,7 +102,8 @@ class ADISTSLoss(torch.nn.Module):
         ps_prod = torch.ones_like(x[:, 0:1, :, :])
         c0 = 1e-12
         for k in range(len(feats) - 1, -1, -1):
-            try:
+            # windowed statistics, or global ones where the map is smaller than the window
+            if min(feats[k].shape[-2:]) >= self.windows[k].shape[-1]:
                 x_mean = F.conv2d(
                     pad(feats[k]),
                     self.windows[k],
@@ -140,7 +141,7 @@ class ADISTSLoss(torch.nn.Module):
                 ps_prod = (ps_prod - psd_min.unsqueeze(-1)) / (
                     psd_max.unsqueeze(-1) - psd_min.unsqueeze(-1) + c0
                 )
-            except:  # noqa: E722
+            else:
                 x_mean = feats[k].mean([2, 3], keepdim=True)
                 x_var = ((feats[k] - x_mean) ** 2).mean([2, 3], keepdim=True)
                 h, w = x_mean.shape[2], x_mean.shape[3]
@@ -230,7 +231,8 @@ class ADISTSLoss(torch.nn.Module):
         for k in range(len(self.chns) - 1, -1, -1):
             feat_x = F.normalize(feats_x[k], dim=(2, 3))  # type: ignore
             feat_y = F.normalize(feats_y[k], dim=(2, 3))  # type: ignore
-            try:
+            # windowed statistics, or global ones where the map is smaller than the window
+            if min(feat_x.shape[-2:]) >= self.windows[k].shape[-1]:
                 x_mean = F.conv2d(
                     feat_x,
                     self.windows[k],
@@ -275,7 +277,7 @@ class ADISTSLoss(torch.nn.Module):
                     )
                     - x_mean * y_mean
                 )
-            except:  # noqa: E722
+            else:
                 x_mean = feat_x.mean([2, 3], keepdim=True)
                 y_mean = feat_y.mean([2, 3], keepdim=True)
                 x_var = ((feat_x - x_mean) ** 2).mean([2, 3], keepdim=True)

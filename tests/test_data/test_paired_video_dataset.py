@@ -244,3 +244,44 @@ def test_video_datasets_reject_lmdb(dataset_type: type) -> None:
     )
     with pytest.raises(ValueError, match="io_backend type must be disk"):
         dataset_type(opt)
+
+
+def test_video_datasets_skip_dot_files(tmp_path: Path) -> None:
+    roots = {}
+    for side in ("hr", "lr"):
+        src = Path("datasets/train/video") / side
+        dst = tmp_path / side
+        dst.mkdir()
+        for png in src.glob("*.png"):
+            (dst / png.name).write_bytes(png.read_bytes())
+            # macOS writes a "._" twin next to each file on non-Mac drives
+            (dst / f"._{png.name}").write_bytes(b"\x00\x05\x16\x07")
+        roots[side] = str(dst)
+
+    def opt(type_: str, root_lq: str, root_gt: str) -> DatasetOptions:
+        return DatasetOptions(
+            name="Test",
+            type=type_,
+            dataroot_gt=[root_gt],
+            dataroot_lq=[root_lq],
+            clip_size=5,
+            scale=2,
+            phase="val",
+        )
+
+    clean = PairedVideoDataset(
+        opt("PairedVideoDataset", "datasets/train/video/lr", "datasets/train/video/hr")
+    )
+    paired = PairedVideoDataset(opt("PairedVideoDataset", roots["lr"], roots["hr"]))
+    assert len(paired) == len(clean) > 0
+    for i in range(len(paired)):
+        item = paired[i]
+        assert "lq_path" in item
+        assert not osp.basename(item["lq_path"]).startswith(".")
+
+    single = SingleVideoDataset(opt("SingleVideoDataset", roots["lr"], roots["hr"]))
+    single_clean = SingleVideoDataset(
+        opt("SingleVideoDataset", "datasets/train/video/lr", "datasets/train/video/hr")
+    )
+    assert len(single) == len(single_clean) > 0
+    single[len(single) - 1]

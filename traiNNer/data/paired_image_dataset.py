@@ -1,7 +1,7 @@
 import random
 import time
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from itertools import repeat
 from typing import Any
@@ -11,6 +11,7 @@ import pyvips
 
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.data_util import (
+    lmdb_image_sizes,
     paired_paths_from_folder,
     paired_paths_from_lmdb,
     paired_paths_from_meta_info_file,
@@ -41,13 +42,17 @@ HEADER_THREADS = 16
 
 
 def _size_problem(
-    lq_path: str, gt_path: str, scale: int, lq_patch: tuple[int, int]
+    lq_path: str,
+    gt_path: str,
+    scale: int,
+    lq_patch: tuple[int, int],
+    size_of: Callable[[str], tuple[int, int]],
 ) -> str | None:
     """Why ``paired_random_crop_vips`` would reject this pair, or None."""
     try:
-        lq_w, lq_h = vips_image_size(lq_path)
-        gt_w, gt_h = vips_image_size(gt_path)
-    except (pyvips.Error, OSError) as exc:
+        lq_w, lq_h = size_of(lq_path)
+        gt_w, gt_h = size_of(gt_path)
+    except (pyvips.Error, OSError, KeyError) as exc:
         first_line = str(exc).strip().splitlines()[0]
         return f"can't read the image size ({first_line}): LR {lq_path}, HR {gt_path}"
     if gt_w != lq_w * scale or gt_h != lq_h * scale:
@@ -68,10 +73,12 @@ def check_pair_sizes(
     scale: int,
     gt_size: int | tuple[int, int],
     name: str,
+    size_of: Callable[[str], tuple[int, int]] = vips_image_size,
 ) -> None:
     """Raise if a training pair can't be cropped, listing the first few.
 
-    ``pairs`` are (lq_path, gt_path). Reads only the image headers. Checks what
+    ``pairs`` are (lq_path, gt_path). ``size_of`` gives an image's (width,
+    height); by default it reads only the image header. Checks what
     ``paired_random_crop_vips`` checks for every crop: HR exactly ``scale`` times
     LR, and LR at least the LR crop (``gt_size // scale``) in both dimensions.
     """
@@ -86,6 +93,7 @@ def check_pair_sizes(
             [gt for _, gt in pairs],
             repeat(scale),
             repeat(lq_patch),
+            repeat(size_of),
         )
         problems = [p for p in found if p is not None]
     # Leave no zip open in the main process: workers open their own.
@@ -186,12 +194,8 @@ class PairedImageDataset(BaseDataset):
 
     def _check_sizes(self) -> None:
         """Fail at startup on pairs every training crop would reject. Validation
-        isn't cropped, and lmdb keys aren't files."""
-        if (
-            self.opt.phase != "train"
-            or not self.opt.check_image_sizes
-            or self.io_backend_opt["type"] == "lmdb"
-        ):
+        isn't cropped. LMDB sizes come from each LMDB's meta_info.txt."""
+        if self.opt.phase != "train" or not self.opt.check_image_sizes:
             return
         assert self.opt.scale is not None
         assert self.opt.gt_size is not None
@@ -199,7 +203,15 @@ class PairedImageDataset(BaseDataset):
             pairs = zip(self.paths.lq_paths, self.paths.gt_paths, strict=True)
         else:
             pairs = ((p["lq_path"], p["gt_path"]) for p in self.paths)
-        check_pair_sizes(pairs, self.opt.scale, self.opt.gt_size, self.opt.name)
+        size_of: Callable[[str], tuple[int, int]] = vips_image_size
+        if self.io_backend_opt["type"] == "lmdb":
+            sizes = lmdb_image_sizes(list(self.io_backend_opt["db_paths"]))
+            size_of = sizes.__getitem__
+            # a meta_info.txt without sizes leaves those pairs unchecked
+            pairs = ((lq, gt) for lq, gt in pairs if lq in sizes and gt in sizes)
+        check_pair_sizes(
+            pairs, self.opt.scale, self.opt.gt_size, self.opt.name, size_of
+        )
 
     def _init_manifest(self, opt: DatasetOptions) -> None:
         assert opt.manifest is not None
