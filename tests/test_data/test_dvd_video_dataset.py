@@ -145,3 +145,28 @@ def test_index_access_windows(hr_root: Path) -> None:
     ds = PairedVideoDataset(_opt(hr_root, clip_size=3, temporal_window=2))
     s = ds[29]  # last frame of a scene: the window is moved inside it
     assert s["lq"].shape == (4, 3, 32, 32) and s["gt"].shape == (2, 3, 64, 64)
+
+
+def test_line_wobble_is_opt_in_and_only_touches_the_lr(tmp_path: Path) -> None:
+    root = tmp_path / "ink"
+    root.mkdir()
+    yy, xx = np.mgrid[0:HR_H, 0:HR_W]
+    img = 150 + 40 * np.sin(xx / 23.0)
+    img[(yy % 16) < 2] = 20  # thin dark lines over soft shading
+    img[:, (xx[0] % 22) < 2] = 20
+    for f in range(30):
+        Image.fromarray(np.repeat(img[..., None], 3, -1).astype(np.uint8)).save(
+            root / f"s00_{f:04d}.png"
+        )
+    cam = {"recurrent_camera_prob": 1.0, "recurrent_camera_still_prob": 1.0}
+    off = PairedVideoDataset(_opt(root, **cam))
+    on = PairedVideoDataset(_opt(root, **cam, recurrent_dvd_line_wobble_prob=1.0))
+    on2 = PairedVideoDataset(_opt(root, **cam, recurrent_dvd_line_wobble_prob=1.0))
+    moved = 0.0
+    for b in list(_sampler(off))[:3]:
+        for sp in b:
+            a, c, c2 = off[sp], on[sp], on2[sp]
+            assert torch.equal(a["gt"], c["gt"])  # the target stays still
+            assert torch.equal(c["lq"], c2["lq"])  # deterministic per spec
+            moved = max(moved, (a["lq"] - c["lq"]).abs().max().item())
+    assert moved > 0.02

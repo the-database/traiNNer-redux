@@ -34,7 +34,7 @@ import math
 import random
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast
 
 import av
@@ -75,10 +75,48 @@ class DVDParams:
     # noise repeats across a held run (digital-era DVDs hold frames exactly,
     # differing only by codec residue) instead of fresh per frame
     hold_noise: bool = False
+    # line wobble (camera streams only): thin high-contrast strokes shift by
+    # the rounding error of their own art-space vertex each frame, as when a
+    # drawing's strokes are snapped to a coarse grid before rasterizing;
+    # gain 0 = off
+    wobble_gain: float = 0.0
+    wobble_cell: float = 12.0  # LR px of art per independent stroke vertex
+    wobble_grid: int = 2  # snap grid, steps per LR px
+    wobble_lo: float = 20.0  # stroke-contrast ramp, luma code values
+    wobble_hi: float = 60.0
+    wobble_seed: float = 0.0
+    wobble_lines_only: bool = True  # False: every detail moves, shading too
 
 
 def sample_dvd_params(
-    seed: int, clean_prob: float = 0.1, composite_prob: float = 0.25
+    seed: int,
+    clean_prob: float = 0.1,
+    composite_prob: float = 0.25,
+    line_wobble_prob: float = 0.0,
+    line_wobble_lines_only: bool = True,
+) -> DVDParams:
+    p = _sample_dvd_params(seed, clean_prob, composite_prob)
+    if p.clean or line_wobble_prob <= 0:
+        return p
+    # own stream, so turning wobble on leaves every other draw as it was
+    rng = random.Random(f"{seed}|line-wobble")
+    if rng.random() >= line_wobble_prob:
+        return p
+    lo = rng.uniform(15.0, 35.0)
+    return replace(
+        p,
+        wobble_gain=rng.uniform(1.0, 2.2),
+        wobble_cell=rng.uniform(8.0, 16.0),
+        wobble_grid=rng.choice((1, 2, 2)),
+        wobble_lo=lo,
+        wobble_hi=lo + rng.uniform(30.0, 50.0),
+        wobble_seed=rng.uniform(0.0, 1000.0),
+        wobble_lines_only=line_wobble_lines_only,
+    )
+
+
+def _sample_dvd_params(
+    seed: int, clean_prob: float, composite_prob: float
 ) -> DVDParams:
     rng = random.Random(seed)
     clean = rng.random() < clean_prob
@@ -486,6 +524,58 @@ def _frame_rng(seed: int, scene_key: str, idx: int) -> np.random.Generator:
     return np.random.default_rng(int.from_bytes(h.digest(), "little"))
 
 
+# (zoom, bx, by): LR pixel p of the window shows art point zoom * p + b, in
+# LR px of the source; a pure function of (seed, scene_key, idx)
+ArtMap = tuple[float, float, float]
+
+
+def _cell_hash(gx: np.ndarray, gy: np.ndarray, salt: float) -> np.ndarray:
+    return (np.sin(gx * 12.9898 + gy * 78.233 + salt) * 43758.5453) % 1.0
+
+
+def line_wobble(img: np.ndarray, art: ArtMap, p: DVDParams) -> np.ndarray:
+    """Shift thin high-contrast strokes of an LR frame (RGB float32 [0, 1])
+    by the snap error of their art-space vertex. Each ``wobble_cell`` of the
+    art has one vertex at a fixed random spot; the frame rounds the vertex's
+    position to a 1 / ``wobble_grid`` LR px grid and the region around it
+    moves by the rounding error (smoothed between vertices, scaled by
+    ``wobble_gain``). The error changes as the camera moves the vertex across
+    the grid, so lines wobble on pans and zooms and stay put when the picture
+    is still. With ``wobble_lines_only`` only thin strokes (black-hat or
+    top-hat contrast between ``wobble_lo`` and ``wobble_hi`` code values)
+    move and soft shading does not; without it the whole picture moves."""
+    h, w = img.shape[:2]
+    z, bx, by = art
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cell, g = p.wobble_cell, p.wobble_grid
+    gx, gy = np.floor((z * xx + bx) / cell), np.floor((z * yy + by) / cell)
+    vx = (gx + _cell_hash(gx, gy, p.wobble_seed)) * cell
+    vy = (gy + _cell_hash(gx, gy, p.wobble_seed + 7.0)) * cell
+    px, py = (vx - bx) / z * g, (vy - by) / z * g  # vertex in grid steps
+    sig = cell / (4.0 * z)
+    sx = cv2.GaussianBlur(((np.rint(px) - px) / g).astype(np.float32), (0, 0), sig)
+    sy = cv2.GaussianBlur(((np.rint(py) - py) / g).astype(np.float32), (0, 0), sig)
+    sx, sy = sx * p.wobble_gain, sy * p.wobble_gain
+    moved = cv2.remap(
+        img,
+        xx - sx,
+        yy - sy,
+        cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REFLECT,
+    )
+    if not p.wobble_lines_only:
+        return moved
+    luma = img.mean(axis=2) * 255.0
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    t = np.maximum(
+        cv2.morphologyEx(luma, cv2.MORPH_CLOSE, k) - luma,
+        luma - cv2.morphologyEx(luma, cv2.MORPH_OPEN, k),
+    )
+    m = np.clip((t - p.wobble_lo) / (p.wobble_hi - p.wobble_lo), 0.0, 1.0)
+    m = cv2.GaussianBlur(cv2.dilate(m, np.ones((3, 3), np.float32)), (0, 0), 1.0)
+    return img + (moved - img) * m[..., None]
+
+
 def master_frame(
     hr: np.ndarray,
     lr_size: tuple[int, int],
@@ -494,10 +584,14 @@ def master_frame(
     scene_key: str,
     idx: int,
     noise_idx: int | None = None,
+    art: ArtMap | None = None,
 ) -> Planes:
-    """HR RGB float32 [0,1] (H, W, 3) -> 8-bit 4:2:0 planes at lr_size (w, h)."""
+    """HR RGB float32 [0,1] (H, W, 3) -> 8-bit 4:2:0 planes at lr_size (w, h).
+    ``art`` maps the frame to art space, for line wobble (None: no wobble)."""
     w, h = lr_size
     img = resample(hr, (w, h), p.down_filter)
+    if p.wobble_gain > 0 and art is not None:
+        img = line_wobble(img, art, p)
     # Mastering softness on the LR grid (independent of the HR crop size),
     # plus optional extra horizontal softness.
     sy = p.pre_blur
@@ -588,6 +682,7 @@ class DVDDegrader:
         p: DVDParams,
         seed: int,
         noise_key: Callable[[str, int], int] | None,
+        art_map: Callable[[str, int], ArtMap | None] | None = None,
     ) -> list[Planes]:
         key = (seed, scene_key, seg, g, lr_size, p)
         hit = self._cache.get(key)
@@ -606,6 +701,7 @@ class DVDDegrader:
                 scene_key,
                 i,
                 noise_key(scene_key, i) if use_key and noise_key else None,
+                art_map(scene_key, i) if art_map is not None else None,
             )
             for i in range(start, end)
         ]
@@ -629,13 +725,16 @@ class DVDDegrader:
         seg_starts: Sequence[int] | None = None,
         params: DVDParams | None = None,
         noise_key: Callable[[str, int], int] | None = None,
+        art_map: Callable[[str, int], ArtMap | None] | None = None,
     ) -> list[np.ndarray]:
         """Degraded LR frames (RGB float32, nominally [0, 1] but unclamped, as
         the player feeds them) for ``steps``.
 
         ``seg_starts[t]`` is the raw index where step t's segment began; None
         anchors every scene at frame 0. ``noise_key(scene_key, idx)`` names the
-        noise draw for streams with ``hold_noise`` (e.g. the hold anchor)."""
+        noise draw for streams with ``hold_noise`` (e.g. the hold anchor).
+        ``art_map(scene_key, idx)`` places a frame in art space for line
+        wobble; like ``load_hr`` it must be a pure function of its key."""
         w, h = (int(x) for x in lr_size)
         if w % 2 or h % 2:
             raise ValueError(f"LR size must be even for 4:2:0, got {w}x{h}")
@@ -674,6 +773,7 @@ class DVDDegrader:
                 p,
                 seed,
                 noise_key,
+                art_map,
             )
             out.append(planes_to_rgb(*frames[idx - start]))
         return out

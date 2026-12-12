@@ -96,6 +96,20 @@ class CameraPath:
         )
         return np.clip(out, 0.0, 1.0)
 
+    def art_map(self, idx: int, scale: int) -> tuple[float, float, float]:
+        """(z, bx, by): pixel p of frame ``idx``'s window at LR scale shows
+        source point ``z * p + b``, in LR px of the source frame."""
+        z = self.zoom(idx)
+        cx, cy = self.center(idx)
+        o = (scale - 1) / 2  # LR pixel p's centre is HR q = scale * p + o
+        # render: HR window pixel q shows source z * q + c - 0.5 - z * qc
+        qx, qy = (self.out_w - 1) / 2, (self.out_h - 1) / 2
+        return (
+            z,
+            (z * (o - qx) + cx - 0.5) / scale,
+            (z * (o - qy) + cy - 0.5) / scale,
+        )
+
     def backward_flow(
         self, idx: int, prev: int, scale: int, margin: int
     ) -> tuple[float, float, float]:

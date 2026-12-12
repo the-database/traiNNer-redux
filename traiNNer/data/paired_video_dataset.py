@@ -38,7 +38,11 @@ from traiNNer.data.transforms import (
     patch_wh,
     single_crop_vips,
 )
-from traiNNer.data.video_degradations import DVDDegrader, sample_dvd_params
+from traiNNer.data.video_degradations import (
+    ArtMap,
+    DVDDegrader,
+    sample_dvd_params,
+)
 from traiNNer.utils.file_client import FileClient
 from traiNNer.utils.img_util import img2rgb, img2tensor, vipsimfrompath
 from traiNNer.utils.logger import get_root_logger
@@ -389,6 +393,8 @@ class PairedVideoDataset(BaseDataset):
                 seed,
                 self.opt.recurrent_dvd_clean_prob,
                 self.opt.recurrent_dvd_composite_prob,
+                self.opt.recurrent_dvd_line_wobble_prob,
+                self.opt.recurrent_dvd_line_wobble_lines_only,
             )
             content = self._content_aug(aug)
             hflip = (
@@ -475,6 +481,14 @@ class PairedVideoDataset(BaseDataset):
             def run_end(scene_key: str, _idx: int) -> int:
                 return len(self.frames[scene_key])
 
+            def art_map(
+                scene_key: str,
+                idx: int,
+                camera=camera,  # noqa: ANN001
+            ) -> ArtMap | None:
+                cam = camera(scene_key)
+                return None if cam is None else cam.art_map(idx, scale)
+
             lrs = self._dvd.window(
                 spec.steps[t:u],
                 seed,
@@ -484,6 +498,7 @@ class PairedVideoDataset(BaseDataset):
                 segs[t:u],
                 params,
                 noise_key=noise_key,
+                art_map=art_map,
             )
             if t == 0 and spec.skip_steps[0]:
                 scene_key, idx = spec.steps[0]
@@ -497,6 +512,7 @@ class PairedVideoDataset(BaseDataset):
                         [segs[0]],
                         params,
                         noise_key=noise_key,
+                        art_map=art_map,
                     )[0][m : m + lr_h, m : m + lr_w]
             for k in range(t, u):
                 scene_key, idx = spec.steps[k]

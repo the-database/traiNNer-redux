@@ -6,6 +6,7 @@ from traiNNer.data.video_degradations import (
     DVDDegrader,
     DVDParams,
     composite_roundtrip,
+    line_wobble,
     resample,
     rgb_to_ycbcr601,
     sample_dvd_params,
@@ -345,3 +346,110 @@ def test_lr_is_unclamped_on_overshoots() -> None:
     v = np.full((4, 4), 128, np.uint8)
     y[:, 4:] = 250  # super-white, as halos produce
     assert planes_to_rgb(y, u, v).max() > 1.0
+
+
+def _wobble_params(**kw: float) -> DVDParams:
+    p = replace(
+        sample_dvd_params(3, clean_prob=0.0),
+        wobble_gain=1.5,
+        wobble_cell=12.0,
+        wobble_grid=2,
+        wobble_lo=20.0,
+        wobble_hi=60.0,
+        wobble_seed=5.0,
+    )
+    return replace(p, **kw)
+
+
+def _ink_frame() -> np.ndarray:
+    """Soft shading plus one-pixel dark lines: only the lines should move."""
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    img = 0.6 + 0.2 * np.sin(xx / 15.0) * np.cos(yy / 11.0)
+    img[20, 10:80] = 0.05
+    img[10:55, 60] = 0.05
+    return np.repeat(img[..., None], 3, -1).astype(np.float32)
+
+
+def test_line_wobble_moves_only_thin_strokes() -> None:
+    img = _ink_frame()
+    out = line_wobble(img, (1.0, 13.37, 7.21), _wobble_params())
+    d = np.abs(out - img)[..., 0]
+    near = np.zeros_like(d, bool)
+    near[16:25, :] = True
+    near[:, 56:65] = True
+    assert d[near].max() > 0.05  # the lines move
+    assert d[~near].max() < 2e-3  # the shading does not
+
+
+def test_line_wobble_follows_the_camera_not_the_frame() -> None:
+    """Same art placement -> same output (a still picture holds still); a
+    sub-pixel camera move re-rolls the snap errors, so the lines wobble."""
+    img, p = _ink_frame(), _wobble_params()
+    a = line_wobble(img, (1.0, 13.37, 7.21), p)
+    np.testing.assert_array_equal(a, line_wobble(img.copy(), (1.0, 13.37, 7.21), p))
+    b = line_wobble(img, (1.0, 13.37 + 0.31, 7.21 + 0.17), p)
+    assert np.abs(a - b).max() > 0.02
+
+
+def test_line_wobble_shift_is_bounded() -> None:
+    """A snap error is at most half a grid step, times the gain: a line moves
+    by a fraction of a pixel, so nothing is displaced by a whole pixel."""
+    img, p = _ink_frame(), _wobble_params(wobble_gain=1.0, wobble_grid=2)
+    for b in np.linspace(0.0, 3.0, 7):
+        out = line_wobble(img, (1.0, 13.37 + b, 7.21), p)
+        assert np.isfinite(out).all()
+        # a one-pixel line shifted by <= 0.25 px keeps most of its depth
+        assert out[20, 20:70, 0].min() < 0.3
+
+
+def test_line_wobble_param_draws_leave_other_params_alone() -> None:
+    for seed in range(50):
+        base = sample_dvd_params(seed, 0.1, 0.25)
+        on = sample_dvd_params(seed, 0.1, 0.25, line_wobble_prob=1.0)
+        if base.clean:
+            assert on == base
+            continue
+        assert on.wobble_gain > 0
+        assert (
+            replace(
+                on,
+                wobble_gain=0.0,
+                wobble_cell=base.wobble_cell,
+                wobble_grid=base.wobble_grid,
+                wobble_lo=base.wobble_lo,
+                wobble_hi=base.wobble_hi,
+                wobble_seed=base.wobble_seed,
+            )
+            == base
+        )
+
+
+def test_window_wobbles_only_with_an_art_map() -> None:
+    p = _wobble_params()
+    hr = [resample(_ink_frame(), (W * 2, H * 2), "cubic")] * N
+
+    def load_hr(_k: str, i: int) -> np.ndarray:
+        return hr[i]
+
+    def run_end(_k: str, _i: int) -> int:
+        return N
+
+    steps = [("s", i) for i in range(6)]
+    plain = DVDDegrader().window(steps, 1, (W, H), load_hr, run_end, params=p)
+    none = DVDDegrader().window(
+        steps, 1, (W, H), load_hr, run_end, params=p, art_map=lambda _k, _i: None
+    )
+    for a, b in zip(plain, none, strict=True):
+        np.testing.assert_array_equal(a, b)
+    moving = DVDDegrader().window(
+        steps, 1, (W, H), load_hr, run_end, params=p,
+        art_map=lambda _k, i: (1.0, 3.0 + 0.37 * i, 2.0),
+    )  # fmt: skip
+    assert max(np.abs(a - b).max() for a, b in zip(plain, moving, strict=True)) > 0.02
+
+
+def test_line_wobble_everywhere_moves_shading_too() -> None:
+    img = _ink_frame()
+    out = line_wobble(img, (1.0, 13.37, 7.21), _wobble_params(wobble_lines_only=False))
+    d = np.abs(out - img)[..., 0]
+    assert d[30:50, 20:50].max() > 2e-3  # shading away from the lines moves

@@ -182,3 +182,27 @@ def test_dvd_camera_streams_carry_exact_flow(hr_root: Path) -> None:
                 checked += 1
                 horizontal += bool(abs(cf[k, 2]) > 0.5 and unwarped > 0.03)
     assert checked >= 30 and horizontal >= 3, (checked, horizontal)
+
+
+@pytest.mark.parametrize("zoom", [1.0, 1.21])
+def test_art_map_places_a_source_point(zoom: float) -> None:
+    """A blob at a known source point lands where art_map says, at LR scale."""
+    scale, (sw, sh), (ow, oh) = 2, (400, 300), (96, 64)
+    cam = CameraPath(
+        src_w=sw, src_h=sh, out_w=ow, out_h=oh, still=True, still_idx=0,
+        x0=203.3, y0=151.7, vx=0.0, vy=0.0,
+        lz0=math.log(zoom), vlz=0.0, lz_max=math.log(1.3),
+    )  # fmt: skip
+    sx, sy = 196.6, 147.2  # source HR px, pixel-centre convention
+    yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+    blob = np.exp(-((xx + 0.5 - sx) ** 2 + (yy + 0.5 - sy) ** 2) / (2 * 3.0**2))
+    out = cam.render(np.repeat(blob[..., None], 3, -1).astype(np.float32), 0)[..., 0]
+    qy, qx = np.mgrid[0:oh, 0:ow].astype(np.float64)
+    wsum = out.sum()
+    q = ((out * qx).sum() / wsum, (out * qy).sum() / wsum)  # HR window px centroid
+    z, bx, by = cam.art_map(0, scale)
+    o = (scale - 1) / 2
+    p = ((q[0] - o) / scale, (q[1] - o) / scale)  # LR window px
+    assert z == pytest.approx(zoom)
+    assert z * p[0] + bx == pytest.approx((sx - 0.5) / scale, abs=0.02)
+    assert z * p[1] + by == pytest.approx((sy - 0.5) / scale, abs=0.02)

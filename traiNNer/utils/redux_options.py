@@ -205,6 +205,20 @@ class DatasetOptions(StrictStruct):
             description="With `recurrent_lq_degradation: dvd`, share of degraded streams that get an NTSC composite round trip (dot crawl and cross-colour).",
         ),
     ] = 0.25
+    recurrent_dvd_line_wobble_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="With `recurrent_lq_degradation: dvd`, share of degraded camera streams (see `recurrent_camera_prob`) whose thin lines wobble: each stroke shifts by its own sub-pixel snap error as the camera moves, while the picture as a whole moves smoothly.",
+        ),
+    ] = 0.0
+    recurrent_dvd_line_wobble_lines_only: Annotated[
+        bool,
+        Meta(
+            description="With `recurrent_dvd_line_wobble_prob`, move only thin high-contrast strokes (lines, small highlights); false moves every detail, soft shading included.",
+        ),
+    ] = True
     recurrent_camera_prob: Annotated[
         float,
         Meta(
