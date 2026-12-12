@@ -286,6 +286,11 @@ class SRModel(BaseModel):
             getattr(self.get_bare_model(self.net_g), "is_recurrent", False)
         )
         self._recurrent_train_states: dict[tuple[int, ...], Any] = {}
+        # frames past each output frame a look-ahead generator reads: training
+        # windows carry that many extra frames, which are input only
+        self._recurrent_lookahead: int = int(
+            getattr(self.get_bare_model(self.net_g), "lookahead", 0)
+        )
         self._recurrent_val_state: Any = None
         self._recurrent_val_scene: str | None = None
         self._recurrent_reset_mask: Tensor | None = None
@@ -1275,6 +1280,13 @@ class SRModel(BaseModel):
         lq_rgb = inputs["lq"]
         gt = inputs["gt"]
         real_hr = inputs.get("real_hr")
+        # a look-ahead generator's last frames are input only: losses see the
+        # frames it outputs
+        rec_look = (
+            self._recurrent_lookahead if self.is_recurrent and gt.ndim == 5 else 0
+        )
+        if rec_look:
+            gt = gt[:, : gt.shape[1] - rec_look]
         # replaying a CUDA graph needs the gradient tensors to stay allocated, and
         # GradSync keeps them as views into its flat buffers
         set_to_none = not self._graph_step_active and self.grad_sync is None
@@ -1313,6 +1325,8 @@ class SRModel(BaseModel):
         lq = rgb2pixelformat_pt(
             lq_rgb, self.opt.input_pixel_format
         )  # lq: input_pixel_format
+        if rec_look:
+            lq_rgb = lq_rgb[:, : gt.shape[1]]
 
         is_temporal_seq = gt.ndim == 5
         if is_temporal_seq:
@@ -1359,8 +1373,20 @@ class SRModel(BaseModel):
                         use_checkpoint=True,
                         return_state=True,
                         cam_flow=self._recurrent_cam_flow,
+                        **({"n_out": gt.shape[1]} if rec_look else {}),
                     )
                     self._recurrent_train_states[slot_key] = next_state.detach()
+                    if rec_look:  # the losses below see the output frames only
+                        n_o = raw_seq.shape[1]
+                        for name in (
+                            "_recurrent_reset_mask",
+                            "_recurrent_skip_mask",
+                            "_recurrent_cut_mask",
+                            "_recurrent_cam_flow",
+                        ):
+                            v = getattr(self, name)
+                            if v is not None:
+                                setattr(self, name, v[:, :n_o])
                     b_r, t_r = raw_seq.shape[0], raw_seq.shape[1]
                     gt_r = (
                         gt

@@ -101,6 +101,7 @@ EXCLUDE_ARCH_SCALES = {
     "rtmosr_ul": [{"scale": 3, "extra_arch_params": {}}],
     "recurrent_wrapper": [{"scale": 1, "extra_arch_params": {}}],
     "recurrent_wrapper_v2": [{"scale": 1, "extra_arch_params": {}}],
+    "recurrent_wrapper_v3": [{"scale": 1, "extra_arch_params": {}}],
     "cascadedgaze": [
         {"scale": 2, "extra_arch_params": {}},
         {"scale": 3, "extra_arch_params": {}},

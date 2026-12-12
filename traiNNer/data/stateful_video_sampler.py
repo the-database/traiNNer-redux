@@ -21,9 +21,21 @@ from torch.utils.data import Sampler
 from traiNNer.utils.img_util import img2rgb, vipsimfrompath
 
 
+def recurrent_lookahead(network_g: dict | None) -> int:
+    """Frames of look-ahead a recurrent generator reads past each output
+    frame (``recurrent_wrapper_v3``'s ``lookahead``, default 3; 0 otherwise)."""
+    if (
+        not network_g
+        or str(network_g.get("type", "")).lower() != "recurrent_wrapper_v3"
+    ):
+        return 0
+    return max(0, int(network_g.get("lookahead", 3)))
+
+
 @dataclass(frozen=True)
 class StreamSpec:
-    """One batch slot's T-frame window request for stateful TBPTT."""
+    """One batch slot's T-frame window request for stateful TBPTT (plus the
+    sampler's look-ahead frames, which the next window outputs)."""
 
     slot_id: int
     # List of (scene_key, frame_idx) pairs of length T
@@ -547,6 +559,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
         seed: int = 0,
         precompute_held_traces: bool = True,
         held_proxy_scale: int | None = None,
+        lookahead: int = 0,
     ) -> None:
         super().__init__()
         valid_scenes: dict[str, list[int]] = {}
@@ -613,6 +626,7 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
 
         self.batch_size = batch_size
         self.window_len = window_len
+        self.lookahead = max(0, lookahead)
         self.accum_iters = max(1, accum_iters)
         self.num_slots = self.batch_size * self.accum_iters
         self.rank = rank
@@ -671,11 +685,105 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
             needs_reset=True,
         )
 
+    def _gen_chunk(
+        self, cur: _SlotCursor, rng: random.Random
+    ) -> list[tuple[tuple[str, int], int, bool, bool, bool, int]]:
+        """Advance one slot by ``window_len`` steps: (step, aug seed, reset,
+        cut, skip, segment start) per step."""
+        if not cur.needs_reset and rng.random() < self.reset_prob:
+            cur.needs_reset = True
+            cur.aug_seed = rng.randint(0, 2**31 - 1)
+
+        cut_step = (
+            rng.randint(1, self.window_len - 1)
+            if (
+                self.window_len > 1
+                and not cur.is_long_span
+                and rng.random() < self.cut_prob
+            )
+            else -1
+        )
+
+        use_held = self.held_skip_prob >= 1.0 or (
+            self.held_skip_prob > 0 and rng.random() < self.held_skip_prob
+        )
+
+        out: list[tuple[tuple[str, int], int, bool, bool, bool, int]] = []
+        for t in range(self.window_len):
+            is_cut = False
+            if t == cut_step:
+                next_key = rng.choice(self.scene_keys)
+                start, end, is_long = self._pick_span(next_key, rng)
+                cur.scene_key = next_key
+                cur.pos = start
+                cur.end_pos = end
+                cur.is_long_span = is_long
+                cur.prev_raw_idx = None
+                is_cut = True
+
+            indices = self.scene_indices[cur.scene_key]
+            if cur.pos >= cur.end_pos or cur.pos >= len(indices):
+                cur.scene_key = rng.choice(self.scene_keys)
+                indices = self.scene_indices[cur.scene_key]
+                start, end, is_long = self._pick_span(cur.scene_key, rng)
+                cur.pos = start
+                cur.end_pos = end
+                cur.is_long_span = is_long
+                do_reset = rng.random() < 0.5
+                cur.needs_reset = cur.needs_reset or do_reset
+                if cur.needs_reset:
+                    cur.aug_seed = rng.randint(0, 2**31 - 1)
+                else:
+                    is_cut = True
+                cur.prev_raw_idx = None
+
+            raw_idx = indices[cur.pos]
+            if (
+                cur.prev_raw_idx is not None
+                and raw_idx != cur.prev_raw_idx + 1
+                and not cur.needs_reset
+            ):
+                cur.needs_reset = True
+                cur.aug_seed = rng.randint(0, 2**31 - 1)
+
+            step_reset = cur.needs_reset
+            step_cut = is_cut and not step_reset
+            if use_held and not step_reset and not step_cut and not cur.prev_was_cut:
+                step_skip = self.held_traces[cur.scene_key][raw_idx]
+            else:
+                step_skip = False
+
+            if step_reset or step_cut:
+                cur.seg_start = raw_idx
+            out.append(
+                (
+                    (cur.scene_key, raw_idx),
+                    cur.aug_seed,
+                    step_reset,
+                    step_cut,
+                    step_skip,
+                    cur.seg_start,
+                )
+            )
+
+            cur.prev_was_cut = step_cut
+            cur.needs_reset = False
+            cur.prev_raw_idx = raw_idx
+            cur.pos += 1
+        return out
+
     def __iter__(self) -> Iterator[list[StreamSpec]]:
         rng = random.Random(
             self.seed + self.epoch * 10007 + self.rank * 100003 + self.start_index * 31
         )
         slots = [self._new_slot(rng) for _ in range(self.num_slots)]
+        # steps generated ahead of each slot's next window: a window is the
+        # next window_len + lookahead steps, and advances by window_len, so
+        # consecutive windows of a slot overlap by the look-ahead
+        pending: list[list[tuple[tuple[str, int], int, bool, bool, bool, int]]] = [
+            [] for _ in range(self.num_slots)
+        ]
+        need = self.window_len + self.lookahead
         n_batches = len(self)
 
         for batch_idx in range(n_batches):
@@ -685,105 +793,20 @@ class StatefulVideoBatchSampler(Sampler[list[StreamSpec]]):
 
             for local_i in range(self.batch_size):
                 slot_id = slot_offset + local_i
-                cur = slots[slot_id]
-
-                if not cur.needs_reset and rng.random() < self.reset_prob:
-                    cur.needs_reset = True
-                    cur.aug_seed = rng.randint(0, 2**31 - 1)
-
-                cut_step = (
-                    rng.randint(1, self.window_len - 1)
-                    if (
-                        self.window_len > 1
-                        and not cur.is_long_span
-                        and rng.random() < self.cut_prob
-                    )
-                    else -1
-                )
-
-                use_held = self.held_skip_prob >= 1.0 or (
-                    self.held_skip_prob > 0 and rng.random() < self.held_skip_prob
-                )
-
-                steps: list[tuple[str, int]] = []
-                aug_seeds: list[int] = []
-                resets: list[bool] = []
-                cuts: list[bool] = []
-                skips: list[bool] = []
-                seg_starts: list[int] = []
-
-                for t in range(self.window_len):
-                    is_cut = False
-                    if t == cut_step:
-                        next_key = rng.choice(self.scene_keys)
-                        start, end, is_long = self._pick_span(next_key, rng)
-                        cur.scene_key = next_key
-                        cur.pos = start
-                        cur.end_pos = end
-                        cur.is_long_span = is_long
-                        cur.prev_raw_idx = None
-                        is_cut = True
-
-                    indices = self.scene_indices[cur.scene_key]
-                    if cur.pos >= cur.end_pos or cur.pos >= len(indices):
-                        cur.scene_key = rng.choice(self.scene_keys)
-                        indices = self.scene_indices[cur.scene_key]
-                        start, end, is_long = self._pick_span(cur.scene_key, rng)
-                        cur.pos = start
-                        cur.end_pos = end
-                        cur.is_long_span = is_long
-                        do_reset = rng.random() < 0.5
-                        cur.needs_reset = cur.needs_reset or do_reset
-                        if cur.needs_reset:
-                            cur.aug_seed = rng.randint(0, 2**31 - 1)
-                        else:
-                            is_cut = True
-                        cur.prev_raw_idx = None
-
-                    raw_idx = indices[cur.pos]
-                    if (
-                        cur.prev_raw_idx is not None
-                        and raw_idx != cur.prev_raw_idx + 1
-                        and not cur.needs_reset
-                    ):
-                        cur.needs_reset = True
-                        cur.aug_seed = rng.randint(0, 2**31 - 1)
-
-                    step_reset = cur.needs_reset
-                    step_cut = is_cut and not step_reset
-                    if (
-                        use_held
-                        and not step_reset
-                        and not step_cut
-                        and not cur.prev_was_cut
-                    ):
-                        step_skip = self.held_traces[cur.scene_key][raw_idx]
-                    else:
-                        step_skip = False
-
-                    if step_reset or step_cut:
-                        cur.seg_start = raw_idx
-                    steps.append((cur.scene_key, raw_idx))
-                    aug_seeds.append(cur.aug_seed)
-                    resets.append(step_reset)
-                    cuts.append(step_cut)
-                    skips.append(step_skip)
-                    seg_starts.append(cur.seg_start)
-
-                    cur.prev_was_cut = step_cut
-                    cur.needs_reset = False
-                    cur.prev_raw_idx = raw_idx
-                    cur.pos += 1
-
+                queue = pending[slot_id]
+                while len(queue) < need:
+                    queue.extend(self._gen_chunk(slots[slot_id], rng))
+                win = queue[:need]
+                del queue[: self.window_len]
                 batch_specs.append(
                     StreamSpec(
                         slot_id=slot_id,
-                        steps=tuple(steps),
-                        aug_seeds=tuple(aug_seeds),
-                        reset_steps=tuple(resets),
-                        cut_steps=tuple(cuts),
-                        skip_steps=tuple(skips),
-                        seg_starts=tuple(seg_starts),
+                        steps=tuple(w[0] for w in win),
+                        aug_seeds=tuple(w[1] for w in win),
+                        reset_steps=tuple(w[2] for w in win),
+                        cut_steps=tuple(w[3] for w in win),
+                        skip_steps=tuple(w[4] for w in win),
+                        seg_starts=tuple(w[5] for w in win),
                     )
                 )
 

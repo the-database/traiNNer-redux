@@ -1,3 +1,4 @@
+import itertools
 from pathlib import Path
 from typing import Any
 
@@ -469,3 +470,138 @@ def test_v2_gradients_reach_memory_path(alignment: str) -> None:
     for n in names:
         g = params[n].grad
         assert g is not None and g.abs().sum() > 0, n
+
+
+def _v3_pair(lookahead: int = 2) -> tuple[Any, Any]:
+    from traiNNer.archs.recurrent_wrapper_arch import (
+        recurrent_wrapper_v2,
+        recurrent_wrapper_v3,
+    )
+
+    torch.manual_seed(0)
+    v2 = recurrent_wrapper_v2(scale=2, hidden_channels=16).eval()
+    torch.nn.init.normal_(v2.fuse_in.weight, std=1e-2)  # as after some training
+    v3 = recurrent_wrapper_v3(scale=2, hidden_channels=16, lookahead=lookahead).eval()
+    res = v3.load_state_dict(v2.state_dict(), strict=False)
+    assert not res.unexpected_keys
+    assert all(k.startswith(("look_", "fuse_look")) for k in res.missing_keys)
+    return v2, v3
+
+
+def test_v3_is_v2_at_init() -> None:
+    v2, v3 = _v3_pair()
+    x = torch.randn(1, 6, 3, 64, 64)
+    reset = torch.zeros(1, 6, dtype=torch.bool)
+    reset[0, 3] = True
+    with torch.no_grad():
+        y2, s2 = v2.forward_sequence(x[:, :4], reset_mask=reset[:, :4])
+        y3, s3 = v3.forward_sequence(x, reset_mask=reset, n_out=4)
+    # the look-ahead fusion is zero-initialised: a v2 (arm C) checkpoint loads
+    # into v3 and gives exactly v2's output
+    assert y3.shape == (1, 4, 3, 128, 128)
+    assert torch.allclose(y2, y3, atol=1e-5)
+    assert torch.allclose(s2.h, s3.h, atol=1e-5)
+
+
+def test_v3_lookahead_reach_and_scene_boundary() -> None:
+    _, v3 = _v3_pair(lookahead=2)
+    torch.nn.init.normal_(v3.fuse_look.weight, std=1e-2)  # as after some training
+    x = torch.randn(1, 7, 3, 64, 64)
+
+    def run(xx: torch.Tensor, reset: torch.Tensor | None = None) -> torch.Tensor:
+        with torch.no_grad():
+            return v3.forward_sequence(xx, reset_mask=reset)[0]
+
+    y = run(x)
+    x5 = x.clone()
+    x5[:, 5] += 1.0
+    y5 = run(x5)
+    # frame 5 is within reach of frames 3 and 4 (and later), not of 0..2
+    assert torch.equal(y[:, :3], y5[:, :3])
+    assert not torch.allclose(y[:, 3], y5[:, 3])
+    # a reset at frame 4 (new scene): frames 0..3 never see frames 4.. ahead
+    reset = torch.zeros(1, 7, dtype=torch.bool)
+    reset[0, 0] = reset[0, 4] = True
+    yr, yr5 = run(x, reset), run(x5, reset)
+    assert torch.equal(yr[:, :4], yr5[:, :4])
+    # ...while the new scene's first frame sees its next frames
+    assert not torch.allclose(yr[:, 4], yr5[:, 4])
+
+
+def test_v3_overlapping_windows_match_one_pass() -> None:
+    _, v3 = _v3_pair(lookahead=2)
+    torch.nn.init.normal_(v3.fuse_look.weight, std=1e-2)
+    x = torch.randn(1, 10, 3, 64, 64)
+    with torch.no_grad():
+        y_all, _ = v3.forward_sequence(x)
+        # stream in windows of 3 output frames plus 2 look-ahead frames
+        outs, state, p = [], None, 0
+        while p < 10:
+            n = min(3, 10 - p)
+            y, state = v3.forward_sequence(x[:, p : p + n + 2], state=state, n_out=n)
+            outs.append(y)
+            p += n
+    assert torch.allclose(torch.cat(outs, 1), y_all, atol=1e-5)
+
+
+def test_v3_gradients_reach_lookahead_branch() -> None:
+    _, v3 = _v3_pair(lookahead=2)
+    v3.train()
+    torch.nn.init.normal_(v3.fuse_look.weight, std=1e-2)
+    y = v3(torch.randn(2, 5, 3, 64, 64), use_checkpoint=True, n_out=3)
+    assert y.shape[1] == 3
+    y.mean().backward()
+    params = dict(v3.named_parameters())
+    for n in [
+        "fuse_look.weight",
+        "look_gate.weight",
+        "look_cand.weight",
+        "look_update.weight",
+        "look_reset.weight",
+        "look_embed.0.weight",
+        "reset_gate.weight",
+    ]:
+        g = params[n].grad
+        assert g is not None and g.abs().sum() > 0, n
+
+
+def test_sampler_lookahead_windows_overlap() -> None:
+    scenes = {
+        f"scene_{i}": [(f"lq_{i}_{j}.png", f"hr_{i}_{j}.png") for j in range(40)]
+        for i in range(3)
+    }
+    sampler = StatefulVideoBatchSampler(
+        scenes=scenes,
+        batch_size=2,
+        window_len=5,
+        reset_prob=0.3,
+        cut_prob=0.3,
+        batches_per_epoch=30,
+        seed=3,
+        precompute_held_traces=False,
+        lookahead=2,
+    )
+    batches = list(sampler)
+    for slot in range(2):
+        wins = [b[slot] for b in batches]
+        for w in wins:
+            assert len(w.steps) == 7
+        for a, b in itertools.pairwise(wins):
+            # the next window starts where this one's output ends: its first
+            # two frames are this window's look-ahead, flags and all
+            for f in (
+                "steps",
+                "aug_seeds",
+                "reset_steps",
+                "cut_steps",
+                "skip_steps",
+                "seg_starts",
+            ):
+                assert getattr(a, f)[5:] == getattr(b, f)[:2], f
+        # the output frames form one continuous stream
+        stream = [s for w in wins for s in w.steps[:5]]
+        resets = [r for w in wins for r in w.reset_steps[:5]]
+        cuts = [c for w in wins for c in w.cut_steps[:5]]
+        for i in range(1, len(stream)):
+            if not (resets[i] or cuts[i]) and stream[i][0] == stream[i - 1][0]:
+                assert stream[i][1] == stream[i - 1][1] + 1

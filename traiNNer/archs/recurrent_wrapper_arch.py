@@ -831,3 +831,424 @@ def recurrent_wrapper_v2(
         flow_aux_anneal_iters=flow_aux_anneal_iters,
         flow_sup_weight=flow_sup_weight,
     )
+
+
+class RecurrentWrapperV3(RecurrentWrapperV2):
+    """``RecurrentWrapperV2`` plus a bounded look-ahead branch.
+
+    The forward memory (v2's) carries the past. A light backward ConvGRU runs
+    over the next ``lookahead`` frames, from ``t + lookahead`` down to ``t + 1``,
+    on a per-frame embedding at the backbone's trunk resolution, aligned frame
+    to frame by the shared flow net; its state, aligned to ``t`` and gated by
+    occlusion, enters the trunk through a second zero-initialised fusion (so at
+    initialisation the network is exactly v2). The branch never crosses a reset
+    (a new scene), so the first frame of a scene already sees that scene's next
+    frames, and at a scene's or a clip's end it sees as many as exist.
+
+    Each frame's embedding and its flow to the next frame are computed once;
+    only the small backward cell is rerun, ``lookahead`` steps per output
+    frame. ``forward_sequence`` outputs the first ``n_out`` input frames and
+    uses the rest as look-ahead only; the returned state is the forward state
+    after the last output frame, so a stream is processed in windows that
+    overlap by ``lookahead`` frames.
+    """
+
+    def __init__(
+        self,
+        backbone: dict[str, Any] | None = None,
+        scale: int = 2,
+        hidden_channels: int = 64,
+        flow_base_ch: int = 32,
+        gate_kernel_size: int = 3,
+        align: int = 32,
+        alignment: str = "flow",
+        dcn_groups: int = 8,
+        dcn_max_residue: float = 10.0,
+        lookahead: int = 3,
+        lookahead_channels: int = 32,
+        flow_aux_weight: float = 0.1,
+        flow_aux_smooth_weight: float = 0.1,
+        flow_aux_anneal_iters: int = 100000,
+        flow_sup_weight: float = 0.0,
+    ) -> None:
+        super().__init__(
+            backbone=backbone,
+            scale=scale,
+            hidden_channels=hidden_channels,
+            flow_base_ch=flow_base_ch,
+            gate_kernel_size=gate_kernel_size,
+            align=align,
+            alignment=alignment,
+            dcn_groups=dcn_groups,
+            dcn_max_residue=dcn_max_residue,
+            flow_aux_weight=flow_aux_weight,
+            flow_aux_smooth_weight=flow_aux_smooth_weight,
+            flow_aux_anneal_iters=flow_aux_anneal_iters,
+            flow_sup_weight=flow_sup_weight,
+        )
+        if lookahead < 0:
+            raise ValueError(f"lookahead must be >= 0, got {lookahead}")
+        self.lookahead = lookahead
+        self.lookahead_channels = lookahead_channels
+        s = self.trunk_stride
+        c_b, c_f = lookahead_channels, self.feat_channels
+        k, p = gate_kernel_size, gate_kernel_size // 2
+        self.look_embed = nn.Sequential(
+            nn.Conv2d(3, c_b, 3, s, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(c_b, c_b, 3, 1, 1),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+        for m in self.look_embed:
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, a=0.2, nonlinearity="leaky_relu")
+                nn.init.zeros_(m.bias)
+        # backward cell: occlusion-aware reset, candidate, convex update
+        self.look_reset = nn.Conv2d(c_b + 3 + c_b, c_b, k, 1, p)
+        self.look_cand = nn.Conv2d(2 * c_b, c_b, k, 1, p)
+        self.look_update = nn.Conv2d(2 * c_b, c_b, k, 1, p)
+        # gate on the look-ahead state once it is aligned to the output frame
+        self.look_gate = nn.Conv2d(c_b + 3 + c_b, c_b, k, 1, p)
+        self.fuse_look = nn.Conv2d(c_f + c_b, c_f, k, 1, p)
+        nn.init.zeros_(self.fuse_look.weight)
+        nn.init.zeros_(self.fuse_look.bias)
+
+    def _to_trunk(self, x: Tensor, like: Tensor) -> Tensor:
+        if x.shape[-2:] == like.shape[-2:]:
+            return x
+        return F.interpolate(
+            x, size=like.shape[-2:], mode="bilinear", align_corners=False
+        )
+
+    def _look_cell(self, e: Tensor, occ: Tensor, b_al: Tensor) -> Tensor:
+        r = torch.sigmoid(self.look_reset(torch.cat([e, occ, b_al], dim=1)))
+        bh = r * b_al
+        gin = torch.cat([e, bh], dim=1)
+        z = torch.sigmoid(self.look_update(gin))
+        return (1.0 - z) * bh + z * torch.tanh(self.look_cand(gin))
+
+    def forward_step_look(
+        self,
+        x_t: Tensor,
+        pyr_t: tuple[Tensor, Tensor, Tensor],
+        x_anchor: Tensor,
+        pyr_anchor: tuple[Tensor, Tensor, Tensor],
+        h_prev: Tensor,
+        valid_mask: Tensor,
+        look: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """v2's step with the gated look-ahead state ``look`` (trunk resolution)
+        fused into the trunk. Returns ``(y_t, h_next, x_warped, flow_full)``."""
+        s = self.trunk_stride
+        flow_full, _flow1 = self.flow_net(pyr_anchor, pyr_t)
+        x_warped = warp_frame(x_anchor, flow_full)
+        occ = (x_t - x_warped).abs()
+        mask_lr = (
+            F.interpolate(valid_mask, scale_factor=s, mode="nearest")
+            if s > 1
+            else valid_mask
+        )
+        emb = self.lr_embed(x_t)
+        h_al = self._align_hidden(h_prev, flow_full, emb) * mask_lr
+        r_gate = torch.sigmoid(self.reset_gate(torch.cat([emb, occ, h_al], dim=1)))
+        h_reset = r_gate * h_al
+
+        feat_shallow = self.backbone.extract_features(x_t)
+        h_trunk = F.pixel_unshuffle(h_reset, s) if s > 1 else h_reset
+        feat_fused = (
+            feat_shallow
+            + self.fuse_in(torch.cat([feat_shallow, h_trunk], dim=1))
+            + self.fuse_look(torch.cat([feat_shallow, look], dim=1))
+        )
+        feat_deep = self.backbone.forward_body(feat_fused)
+        y_t = self.backbone.forward_tail(feat_deep, x_t)
+
+        deep_lr = F.pixel_shuffle(feat_deep, s) if s > 1 else feat_deep
+        gin = torch.cat([deep_lr, h_reset], dim=1)
+        h_cand = torch.tanh(self.state_cand(gin))
+        z_gate = torch.sigmoid(self.update_gate(gin))
+        h_next = ((1.0 - z_gate) * h_reset + z_gate * h_cand) * mask_lr
+        return y_t, h_next, x_warped, flow_full
+
+    def _step_look_for_ckpt(
+        self,
+        x_t: Tensor,
+        q0: Tensor,
+        q1: Tensor,
+        q2: Tensor,
+        x_anchor: Tensor,
+        p0: Tensor,
+        p1: Tensor,
+        p2: Tensor,
+        h_prev: Tensor,
+        valid_mask: Tensor,
+        look: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        return self.forward_step_look(
+            x_t, (q0, q1, q2), x_anchor, (p0, p1, p2), h_prev, valid_mask, look
+        )
+
+    def forward_sequence(
+        self,
+        x: Tensor,
+        state: RecurrentState | None = None,
+        reset_mask: Tensor | None = None,
+        skip_mask: Tensor | None = None,
+        cut_mask: Tensor | None = None,
+        use_checkpoint: bool = False,
+        cam_flow: Tensor | None = None,
+        n_out: int | None = None,
+    ) -> tuple[Tensor, RecurrentState]:
+        """Output the first ``n_out`` frames of ``x`` (default: all of them);
+        frames after those serve as look-ahead only. Masks cover all input
+        frames: a reset on a look-ahead frame stops the look-ahead there."""
+        b, t_in, _c, orig_h, orig_w = x.shape
+        n_out = t_in if n_out is None else n_out
+        if not 1 <= n_out <= t_in:
+            raise ValueError(f"n_out must be in [1, {t_in}], got {n_out}")
+        out_h, out_w = orig_h * self.upscale, orig_w * self.upscale
+        dev = x.device
+        k = self.lookahead
+        t_used = min(t_in, n_out + k)  # frames anything here depends on
+
+        compute_aux = (
+            self.training and self.flow_aux_weight > 0 and not self._flow_aux_ended
+        )
+        aux_sum: Tensor | None = None
+        aux_count = 0
+        self.flow_aux_loss = None
+        compute_sup = (
+            self.training and self.flow_sup_weight > 0 and cam_flow is not None
+        )
+        sup_sum: Tensor | None = None
+        sup_count = 0
+        self.flow_sup_loss = None
+
+        # per-frame work, done once: padding, flow pyramid, look embedding
+        pads = [self.pad_frame(x[:, j]) for j in range(t_used)]
+        xs = [p[0] for p in pads]
+        valid = pads[0][1]
+        pyrs = [self.flow_net.encode(xp) for xp in xs]
+        s = self.trunk_stride
+        embs: list[Tensor] = []
+        back: list[
+            tuple[Tensor, Tensor]
+        ] = []  # frame j -> j+1: (flow_trunk, occ_trunk)
+        if k > 0:
+            embs = [self.look_embed(xp) for xp in xs]
+            for j in range(t_used - 1):
+                ff, f1 = self.flow_net(pyrs[j + 1], pyrs[j])
+                occ = (xs[j] - warp_frame(xs[j + 1], ff)).abs()
+                back.append((f1 if s == 2 else ff, self._to_trunk(occ, embs[j])))
+
+        def keep(j: int) -> Tensor:
+            """1 where frame j+1 continues frame j's scene (no reset at j+1)."""
+            if reset_mask is None:
+                return torch.ones((b, 1, 1, 1), device=dev, dtype=x.dtype)
+            return (~reset_mask[:, j + 1]).to(x.dtype).view(b, 1, 1, 1)
+
+        def look_at(t: int) -> Tensor:
+            """Gated look-ahead state for output frame t (zeros without one)."""
+            top = min(t + k, t_used - 1)
+            if k == 0 or top <= t:
+                return (
+                    torch.zeros_like(embs[t])
+                    if embs
+                    else torch.zeros(
+                        (b, self.lookahead_channels, *valid.shape[-2:]),
+                        device=dev,
+                        dtype=x.dtype,
+                    )
+                )
+            bstate: Tensor | None = None
+            for j in range(top, t, -1):
+                if bstate is None:
+                    b_al = torch.zeros_like(embs[j])
+                    occ = torch.zeros_like(back[0][1])
+                else:
+                    fl, occ = back[j]
+                    b_al = warp_frame(bstate, fl) * valid * keep(j)
+                bstate = self._look_cell(embs[j], occ, b_al)
+            assert bstate is not None
+            fl, occ = back[t]
+            l_al = warp_frame(bstate, fl) * valid * keep(t)
+            g = torch.sigmoid(self.look_gate(torch.cat([embs[t], occ, l_al], dim=1)))
+            return g * l_al
+
+        outputs: list[Tensor] = []
+        for t in range(n_out):
+            x_pad, valid_mask = xs[t], valid
+            rm_t: Tensor | None = reset_mask[:, t] if reset_mask is not None else None
+
+            if state is None:
+                state = RecurrentState(
+                    x_anchor=x_pad,
+                    pyr_anchor=pyrs[t],
+                    h=self.init_state(x_pad).h,
+                    y_prev=None,
+                )
+                is_reset = torch.ones(b, dtype=torch.bool, device=dev)
+            elif rm_t is not None and bool(rm_t.any()):
+                rm4 = rm_t.view(b, 1, 1, 1)
+                state = RecurrentState(
+                    x_anchor=torch.where(rm4, x_pad, state.x_anchor),
+                    pyr_anchor=(
+                        torch.where(rm4, pyrs[t][0], state.pyr_anchor[0]),
+                        torch.where(rm4, pyrs[t][1], state.pyr_anchor[1]),
+                        torch.where(rm4, pyrs[t][2], state.pyr_anchor[2]),
+                    ),
+                    h=torch.where(rm4, torch.zeros_like(state.h), state.h),
+                    y_prev=None if bool(rm_t.all()) else state.y_prev,
+                )
+                is_reset = rm_t
+            else:
+                is_reset = torch.zeros(b, dtype=torch.bool, device=dev)
+
+            if skip_mask is not None and state.y_prev is not None:
+                eff_skip = skip_mask[:, t] & (~is_reset)
+            else:
+                eff_skip = torch.zeros(b, dtype=torch.bool, device=dev)
+            if state.y_prev is not None and bool(eff_skip.all()):
+                outputs.append(state.y_prev)
+                continue
+
+            look = look_at(t)
+            if use_checkpoint and self.training and torch.is_grad_enabled():
+                y_full, h_next, x_warped, flow_full = grad_checkpoint(
+                    self._step_look_for_ckpt,
+                    x_pad,
+                    *pyrs[t],
+                    state.x_anchor,
+                    *state.pyr_anchor,
+                    state.h,
+                    valid_mask,
+                    look,
+                    use_reentrant=False,
+                )
+            else:
+                y_full, h_next, x_warped, flow_full = self.forward_step_look(
+                    x_pad,
+                    pyrs[t],
+                    state.x_anchor,
+                    state.pyr_anchor,
+                    state.h,
+                    valid_mask,
+                    look,
+                )
+            y_crop = y_full[:, :, :out_h, :out_w]
+
+            if compute_aux:
+                is_cut = (
+                    cut_mask[:, t]
+                    if cut_mask is not None
+                    else torch.zeros(b, dtype=torch.bool, device=dev)
+                )
+                active = (~is_reset) & (~eff_skip) & (~is_cut)
+                if bool(active.any()):
+                    xw_u = x_warped[active, :, :orig_h, :orig_w]
+                    xp_u = x_pad[active, :, :orig_h, :orig_w]
+                    fl_u = flow_full[active, :, :orig_h, :orig_w]
+                    step_aux = (xw_u - xp_u).abs().mean() + (
+                        self.flow_aux_smooth_weight * flow_smoothness(fl_u, xp_u)
+                    )
+                    aux_sum = step_aux if aux_sum is None else aux_sum + step_aux
+                    aux_count += 1
+            if compute_sup:
+                assert cam_flow is not None
+                sup = (cam_flow[:, t, 0] > 0) & (~is_reset) & (~eff_skip)
+                if bool(sup.any()):
+                    step_sup = camera_flow_loss(
+                        flow_full[sup, :, :orig_h, :orig_w].float(),
+                        cam_flow[sup, t, 1:],
+                    )
+                    sup_sum = step_sup if sup_sum is None else sup_sum + step_sup
+                    sup_count += 1
+
+            if state.y_prev is not None and bool(eff_skip.any()):
+                sm4 = eff_skip.view(b, 1, 1, 1)
+                y_crop = torch.where(sm4, state.y_prev, y_crop)
+                state = RecurrentState(
+                    x_anchor=torch.where(sm4, state.x_anchor, x_pad),
+                    pyr_anchor=(
+                        torch.where(sm4, state.pyr_anchor[0], pyrs[t][0]),
+                        torch.where(sm4, state.pyr_anchor[1], pyrs[t][1]),
+                        torch.where(sm4, state.pyr_anchor[2], pyrs[t][2]),
+                    ),
+                    h=torch.where(sm4, state.h, h_next),
+                    y_prev=y_crop,
+                )
+            else:
+                state = RecurrentState(
+                    x_anchor=x_pad, pyr_anchor=pyrs[t], h=h_next, y_prev=y_crop
+                )
+            outputs.append(y_crop)
+
+        if aux_sum is not None and aux_count > 0:
+            self.flow_aux_loss = aux_sum / aux_count
+        if sup_sum is not None and sup_count > 0:
+            self.flow_sup_loss = sup_sum / sup_count
+        assert state is not None
+        return torch.stack(outputs, dim=1), state
+
+    def forward(
+        self,
+        x: Tensor,
+        state: RecurrentState | None = None,
+        reset_mask: Tensor | None = None,
+        skip_mask: Tensor | None = None,
+        cut_mask: Tensor | None = None,
+        use_checkpoint: bool = False,
+        return_state: bool = False,
+        cam_flow: Tensor | None = None,
+        n_out: int | None = None,
+    ) -> Tensor | tuple[Tensor, RecurrentState]:
+        y_seq, next_state = self.forward_sequence(
+            x,
+            state=state,
+            reset_mask=reset_mask,
+            skip_mask=skip_mask,
+            cut_mask=cut_mask,
+            use_checkpoint=use_checkpoint,
+            cam_flow=cam_flow,
+            n_out=n_out,
+        )
+        if return_state:
+            return y_seq, next_state
+        return y_seq
+
+
+@ARCH_REGISTRY.register()
+def recurrent_wrapper_v3(
+    backbone: dict[str, Any] | None = None,
+    scale: int = 2,
+    hidden_channels: int = 64,
+    flow_base_ch: int = 32,
+    gate_kernel_size: int = 3,
+    align: int = 32,
+    alignment: str = "flow",
+    dcn_groups: int = 8,
+    dcn_max_residue: float = 10.0,
+    lookahead: int = 3,
+    lookahead_channels: int = 32,
+    flow_aux_weight: float = 0.1,
+    flow_aux_smooth_weight: float = 0.1,
+    flow_aux_anneal_iters: int = 100000,
+    flow_sup_weight: float = 0.0,
+) -> RecurrentWrapperV3:
+    return RecurrentWrapperV3(
+        backbone=backbone,
+        scale=scale,
+        hidden_channels=hidden_channels,
+        flow_base_ch=flow_base_ch,
+        gate_kernel_size=gate_kernel_size,
+        align=align,
+        alignment=alignment,
+        dcn_groups=dcn_groups,
+        dcn_max_residue=dcn_max_residue,
+        lookahead=lookahead,
+        lookahead_channels=lookahead_channels,
+        flow_aux_weight=flow_aux_weight,
+        flow_aux_smooth_weight=flow_aux_smooth_weight,
+        flow_aux_anneal_iters=flow_aux_anneal_iters,
+        flow_sup_weight=flow_sup_weight,
+    )
