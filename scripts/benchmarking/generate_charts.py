@@ -1,9 +1,12 @@
 import csv
+from pathlib import Path
 from typing import cast
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+
+RESOURCES_DIR = Path(__file__).resolve().parents[2] / "docs" / "source" / "resources"
 
 
 def process_table(df: pd.DataFrame) -> pd.DataFrame:
@@ -65,7 +68,7 @@ def plot_scatter(df: pd.DataFrame, scale: int, size: str) -> None:
         which="minor", linestyle="-", linewidth=0.5, color="gray", alpha=0.25
     )  # Dashed minor gridlines
     plt.minorticks_on()
-    plt.savefig(f"docs/source/resources/benchmark{scale}x_{size.lower()}.png")
+    plt.savefig(RESOURCES_DIR / f"benchmark{scale}x_{size.lower()}.png")
 
 
 def plot_single(df: pd.DataFrame, scale: int, key: str) -> None:
@@ -89,7 +92,7 @@ def plot_single(df: pd.DataFrame, scale: int, key: str) -> None:
 
 def main() -> None:
     for scale in [4, 3, 2]:
-        file_path = f"docs/source/resources/benchmark{scale}x.csv"
+        file_path = RESOURCES_DIR / f"benchmark{scale}x.csv"
 
         with open(file_path, newline="") as f:
             reader = csv.DictReader(f)

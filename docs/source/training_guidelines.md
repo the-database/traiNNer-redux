@@ -113,6 +113,8 @@ A numbered checkpoint records the last completed window and the per-rank sampler
 
 Older states resume at the start of their saved epoch. With a fixed manual seed, new sessions restart their augmentation RNG streams. The saved sampler position restores image order, while exact continuation of stochastic crops, flips and degradations would also require their RNG state.
 
+On resume, schedulers keep the settings from the current config (milestones, `T_max`, periods, the optimizer `lr`, and so on) and restore only their progress. When a setting differs from the saved state, a warning names each change and the learning rate at the resumed iteration, which is recomputed by stepping the configured schedule up to that iteration, with the configured `warmup_iter`. KneeLR takes `total_steps` from `total_iter` and `peak_lr` from the `optim_g` lr, so extending `total_iter` or changing that lr is reported as the cause of a KneeLR change. Only settings found in both the saved state and the configured scheduler are compared. A change of scheduler type is reported and applied as well, for training states saved since this change; older states don't record the type. Moving a milestone before the resumed iteration applies its decay right away; moving it after undoes the decay. WarmupStableDecayLR doesn't save its settings, so its changes are only reported when they change the learning rate at the resumed iteration; they apply either way. A change to `warmup_iter` alone is not detected: the learning rate at the resumed iteration stays the saved one, and the new `warmup_iter` only applies to the iterations after it. When adaptive_d skipped discriminator updates, the saved state doesn't record which ones, so the recomputation for the discriminator assumes they were the first iterations; this only makes a difference with `warmup_iter`. Adding or removing a scheduler between saving and resuming isn't supported. `restart_scheduler` is deprecated and ignored, and can be deleted from the config.
+
 ### Training speed across image SR architectures
 
 #### Controlled measurements of the code changes
@@ -181,7 +183,7 @@ When training a perceptual model, a pretrain model should always be used for the
 
 1. Train a perceptual model with degradations:
    - Download an official pretrain for the architecture you want to train, and move it to `experiments/pretrained_models`
-   - Open the `*_gan.yml` template and set the `pretrain_network_g` path to the pretrain you downloaded
+   - Create a config from the GAN template with `python train.py --new <variant> --gan --name <name>` (see [Getting Started](getting_started.md)), open the created config in `options/train/<ARCH>/` and set the `pretrain_network_g` path to the pretrain you downloaded
 
 ## Training a Perceptual Model from Scratch
 
@@ -198,14 +200,14 @@ While using an existing pretrain is recommended when training a perceptual model
    - This model is your 2x fidelity pretrain
 2. Train 4x bicubic:
    - Use the 2x pretrain from the previous step as a pretrain for this 4x model, with `strict_load_g` set to `False`
-   - The LR images are bicubic downcsales of the HR images
+   - The LR images are bicubic downscales of the HR images
    - Only Charbonnier loss is enabled
    - The same batch and lq crop size (`lq_size`) from the 2x training settings are used for the 4x training settings. The training settings of the official paper models are a safe choice for scheduler milestones and total iterations. The milestones and total iterations are usually cut in half from the previous step.
        - This model is trained until distortion validation metrics (PSNR and SSIM) peak, which is often at least 250,000 iterations, depending on the architecture.
        - The learning rate typically is reduced to 1e-4 when finetuning.
    - This model is your 4x fidelity pretrain
 
-3. Train 4x with degadations
+3. Train 4x with degradations
    - Use the 4x pretrain from the previous step as a pretrain for this 4x model, with `strict_load_g` set to `True`
    - The LR images are degraded with the types of degradations you want the model to handle, such as JPEG or h264
    - All of the typical losses are enabled for this step: MSSIM, Perceptual, HSLuv, GAN
