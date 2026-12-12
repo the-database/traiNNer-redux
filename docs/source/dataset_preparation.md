@@ -4,17 +4,6 @@ A super resolution model learns from pairs of images: a high resolution image (H
 
 If you train with on-the-fly degradations (a config made with `--otf`), training makes the LR images itself and you only need HR images. See "HR-only datasets" below.
 
-## Running the scripts
-
-The scripts are in `scripts/data_preparation/`. Run them from the `traiNNer-redux` folder with the virtual environment active:
-
-- Linux: `source venv/bin/activate`
-- Windows (PowerShell or cmd): `venv\Scripts\activate`
-
-The commands on this page are the same on Linux and Windows. Forward slashes work in paths on both, and every command fits on one line, so it works in any shell. Each script lists all of its options with `--help`, for example `python scripts/data_preparation/convert_to_vips.py --help`.
-
-Scripts with a `--workers` option work on several images at once; `--workers N` sets how many.
-
 ## Folder layout
 
 Keep the HR and LR images in two folders, with the same file names:
@@ -46,8 +35,7 @@ Training lists every file below each folder, including subfolders, and pairs the
 - With the default `filename_tmpl: "{}"`, every HR file needs an LR file and every LR file needs an HR file. Training stops with an error listing the first few files without a partner.
 - With a template, such as `filename_tmpl: "{}x4"` for DIV2K, where the LR file of `0001.png` is `0001x4.png`, each HR file looks for the LR file the template names. The template applies to the file name, not the subfolder. HR files without a match are skipped with one warning (training stops if none match), and LR files that no HR file names aren't used.
 - Sidecar files are left out on both sides: `Thumbs.db`, `desktop.ini`, files named `license`, `readme` or `copying`, and files ending in `.txt`, `.md`, `.json`, `.csv`, `.yml`, `.yaml`, `.xml`, `.ini`, `.db` or `.log`.
-- When two files in one folder share a name apart from the extension, such as `0001.png` and `0001.jpg`, only one is used with the default `filename_tmpl: "{}"`: an image wins over a non-image, and otherwise the name that sorts last (`0001.png`). With another template, both HR images are used, each paired with the same LR file, so that image counts twice; in the LR folder only one is used, by the same rule. Either way, rename or remove the other one.
-- A file whose name starts with a dot, such as `.DS_Store` from macOS or `._0001.png`, makes training stop at startup with `NotADirectoryError`: the folder scan tries to open it as a folder. Delete these files.
+- Two files in one folder that share a name apart from the extension, such as `0001.png` and `0001.jpg`, clash: rename or remove one of them.
 
 ## Supported image formats
 
@@ -62,38 +50,17 @@ Use lossless formats (PNG, or `.v`, see below) for HR images. JPEG artifacts in 
 
 ## Zip archives, `.v` files and manifests
 
-These change how training reads a dataset that is already prepared:
-
-- **Zip archives.** `dataroot_gt` and `dataroot_lq` can point at uncompressed zip files (Store, compression level 0) instead of folders, which keeps a dataset of millions of small files in two files. Compressed zips are rejected. When the files in the archive sit in a folder named after their role, such as `hr/` and `lr/`, training strips that folder before pairing. With 7-Zip (`7z`, which on Windows is in the 7-Zip install folder), run this in the folder that holds `hr`, and the same for the LR folder:
-
-  ```bash
-  7z a -tzip -mx0 hr.zip hr
-  ```
-
-- **libvips `.v` files** load much faster than PNG, at the cost of disk space. Convert the HR and LR folders separately; see [Training guidelines](training_guidelines.md) for the measurements and trade-offs:
-
-  ```bash
-  python scripts/data_preparation/convert_to_vips.py datasets/train/mydata/hr datasets/train/mydata/hr_v
-  ```
-
-  `.v` files can't be read from inside a zip.
-
-- **Manifests** list each training pair once with a repeat count, to give some kinds of images a larger share of each epoch. `scripts/data_preparation/symlinks_to_manifest.py` converts folders of symlinks into a manifest. The format and options are described in [Training guidelines](training_guidelines.md), under "Weighting categories with a manifest".
+For large datasets, `dataroot_gt` and `dataroot_lq` can also point at uncompressed zip archives (see the [config reference](config_reference.md)), and libvips `.v` files and manifests make loading faster or give some images a larger share of each epoch; see [Training guidelines](training_guidelines.md).
 
 ## `meta_info` files
 
-A dataset can list its images in a text file with `meta_info: path/to/file.txt` instead of scanning the folders. Each line names one image; only the text before the first space is used, so a line such as `0001.png (512,512,3)` reads as `0001.png`.
-
-- For a paired image dataset, the name is the HR file's path below `dataroot_gt`. The LR file is `filename_tmpl` applied to the HR file name without its folder, with the HR file's extension, directly in `dataroot_lq`: the line `city/0003.png` reads `dataroot_gt/city/0003.png` and `dataroot_lq/0003.png`. File names aren't checked when the list is read, so a wrong name fails when training loads it.
-- For an HR-only dataset, each name is read below every `dataroot_gt` folder.
-
-`scripts/data_preparation/generate_meta_info_multidirectory_lr.py` writes lines of the form `hr_path, lr_path`, which `meta_info` can't read (it takes `hr_path,` with the comma as the name), so don't use its output with `meta_info`. Scanning folders needs no list, so most datasets don't need `meta_info` at all.
+A dataset can list its images in a text file with the `meta_info` option instead of scanning its folders, but scanning folders needs no list, so most datasets don't need it.
 
 ## HR-only datasets
 
 Configs made with `--otf` (on-the-fly degradations, `high_order_degradation: true`) and the `SingleGtDataset` type read only HR images and make the LR images during training. Set `dataroot_gt` and leave out `dataroot_lq`.
 
-These datasets read every file in the folder, without leaving out sidecar files, so remove text files and other non-images from the HR folders. Images smaller than the HR patch (`gt_size`, or `lq_size` times the scale) are padded with black to fit, so part of each crop is black. The on-the-fly dataset crops the patch size plus 32 pixels before it degrades the crop, and pads images smaller than that, so its HR images should be at least the patch size plus 32 pixels on each side.
+Images smaller than the HR patch (`gt_size`, or `lq_size` times the scale) are padded with black to fit, so part of each crop is black. The on-the-fly dataset crops the patch size plus 32 pixels before it degrades the crop, and pads images smaller than that, so its HR images should be at least the patch size plus 32 pixels on each side.
 
 ## Validation datasets
 
