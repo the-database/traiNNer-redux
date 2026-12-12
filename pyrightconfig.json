@@ -3,7 +3,9 @@
 		// "traiNNer"
 	],
 	"exclude": [
-		"**/__pycache__"
+		"**/__pycache__",
+		// pip install . (without -e) copies the package to build/lib
+		"build"
 	],
 	"ignore": [],
 	"typeCheckingMode": "standard",

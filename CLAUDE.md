@@ -18,12 +18,13 @@ pytest tests/test_archs/test_archs.py -k "span"
 
 python train.py --new span_s --scale 2 --name 2x_test   # creates options/train/SPAN/2x_test.yml from a template
 python train.py -opt options/train/SPAN/2x_test.yml
-# test and onnx configs: copy the template out of options/_templates first (loading a template is rejected)
-cp options/_templates/test/SPAN/SPAN_S.yml options/test/SPAN/SPAN_S.yml
-python test.py -opt options/test/SPAN/SPAN_S.yml
-cp options/_templates/onnx/SPAN/SPAN_S.yml options/onnx/SPAN/SPAN_S.yml
-python convert_to_onnx.py -opt options/onnx/SPAN/SPAN_S.yml
+python test.py --new span_s --scale 2 --name 2x_test           # creates options/test/SPAN/2x_test.yml
+python test.py -opt options/test/SPAN/2x_test.yml
+python convert_to_onnx.py --new span_s --scale 2 --name 2x_test # creates options/onnx/SPAN/2x_test.yml
+python convert_to_onnx.py -opt options/onnx/SPAN/2x_test.yml
 ```
+
+Keep `-e` in every `pip install` of this repo: a plain `pip install .` installs a copy of `traiNNer` in site-packages, which scripts in `scripts/` and `pytest` import instead of the repo and `git pull` doesn't update.
 
 The checked-in sample dataset in `datasets/` lets shipped configs run without any data prep. Output is written to `experiments/<name>/` (train) or `results/<name>/` (test).
 
@@ -33,7 +34,7 @@ The checked-in sample dataset in `datasets/` lets shipped configs run without an
 
 **Arch registries.** `build_network` checks `SPANDREL_REGISTRY` first (state dicts must stay Spandrel-loadable), then `ARCH_REGISTRY` (traiNNer-only), then `TESTARCH_REGISTRY` (experimental, undocumented). Arch files are self-contained: never import from another `*_arch.py`; copy the shared code instead.
 
-**Config.** YAML is decoded into strict msgspec Structs (`traiNNer/utils/redux_options.py`, `forbid_unknown_fields`), so every new YAML key needs a Struct field. Derived values are filled in by `traiNNer/utils/options.py`. The parsed config is a global singleton (`traiNNer/utils/config.py`). Loading a config from `options/_templates/` is rejected. User configs live in `options/train/<ARCH>/`, which is gitignored; `train.py --new` creates them from a template (`create_train_config` in `options.py`).
+**Config.** YAML is decoded into strict msgspec Structs (`traiNNer/utils/redux_options.py`, `forbid_unknown_fields`), so every new YAML key needs a Struct field. Derived values are filled in by `traiNNer/utils/options.py`. The parsed config is a global singleton (`traiNNer/utils/config.py`). Loading a config from `options/_templates/` is rejected. User configs live in `options/{train,test,onnx}/<ARCH>/`, which are gitignored; `--new` on `train.py`, `test.py` and `convert_to_onnx.py` creates them from a template (`create_config` in `options.py`).
 
 **Model class.** `build_model` chooses it from config flags, not from a `type` key: `high_order_degradation` → `RealESRGANModel`/`RealESRGANPairedModel`, `network_ae` alone → `AEModel`, otherwise `SRModel`.
 

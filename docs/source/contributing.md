@@ -29,7 +29,7 @@ To set up your environment, do the following:
 
 ## PR Requirements
 
-All PRs run the checks in `.github/workflows/lint.yml` and `.github/workflows/test.yml` on Ubuntu with Python 3.14. To save time, run the same checks locally from the repo root before you push:
+All PRs run the checks in `.github/workflows/lint.yml`, `.github/workflows/test.yml` and `.github/workflows/docs.yml` on Ubuntu with Python 3.14, and the tests also on Windows. To save time, run the same checks locally from the repo root before you push:
 
 | CI job | Local command |
 |---|---|
@@ -37,9 +37,10 @@ All PRs run the checks in `.github/workflows/lint.yml` and `.github/workflows/te
 | lint | `ruff check` (`ruff check --fix` fixes what it can) |
 | pyright | `pyright` |
 | generated-files | `python scripts/options/generate_all.py`, then `git status` must show no changes |
-| tests | `pytest ./tests`, or the [VS Code test runner](https://code.visualstudio.com/docs/python/testing#_run-tests) |
+| tests, tests-windows | `pytest ./tests`, or the [VS Code test runner](https://code.visualstudio.com/docs/python/testing#_run-tests) |
+| sphinx | `pip install -r docs/source/requirements.txt`, then `sphinx-build -W --keep-going -b html docs/source docs/build/html` (any warning, such as a broken link, fails it) |
 
-CI runners have no GPU, so tests that need CUDA are skipped there. To check that your change passes without a GPU, run the tests with CUDA hidden: `CUDA_VISIBLE_DEVICES=-1 pytest ./tests` on Linux and macOS, or `set CUDA_VISIBLE_DEVICES=-1` (Command Prompt) or `$env:CUDA_VISIBLE_DEVICES="-1"` (PowerShell) and then `pytest ./tests` on Windows. Use `-1`, not an empty value: an empty value doesn't hide the GPU on Windows.
+CI runners on Linux and Windows have no GPU, so tests that need CUDA are skipped there. To check that your change passes without a GPU, run the tests with CUDA hidden: `CUDA_VISIBLE_DEVICES=-1 pytest ./tests` on Linux and macOS, or `set CUDA_VISIBLE_DEVICES=-1` (Command Prompt) or `$env:CUDA_VISIBLE_DEVICES="-1"` (PowerShell) and then `pytest ./tests` on Windows. Use `-1`, not an empty value: an empty value doesn't hide the GPU on Windows.
 
 ### Generated files
 

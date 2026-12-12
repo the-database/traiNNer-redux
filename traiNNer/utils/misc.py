@@ -81,6 +81,9 @@ def scandir(
 ) -> Generator[str]:
     """Scan a directory to find the interested files.
 
+    Entries whose name starts with a dot (``.DS_Store``, ``._x.png``, ``.git``)
+    are skipped, files and folders alike.
+
     Args:
         dir_path (str): Path of the directory.
         suffix (str | tuple(str), optional): File suffix that we are
@@ -99,7 +102,10 @@ def scandir(
         dir_path: str, suffix: str | tuple[str] | None, recursive: bool
     ) -> Generator[str]:
         for entry in os.scandir(dir_path):
-            if not entry.name.startswith(".") and entry.is_file():
+            # dot entries (.DS_Store, ._x.png, .git) are metadata, never data
+            if entry.name.startswith("."):
+                continue
+            if entry.is_file():
                 if full_path:
                     return_path = entry.path
                 else:
@@ -109,10 +115,8 @@ def scandir(
 
                 if suffix is None or return_path.endswith(suffix):
                     yield return_path
-            elif recursive:
+            elif recursive and entry.is_dir():
                 yield from _scandir(entry.path, suffix=suffix, recursive=recursive)
-            else:
-                continue
 
     return _scandir(dir_path, suffix=suffix, recursive=recursive)
 
