@@ -635,6 +635,9 @@ def paired_paths_from_folder(
 def paths_from_folder(folder: str) -> list[str]:
     """Generate paths from a folder or uncompressed (Store) ZIP archive.
 
+    Sidecar files such as Thumbs.db or a caption next to each image are left
+    out, the same as for paired folders.
+
     Args:
         folder (str): Folder path or ``.zip`` archive path.
 
@@ -642,10 +645,13 @@ def paths_from_folder(folder: str) -> list[str]:
         list[str]: Sorted list of file paths (or virtual ZIP paths).
     """
     if is_zip_archive(folder):
-        return [make_zip_path(folder, rel) for rel in list_zip_members(folder)]
+        return [
+            make_zip_path(folder, rel)
+            for rel in list_zip_members(folder)
+            if not _is_sidecar(rel)
+        ]
     paths = sorted(scandir(folder, recursive=True))
-    paths = [osp.join(folder, path) for path in paths]
-    return paths
+    return [osp.join(folder, path) for path in paths if not _is_sidecar(path)]
 
 
 def paths_from_lmdb(folders: list[str]) -> list[str]:

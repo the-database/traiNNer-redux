@@ -2,12 +2,16 @@ import importlib.metadata
 import importlib.util
 import sys
 import tomllib
+from pathlib import Path
 
 from packaging.requirements import InvalidRequirement, Requirement
 
+# traiNNer/check/check_dependencies.py -> repo root, independent of the cwd
+PYPROJECT = Path(__file__).resolve().parents[2] / "pyproject.toml"
+
 
 def get_requirements_from_pyproject() -> list[Requirement]:
-    with open("pyproject.toml", "rb") as f:
+    with PYPROJECT.open("rb") as f:
         pyproject = tomllib.load(f)
 
     try:

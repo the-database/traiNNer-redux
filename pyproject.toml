@@ -48,7 +48,7 @@ onnx = [
     "nvidia-modelopt>=0.47.0",
 ]
 docs = ["sphinx", "sphinx-rtd-theme", "sphinx-toolbox", "myst-parser"]
-scripts = ["chainner_ext", "matplotlib", "pandas"]
+scripts = ["matplotlib", "pandas"]
 segmentation = ["segmentation_models_pytorch"]
 
 [project.urls]
