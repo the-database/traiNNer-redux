@@ -567,7 +567,7 @@
   Type: int
 ### tile_overlap
 
-  Tile overlap to use during validation, larger is slower but reduces tile seams.
+  Tile overlap to use during validation, larger is slower but reduces tile seams. Must be 0 or more, and smaller than tile_size when tiling is on.
 
   Type: int
 ### val_freq
