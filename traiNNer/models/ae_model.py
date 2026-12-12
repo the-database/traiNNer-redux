@@ -1,5 +1,4 @@
 import os
-import shutil
 import warnings
 from collections import OrderedDict
 from os import path as osp
@@ -405,7 +404,9 @@ class AEModel(BaseModel):
         gt_key = "img2"
 
         for val_data in dataloader:
-            img_name = osp.splitext(osp.basename(val_data["gt_path"][0]))[0]
+            img_name = osp.basename(
+                dataloader.dataset.strip_extension(val_data["gt_path"][0])
+            )
             self.feed_data(val_data)
             self.test()
 
@@ -455,7 +456,7 @@ class AEModel(BaseModel):
                         save_img_dir = osp.join(
                             self.opt.path.visualization,
                             osp.relpath(
-                                osp.splitext(gt_path)[0],
+                                dataloader.dataset.strip_extension(gt_path),
                                 matching_root,
                             ),
                         )
@@ -483,7 +484,9 @@ class AEModel(BaseModel):
                     assert save_img_dir is not None
                     gt_img_target_path = osp.join(save_img_dir, f"{img_name}_gt.png")
                     if not os.path.exists(gt_img_target_path):
-                        shutil.copy(val_data["gt_path"][0], gt_img_target_path)
+                        dataloader.dataset.save_source_image(
+                            val_data["gt_path"][0], gt_img_target_path
+                        )
 
             if pbar is not None:
                 pbar.update(1)

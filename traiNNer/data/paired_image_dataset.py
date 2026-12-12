@@ -22,12 +22,12 @@ from traiNNer.data.transforms import (
     paired_random_crop_vips,
     patch_wh,
 )
-from traiNNer.utils import FileClient, get_root_logger, img2tensor
+from traiNNer.utils import get_root_logger, img2tensor
 from traiNNer.utils.img_util import (
     img2rgb,
     normalize_,
     vips_image_size,
-    vipsimfrompath,
+    vipsimread,
 )
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
@@ -145,9 +145,6 @@ class PairedImageDataset(BaseDataset):
 
     def __init__(self, opt: DatasetOptions) -> None:
         super().__init__(opt)
-        # file client (io backend)
-        self.file_client = None
-        self.io_backend_opt = opt.io_backend.copy()
         self._decoded: OrderedDict[str, tuple[pyvips.Image, int]] = OrderedDict()
         self._decoded_bytes = 0
         self.mean = opt.mean
@@ -169,8 +166,8 @@ class PairedImageDataset(BaseDataset):
         self.gt_folder, self.lq_folder = opt.dataroot_gt, opt.dataroot_lq
 
         if self.io_backend_opt["type"] == "lmdb":
-            self.io_backend_opt["db_paths"] = [self.lq_folder, self.gt_folder]
-            self.io_backend_opt["client_keys"] = ["lq", "gt"]
+            self.io_backend_opt["db_paths"] = [*self.lq_folder, *self.gt_folder]
+            self.io_backend_opt["client_keys"] = [*self.lq_folder, *self.gt_folder]
             self.paths = paired_paths_from_lmdb(
                 (self.lq_folder, self.gt_folder), ("lq", "gt")
             )
@@ -244,7 +241,7 @@ class PairedImageDataset(BaseDataset):
             self._decoded.move_to_end(path)
             return cached[0]
 
-        image = vipsimfrompath(path)
+        image = vipsimread(path, self.get_file_client())
         limit = self.opt.decoded_cache_mib * 2**20
         # A .v file is memory-mapped, so a crop reads only its own pixels. Copying
         # the whole image into the cache would read more on every miss.
@@ -275,9 +272,6 @@ class PairedImageDataset(BaseDataset):
         return image
 
     def __getitem__(self, index: int) -> DataFeed:
-        if self.file_client is None:
-            settings = self.io_backend_opt.copy()
-            self.file_client = FileClient(settings.pop("type"), **settings)
         scale = self.opt.scale
         assert scale is not None
         gt_path = self.paths[index]["gt_path"]

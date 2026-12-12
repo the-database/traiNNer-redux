@@ -5,7 +5,6 @@ import posixpath
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
-from traiNNer.utils.file_client import FileClient
 from traiNNer.utils.img_util import img2rgb, img2tensor, vipsimfrompath
 from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
@@ -24,6 +23,11 @@ _VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".v")
 class SingleVideoDataset(BaseDataset):
     def __init__(self, opt: DatasetOptions) -> None:
         super().__init__(opt)
+        if self.io_backend_opt["type"] != "disk":
+            raise ValueError(
+                f"Dataset {opt.name}: video datasets read frames from disk, so "
+                f"io_backend type must be disk, not {self.io_backend_opt['type']}."
+            )
 
         assert opt.dataroot_lq is not None
         assert opt.clip_size is not None
@@ -32,8 +36,6 @@ class SingleVideoDataset(BaseDataset):
             f"dataroot_lq must be defined for dataset {opt.name}"
         )
 
-        self.file_client = None
-        self.io_backend_opt = opt.io_backend
         self.dataroot_lq = opt.dataroot_lq
         self.clip_size = opt.clip_size
         self.frames: dict[str, list[str]] = {}
@@ -88,11 +90,6 @@ class SingleVideoDataset(BaseDataset):
     def __getitem__(self, idx: int) -> DataFeed:
         scale = self.opt.scale
         assert scale is not None
-
-        if self.file_client is None:
-            self.file_client = FileClient(
-                self.io_backend_opt.pop("type"), **self.io_backend_opt
-            )
 
         scene, start_idx = self.index_mapping[idx]
         clips = self.frames[scene][start_idx : start_idx + self.clip_size]

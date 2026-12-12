@@ -2,6 +2,7 @@ import math
 import os
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -15,6 +16,9 @@ from traiNNer.utils.zip_util import (
     read_zip_member,
     split_zip_path,
 )
+
+if TYPE_CHECKING:
+    from traiNNer.utils.file_client import FileClient
 
 # Bytes of a zip member vips_image_size reads first. PNG, JPEG and WebP keep
 # their size near the start of the file, after any EXIF and ICC data.
@@ -395,6 +399,13 @@ def vips_image_size(path: str) -> tuple[int, int]:
         img = pyvips.Image.new_from_file(path)
     assert isinstance(img, pyvips.Image)
     return int(img.width), int(img.height)
+
+
+def vipsimread(path: str, file_client: "FileClient | None") -> pyvips.Image:
+    """Read an image from the dataset's io_backend: LMDB, or files on disk."""
+    if file_client is not None and file_client.backend == "lmdb":
+        return vipsimfrombuffer(file_client.get(path))
+    return vipsimfrompath(path)
 
 
 def imwrite(

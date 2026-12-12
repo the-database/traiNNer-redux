@@ -270,59 +270,73 @@ def generate_frame_indices(
     return indices
 
 
+def lmdb_keys(folder: str) -> list[str]:
+    """Return the image keys of an LMDB made by ``make_lmdb_from_imgs``.
+
+    The keys come from the ``meta_info.txt`` next to ``data.mdb``. Each line is
+    ``<key>.png (h,w,c) <compression>``, and the key is the name without ``.png``.
+    """
+    if not folder.rstrip("/\\").lower().endswith(".lmdb"):
+        raise ValueError(f"LMDB folder {folder} should end with '.lmdb'.")
+    keys = []
+    with open(osp.join(folder, "meta_info.txt"), encoding="utf-8") as fin:
+        for raw_line in fin:
+            line = raw_line.rstrip("\r\n")
+            if line:
+                keys.append(osp.splitext(line.rsplit(" ", 2)[0])[0])
+    return keys
+
+
+def lmdb_image_path(folder: str, key: str) -> str:
+    """Path of one LMDB image: the LMDB folder and the key, joined by ``/``.
+
+    ``LmdbBackend`` splits it back into database and key, so images from several
+    LMDB folders can share one path list.
+    """
+    return f"{folder}/{key}"
+
+
 def paired_paths_from_lmdb(
     folders: tuple[list[str], list[str]], keys: tuple[str, str]
 ) -> list[dict[str, str]]:
-    """Generate paired paths from LMDB files for multiple folder pairs, optimized for large datasets.
+    """Generate paired paths from LMDB folders, one input/GT folder pair at a time.
 
     Args:
-        folders (tuple[list[str], list[str]]): Two lists of folder paths.
-            The first list is for input folders, and the second is for GT folders.
-        keys (tuple[str, str]): The input key and the GT key, such as
-            ``("lq", "gt")``. They name the path entries in the returned dicts.
-            Note that these keys are different from LMDB keys.
+        folders (tuple[list[str], list[str]]): Input folders and GT folders,
+            paired by position.
+        keys (tuple[str, str]): Names of the input and GT roles, such as
+            ``("lq", "gt")``. They name the dict entries (``lq_path``,
+            ``gt_path``) and are different from LMDB keys.
 
     Returns:
-        list[dict[str, str]]: A list of dictionaries containing paired LMDB paths.
+        list[dict[str, str]]: One dict per pair, holding paths built by
+        ``lmdb_image_path``.
     """
     input_folders, gt_folders = folders
     input_key, gt_key = keys
+
+    if len(input_folders) != len(gt_folders):
+        raise ValueError(
+            f"{input_key} and {gt_key} need the same number of LMDB folders, "
+            f"got {len(input_folders)} and {len(gt_folders)}."
+        )
+
     paired_paths = []
-
-    assert len(input_folders) == len(gt_folders), (
-        "The lengths of input_folders and gt_folders must be the same."
-    )
-
-    def process_folder_pair(input_folder: str, gt_folder: str) -> list[dict[str, str]]:
-        if not (input_folder.endswith(".lmdb") and gt_folder.endswith(".lmdb")):
+    for input_folder, gt_folder in zip(input_folders, gt_folders, strict=True):
+        input_lmdb_keys = lmdb_keys(input_folder)
+        gt_lmdb_keys = set(lmdb_keys(gt_folder))
+        if set(input_lmdb_keys) != gt_lmdb_keys:
             raise ValueError(
-                f"{input_key} folder and {gt_key} folder should both be in LMDB formats. "
-                f"Received {input_key}: {input_folder}; {gt_key}: {gt_folder}"
+                f"Keys in {input_key} LMDB {input_folder} and {gt_key} LMDB "
+                f"{gt_folder} are different."
             )
-
-        input_meta_file = osp.join(input_folder, "meta_info.txt")
-        gt_meta_file = osp.join(gt_folder, "meta_info.txt")
-
-        with open(input_meta_file) as fin_input, open(gt_meta_file) as fin_gt:
-            input_lmdb_keys = {line.split(".")[0] for line in fin_input}
-            gt_lmdb_keys = {line.split(".")[0] for line in fin_gt}
-
-        if input_lmdb_keys != gt_lmdb_keys:
-            raise ValueError(
-                f"Keys in {input_key}_folder and {gt_key}_folder are different."
-            )
-
-        return [
-            {f"{input_key}_path": lmdb_key, f"{gt_key}_path": lmdb_key}
+        paired_paths.extend(
+            {
+                f"{input_key}_path": lmdb_image_path(input_folder, lmdb_key),
+                f"{gt_key}_path": lmdb_image_path(gt_folder, lmdb_key),
+            }
             for lmdb_key in sorted(input_lmdb_keys)
-        ]
-
-    with ThreadPoolExecutor() as executor:
-        future_paths = executor.map(process_folder_pair, input_folders, gt_folders)
-
-        for paths in future_paths:
-            paired_paths.extend(paths)
-
+        )
     return paired_paths
 
 
@@ -655,31 +669,17 @@ def paths_from_folder(folder: str) -> list[str]:
 
 
 def paths_from_lmdb(folders: list[str]) -> list[str]:
-    """Generate flattened list of paths from multiple LMDB folders.
+    """Generate the image paths of one or more LMDB folders.
 
     Args:
-        folders (list[str]): List of LMDB folder paths.
+        folders (list[str]): LMDB folder paths.
 
     Returns:
-        list[str]: Flattened list of paths from all LMDB folders.
+        list[str]: Paths built by ``lmdb_image_path``, folder by folder.
     """
-
-    def process_folder(folder: str) -> list[str]:
-        if not folder.endswith(".lmdb"):
-            raise ValueError(f"Folder {folder} should be in LMDB format.")
-
-        meta_info_file = osp.join(folder, "meta_info.txt")
-        with open(meta_info_file) as fin:
-            return [line.split(".")[0] for line in fin]
-
-    with ThreadPoolExecutor() as executor:
-        paths = [
-            path
-            for folder_paths in executor.map(process_folder, folders)
-            for path in folder_paths
-        ]
-
-    return paths
+    return [
+        lmdb_image_path(folder, key) for folder in folders for key in lmdb_keys(folder)
+    ]
 
 
 def generate_gaussian_kernel(kernel_size: int = 13, sigma: float = 1.6) -> np.ndarray:

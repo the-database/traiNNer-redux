@@ -1,6 +1,5 @@
 import math
 import os
-import shutil
 import warnings
 from collections import OrderedDict
 from collections.abc import Callable
@@ -1831,7 +1830,9 @@ class SRModel(BaseModel):
         run_metrics = self.with_metrics
 
         for val_data in dataloader:
-            img_name = osp.splitext(osp.basename(val_data["lq_path"][0]))[0]
+            img_name = osp.basename(
+                dataloader.dataset.strip_extension(val_data["lq_path"][0])
+            )
             self.feed_data(val_data)
             self.test()
 
@@ -1888,7 +1889,7 @@ class SRModel(BaseModel):
                         save_img_dir = osp.join(
                             self.opt.path.visualization,
                             osp.relpath(
-                                osp.splitext(lq_path)[0],
+                                dataloader.dataset.strip_extension(lq_path),
                                 matching_root,
                             ),
                         )
@@ -1916,7 +1917,9 @@ class SRModel(BaseModel):
                     assert save_img_dir is not None
                     lr_img_target_path = osp.join(save_img_dir, f"{img_name}_lr.png")
                     if not os.path.exists(lr_img_target_path):
-                        shutil.copy(val_data["lq_path"][0], lr_img_target_path)
+                        dataloader.dataset.save_source_image(
+                            val_data["lq_path"][0], lr_img_target_path
+                        )
 
             if run_metrics:
                 # calculate metrics

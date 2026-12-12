@@ -1,13 +1,12 @@
 import os
-import os.path as osp
 
 import pyvips
 
 from traiNNer.data.base_dataset import BaseDataset
-from traiNNer.data.data_util import paths_from_folder
+from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb
 from traiNNer.data.transforms import augment_np, single_random_crop_vips
-from traiNNer.utils import FileClient, img2tensor
-from traiNNer.utils.img_util import img2rgb, vipsimfrompath
+from traiNNer.utils import img2tensor
+from traiNNer.utils.img_util import img2rgb, vipsimread
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
@@ -24,8 +23,6 @@ class SingleGtDataset(BaseDataset):
 
     def __init__(self, opt: DatasetOptions) -> None:
         super().__init__(opt)
-        self.file_client = None
-        self.io_backend_opt = opt.io_backend
         self.gt_folders = opt.dataroot_gt
 
         assert self.gt_folders is not None, (
@@ -46,18 +43,8 @@ class SingleGtDataset(BaseDataset):
 
         if self.io_backend_opt["type"] == "lmdb":
             self.io_backend_opt["db_paths"] = self.gt_folders
-            self.io_backend_opt["client_keys"] = ["gt"] * len(self.gt_folders)
-
-            for folder in self.gt_folders:
-                if not folder.endswith(".lmdb"):
-                    raise ValueError(
-                        f"Each 'dataroot_gt' should end with '.lmdb', but received {folder}"
-                    )
-
-            self.paths = []
-            for folder in self.gt_folders:
-                with open(osp.join(folder, "meta_info.txt")) as fin:
-                    self.paths.extend([line.split(".")[0] for line in fin])
+            self.io_backend_opt["client_keys"] = self.gt_folders
+            self.paths = paths_from_lmdb(self.gt_folders)
 
         elif self.opt.meta_info is not None:
             self.paths = []
@@ -71,18 +58,13 @@ class SingleGtDataset(BaseDataset):
                 self.paths.extend(paths_from_folder(folder))
 
     def __getitem__(self, index: int) -> DataFeed:
-        if self.file_client is None:
-            self.file_client = FileClient(
-                self.io_backend_opt.pop("type"), **self.io_backend_opt
-            )
-
         gt_path = self.paths[index]
 
         assert self.opt.use_hflip is not None
         assert self.opt.use_rot is not None
         assert isinstance(self.opt.gt_size, int)
 
-        vips_img_gt = vipsimfrompath(gt_path)
+        vips_img_gt = vipsimread(gt_path, self.get_file_client())
 
         h: int = vips_img_gt.height  # type: ignore
         w: int = vips_img_gt.width  # type: ignore
