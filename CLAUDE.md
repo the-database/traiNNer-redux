@@ -9,20 +9,22 @@ traiNNer-redux trains PyTorch models for image/video super-resolution and restor
 Activate the venv first: `source venv/bin/activate` (Linux, macOS), `source venv/Scripts/activate` (Git Bash on Windows) or `venv\Scripts\activate` (cmd, PowerShell).
 
 ```bash
-pip install -e .[dev,onnx,scripts,segmentation]   # what the CI jobs install; pyright needs onnx and scripts
+pip install -e .[dev,lmdb,onnx,scripts,segmentation]   # what the CI test, pyright and generated-files jobs install
 
 ruff format && ruff check --fix
 pyright
 pytest tests/
 pytest tests/test_archs/test_archs.py -k "span"
 
-python train.py --new span_s --scale 2 --name 2x_test   # creates options/train/SPAN/2x_test.yml from a template
-python train.py -opt options/train/SPAN/2x_test.yml
-python test.py --new span_s --scale 2 --name 2x_test           # creates options/test/SPAN/2x_test.yml
-python test.py -opt options/test/SPAN/2x_test.yml
-python convert_to_onnx.py --new span_s --scale 2 --name 2x_test # creates options/onnx/SPAN/2x_test.yml
-python convert_to_onnx.py -opt options/onnx/SPAN/2x_test.yml
+python train.py --new span_s            # creates options/train/SPAN/4x_SPAN_S.yml from a template
+python train.py -opt options/train/SPAN/4x_SPAN_S.yml   # saves experiments/4x_SPAN_S/models/net_g_ema_1000.safetensors at update 1000
+python test.py --new span_s             # creates options/test/SPAN/4x_SPAN_S.yml, which runs that model
+python test.py -opt options/test/SPAN/4x_SPAN_S.yml
+python convert_to_onnx.py --new span_s  # creates options/onnx/SPAN/4x_SPAN_S.yml
+python convert_to_onnx.py -opt options/onnx/SPAN/4x_SPAN_S.yml
 ```
+
+The templates train and test on the 4x sample data in `datasets/`. With `--scale 2` (and `--name`), training stops at startup because the sample pairs aren't 2x; point the config's `dataroot_gt`/`dataroot_lq` at 2x data first.
 
 Keep `-e` in every `pip install` of this repo: a plain `pip install .` installs a copy of `traiNNer` in site-packages, which scripts in `scripts/` and `pytest` import instead of the repo and `git pull` doesn't update.
 

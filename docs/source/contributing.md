@@ -9,9 +9,9 @@ To set up your environment, do the following:
 2. Create and activate a virtual environment (`python -m venv venv`, then `source venv/bin/activate` on Linux and macOS or `venv\Scripts\activate` on Windows).
 3. [Install PyTorch](https://pytorch.org/get-started/locally/) with CUDA or whatever is most suitable for your hardware.
 4. Install the project in editable mode with the extras the CI jobs use:
-  `pip install -e .[dev,onnx,scripts,segmentation]`
+  `pip install -e .[dev,lmdb,onnx,scripts,segmentation]`
 
-   `dev` has ruff, pyright and pytest. Pyright checks the whole project, including `convert_to_onnx.py` and the scripts, so it needs `onnx` and `scripts` too, and some tests need `onnx` and `segmentation`. With only `.[dev]`, pyright reports missing imports that CI doesn't.
+   `dev` has ruff, pyright and pytest. Pyright checks the whole project, including `convert_to_onnx.py` and the scripts, so it needs the other extras too, and some tests are skipped without them (`lmdb`, `scripts`) or need them (`onnx`, `segmentation`). With only `.[dev]`, pyright reports missing imports that CI doesn't.
 
 ## Launch training code
 

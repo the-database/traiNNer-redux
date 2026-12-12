@@ -45,6 +45,7 @@ from traiNNer.utils.dist_util import any_rank
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import (
     free_space_gb_str,
+    loss_type_to_label,
     set_random_seed,
 )
 from traiNNer.utils.options import (
@@ -262,12 +263,7 @@ def out_of_memory_message(
             lower.append("turn on use_amp")
         if opt.use_cuda_graph is not False:
             lower.append(f"set use_cuda_graph to false (now {opt.use_cuda_graph})")
-        lower.append(
-            "use a lighter discriminator or feature losses, or set aux_crop_size "
-            "under train"
-            if opt.network_d is not None
-            else "use lighter feature losses, or set aux_crop_size under train"
-        )
+        lower.extend(_lighter_losses_hint(opt))
         message += f" To fit: {'; '.join(lower)}."
     elif doing in ("validation", "final validation"):
         assert opt.val is not None
@@ -281,6 +277,37 @@ def out_of_memory_message(
             "validation images."
         )
     return message
+
+
+def _lighter_losses_hint(opt: ReduxOptions) -> list[str]:
+    """The discriminator and feature losses to lighten, and aux_crop_size where it
+    would crop them: on an SR model that has a GAN or feature loss and doesn't
+    crop yet (setup_aux_crop turns it off otherwise, and the autoencoder model
+    rejects it)."""
+    from traiNNer.models.sr_model import AUX_CROP_LOSSES
+
+    feature_types = {cls.__name__.lower() for cls in AUX_CROP_LOSSES}
+    losses = [
+        loss
+        for loss in (opt.train.losses if opt.train is not None else None) or []
+        if float(loss.get("loss_weight", 0)) > 0
+    ]
+    gan = opt.network_d is not None and any(
+        loss_type_to_label(loss["type"]) == "l_g_gan" for loss in losses
+    )
+    feature = any(loss["type"].lower() in feature_types for loss in losses)
+    if not gan and not feature:
+        return []
+    if gan and feature:
+        hint = "use a lighter discriminator or feature losses"
+    elif gan:
+        hint = "use a lighter discriminator"
+    else:
+        hint = "use lighter feature losses"
+    is_sr = opt.network_g is not None
+    if is_sr and opt.train is not None and opt.train.aux_crop_size == 0:
+        hint += ", or set aux_crop_size under train"
+    return [hint]
 
 
 def load_resume_state(opt: ReduxOptions) -> Any | None:

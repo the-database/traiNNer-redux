@@ -22,7 +22,9 @@ The commands below assume the virtual environment is active.
 ### Updating
 The install scripts install traiNNer-redux in editable mode (`pip install -e .`), so the virtual environment uses the code in the traiNNer-redux folder and `git pull` updates it without reinstalling. Run the install script or `pip install -e .` again when a pull changes the dependencies in `pyproject.toml`; `train.py`, `test.py` and `retest.py` stop with an error that says so when one is missing or too old.
 
-If you installed traiNNer-redux before the install scripts switched to editable mode, run the install script again once. Until then, scripts in the `scripts` folder and `pytest` keep using the copy of traiNNer-redux from the first install, which `git pull` doesn't update; `python train.py` and the other scripts in the traiNNer-redux folder already use the current code. The install script also deletes the `build` and `traiNNer_redux.egg-info` folders the old install left in the traiNNer-redux folder.
+With a ROCm or CPU-only build of PyTorch, run `pip install -e .` instead of the install script, which would replace it with the CUDA build. When a pull raises the required version of `torch` or `torchvision`, install the newer build for your hardware with the command from the [PyTorch install selector](https://pytorch.org/get-started/locally/). The error message gives the right command for the PyTorch build you have.
+
+If you installed traiNNer-redux before the install scripts switched to editable mode, run the install script (or `pip install -e .` with a ROCm or CPU-only PyTorch) again once. Until then, scripts in the `scripts` folder and `pytest` keep using the copy of traiNNer-redux from the first install, which `git pull` doesn't update; `python train.py` and the other scripts in the traiNNer-redux folder already use the current code. The install script also deletes the `build` and `traiNNer_redux.egg-info` folders the old install left in the traiNNer-redux folder.
 
 ## Training a Model
 
@@ -128,7 +130,7 @@ The commands in this section are the same on Windows and Linux. LR and GT images
 
 It runs on the GPU if there is one and on the CPU otherwise, which is much slower. `--model` finds the architecture and scale of a model file with spandrel, the library chaiNNer uses. For an architecture that spandrel doesn't support, use `test.py` with a test config as described above.
 
-To score images you already have, such as the outputs of `test.py` or another program, give their folder with `--sr` instead of a model. This replaces the removed `scripts/metrics/calculate_psnr_ssim.py`. The file names must match the GT names, so leave `suffix` unset in the test config. For example, for the outputs of the SPAN_S test template:
+To score images you already have, such as the outputs of `test.py` or another program, give their folder with `--sr` instead of a model. This replaces the removed `scripts/metrics/calculate_psnr_ssim.py`. The file names must match the GT names, so leave `suffix` unset in the test config. For example, the SPAN_S test template (`python test.py --new span_s`, then `python test.py -opt options/test/SPAN/4x_SPAN_S.yml`) runs `experiments/4x_SPAN_S/models/net_g_ema_1000.safetensors` on the bundled `datasets/val/dataset1/lr` images. To score its outputs against their GT:
 
 ```
 python scripts/evaluation/evaluate.py --gt datasets/val/dataset1/hr --sr "results/4x_SPAN_S/visualization/Val Dataset"

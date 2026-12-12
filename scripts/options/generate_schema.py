@@ -8,7 +8,12 @@ from msgspec.structs import fields
 from traiNNer.archs import ARCH_REGISTRY, SPANDREL_REGISTRY
 from traiNNer.data import DATASET_REGISTRY
 from traiNNer.losses import LOSS_REGISTRY
-from traiNNer.utils.redux_options import DatasetOptions, ReduxOptions, TrainOptions
+from traiNNer.utils.redux_options import (
+    INTERNAL_FIELDS,
+    DatasetOptions,
+    ReduxOptions,
+    TrainOptions,
+)
 from traiNNer.utils.registry import Registry
 
 
@@ -113,6 +118,10 @@ new_redux_opts = create_dynamic_train_options(
 )
 
 schema = json.schema(new_redux_opts)
+# set by the code, and rejected in a config (they all have defaults, so none is
+# in "required")
+for name in INTERNAL_FIELDS:
+    del schema["$defs"]["ReduxOptions"]["properties"][name]
 p = os.path.abspath("schemas/redux-config.schema.json")
 print(p)
 with open(p, "w") as schema_file:

@@ -46,6 +46,12 @@ class AEModel(BaseModel):
         )
         self.amp_dtype = torch.bfloat16 if self.opt.amp_bf16 else torch.float16
         self.use_compile = self.opt.use_compile
+        # these compile modes record the network as CUDA graphs (see SRModel)
+        self._compile_uses_cudagraphs = self.use_compile and self.opt.compile_mode in (
+            "reduce-overhead",
+            "max-autotune",
+        )
+        self._cudagraph_new_update = self._compile_uses_cudagraphs
 
         # define network
         assert opt.network_ae is not None
@@ -285,6 +291,14 @@ class AEModel(BaseModel):
         assert self.net_ae is not None
 
         n_samples = self.gt.shape[0]
+
+        if self._cudagraph_new_update:
+            # A new optimizer update begins: torch.compile's CUDA graphs may now
+            # reuse the memory of the last update's outputs. Marked once per
+            # update, not per microbatch, because the gradients accumulated over
+            # the update's microbatches live in that memory too.
+            torch.compiler.cudagraph_mark_step_begin()
+        self._cudagraph_new_update = apply_gradient and self._compile_uses_cudagraphs
 
         with torch.autocast(
             device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp

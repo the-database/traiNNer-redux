@@ -61,43 +61,6 @@ def calculate_psnr(
 
 
 @METRIC_REGISTRY.register()
-def calculate_psnr_pt(
-    img: Tensor, img2: Tensor, crop_border: int, test_y_channel: bool = False, **kwargs
-) -> Tensor:
-    """Calculate PSNR (Peak Signal-to-Noise Ratio) (PyTorch version).
-
-    Reference: https://en.wikipedia.org/wiki/Peak_signal-to-noise_ratio
-
-    Args:
-        img (Tensor): Images with range [0, 1], shape (n, 3/1, h, w).
-        img2 (Tensor): Images with range [0, 1], shape (n, 3/1, h, w).
-        crop_border (int): Cropped pixels in each edge of an image. These pixels are not involved in the calculation.
-        test_y_channel (bool): Test on Y channel of YCbCr. Default: False.
-
-    Returns:
-        float: PSNR result.
-    """
-
-    assert img.shape == img2.shape, (
-        f"Image shapes are different: {img.shape}, {img2.shape}."
-    )
-
-    if crop_border != 0:
-        img = img[:, :, crop_border:-crop_border, crop_border:-crop_border]
-        img2 = img2[:, :, crop_border:-crop_border, crop_border:-crop_border]
-
-    if test_y_channel:
-        img = rgb2ycbcr_pt(img, y_only=True)
-        img2 = rgb2ycbcr_pt(img2, y_only=True)
-
-    img = img.to(torch.float64)
-    img2 = img2.to(torch.float64)
-
-    mse = torch.mean((img - img2) ** 2, dim=[1, 2, 3])
-    return 10.0 * torch.log10(1.0 / (mse + 1e-8))
-
-
-@METRIC_REGISTRY.register()
 def calculate_ssim(
     img: np.ndarray,
     img2: np.ndarray,

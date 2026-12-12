@@ -30,26 +30,6 @@ def get_vips_dtype(img: pyvips.Image) -> npt.DTypeLike:
     return VIPS_FORMAT_TO_DTYPE[fmt]
 
 
-def mod_crop(img: np.ndarray, scale: int) -> np.ndarray:
-    """Mod crop images, used during testing.
-
-    Args:
-        img (ndarray): Input image.
-        scale (int): Scale factor.
-
-    Returns:
-        ndarray: Result image.
-    """
-    img = img.copy()
-    if img.ndim in (2, 3):
-        h, w = img.shape[0], img.shape[1]
-        h_remainder, w_remainder = h % scale, w % scale
-        img = img[: h - h_remainder, : w - w_remainder, ...]
-    else:
-        raise ValueError(f"Wrong img ndim: {img.ndim}.")
-    return img
-
-
 def patch_wh(size: int | tuple[int, int]) -> tuple[int, int]:
     """Return a patch size as (width, height). An int is a square."""
     if isinstance(size, int):
@@ -170,74 +150,6 @@ def paired_random_crop(
         ]
 
         return img_gt, img_lq
-
-
-@overload
-def paired_random_crop_list(
-    img_gts: list[np.ndarray],
-    img_lqs: list[np.ndarray],
-    gt_patch_size: int,
-    scale: int,
-    gt_path: str | None = None,
-) -> tuple[list[np.ndarray], list[np.ndarray]]: ...
-
-
-@overload
-def paired_random_crop_list(
-    img_gts: list[Tensor],
-    img_lqs: list[Tensor],
-    gt_patch_size: int,
-    scale: int,
-    gt_path: str | None = None,
-) -> tuple[list[Tensor], list[Tensor]]: ...
-
-
-def paired_random_crop_list(
-    img_gts: list[np.ndarray] | list[Tensor],
-    img_lqs: list[np.ndarray] | list[Tensor],
-    gt_patch_size: int,
-    scale: int,
-    gt_path: str | None = None,
-) -> tuple[list[np.ndarray] | list[Tensor], list[np.ndarray] | list[Tensor]]:
-    """Paired random crop. Support Numpy array and Tensor inputs.
-
-    It crops lists of lq and gt images with corresponding locations.
-
-    Args:
-        img_gts (list[ndarray] | ndarray | list[Tensor] | Tensor): GT images. Note that all images
-            should have the same shape. If the input is an ndarray, it will
-            be transformed to a list containing itself.
-        img_lqs (list[ndarray] | ndarray): LQ images. Note that all images
-            should have the same shape. If the input is an ndarray, it will
-            be transformed to a list containing itself.
-        gt_patch_size (int): GT patch size.
-        scale (int): Scale factor.
-        gt_path (str): Path to ground-truth. Default: None.
-
-    Returns:
-        list[ndarray] | ndarray: GT images and LQ images. If returned results
-            only have one element, just return ndarray.
-    """
-
-    assert len(img_gts) == len(img_lqs)
-
-    cropped_gts, cropped_lqs = [], []
-    for img_gt, img_lq in zip(img_gts, img_lqs, strict=False):
-        # separate branches so each call narrows to one paired_random_crop overload
-        if isinstance(img_gt, Tensor) and isinstance(img_lq, Tensor):  # noqa: SIM114
-            cropped_gt, cropped_lq = paired_random_crop(
-                img_gt, img_lq, gt_patch_size, scale, gt_path
-            )
-        elif isinstance(img_gt, np.ndarray) and isinstance(img_lq, np.ndarray):
-            cropped_gt, cropped_lq = paired_random_crop(
-                img_gt, img_lq, gt_patch_size, scale, gt_path
-            )
-        else:
-            raise TypeError("img_gts and img_lqs must be all Tensor or all np.ndarray")
-        cropped_gts.append(cropped_gt)
-        cropped_lqs.append(cropped_lq)
-
-    return cropped_gts, cropped_lqs
 
 
 def single_crop_vips(
@@ -409,29 +321,3 @@ def augment_np_pair(
         augment_np(imgs[0], do_hflip, do_vflip, do_rot90, randomize=False),
         augment_np(imgs[1], do_hflip, do_vflip, do_rot90, randomize=False),
     )
-
-
-def img_rotate(
-    img: np.ndarray,
-    angle: float,
-    center: tuple[int, int] | None = None,
-    scale: float = 1.0,
-) -> np.ndarray:
-    """Rotate image.
-
-    Args:
-        img (ndarray): Image to be rotated.
-        angle (float): Rotation angle in degrees. Positive values mean
-            counter-clockwise rotation.
-        center (tuple[int]): Rotation center. If the center is None,
-            initialize it as the center of the image. Default: None.
-        scale (float): Isotropic scale factor. Default: 1.0.
-    """
-    (h, w) = img.shape[:2]
-
-    if center is None:
-        center = (w // 2, h // 2)
-
-    matrix = cv2.getRotationMatrix2D(center, angle, scale)
-    rotated_img = cv2.warpAffine(img, matrix, (w, h))
-    return rotated_img

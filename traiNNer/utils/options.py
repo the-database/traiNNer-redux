@@ -15,7 +15,11 @@ import torch
 import yaml
 
 from traiNNer.utils.dist_util import get_dist_info, init_dist, master_only
-from traiNNer.utils.redux_options import DatasetOptions, ReduxOptions
+from traiNNer.utils.redux_options import (
+    INTERNAL_FIELDS,
+    DatasetOptions,
+    ReduxOptions,
+)
 
 ConfigKind = Literal["train", "test", "onnx"]
 
@@ -109,7 +113,15 @@ def yaml_load(file_path: str) -> tuple[ReduxOptions, str]:
 
     with open(file_path, encoding="utf-8") as f:
         contents = f.read()
-        return msgspec.yaml.decode(contents, type=ReduxOptions, strict=True), contents
+    raw = msgspec.yaml.decode(contents)
+    internal = sorted(INTERNAL_FIELDS & raw.keys()) if isinstance(raw, dict) else []
+    if internal:
+        raise ValueError(
+            f"{file_path} sets {', '.join(internal)}, which can't be set in a config: "
+            "they're filled in from the command line (--auto_resume, --watch, "
+            "--start-iter, --launcher) and the run. Remove them from the config."
+        )
+    return msgspec.yaml.decode(contents, type=ReduxOptions, strict=True), contents
 
 
 def struct2dict(obj: msgspec.Struct) -> dict[str, Any]:
