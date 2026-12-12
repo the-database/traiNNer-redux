@@ -27,6 +27,13 @@ class BaseDataset(data.Dataset):
             self.file_client = FileClient(settings.pop("type"), **settings)
         return self.file_client
 
+    def strip_extension(self, path: str) -> str:
+        """``path`` without its file extension. LMDB paths are ``<folder>/<key>``
+        and keys have none, so a dot in a key (``a.v1``) stays."""
+        if self.io_backend_opt["type"] == "lmdb":
+            return path
+        return osp.splitext(path)[0]
+
     def save_source_image(self, path: str, target: str) -> None:
         """Copy one of the dataset's images to target, a .png path.
 

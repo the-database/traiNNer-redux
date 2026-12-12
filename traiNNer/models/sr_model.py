@@ -1817,7 +1817,9 @@ class SRModel(BaseModel):
         run_metrics = self.with_metrics
 
         for val_data in dataloader:
-            img_name = osp.splitext(osp.basename(val_data["lq_path"][0]))[0]
+            img_name = osp.basename(
+                dataloader.dataset.strip_extension(val_data["lq_path"][0])
+            )
             self.feed_data(val_data)
             self.test()
 
@@ -1874,7 +1876,7 @@ class SRModel(BaseModel):
                         save_img_dir = osp.join(
                             self.opt.path.visualization,
                             osp.relpath(
-                                osp.splitext(lq_path)[0],
+                                dataloader.dataset.strip_extension(lq_path),
                                 matching_root,
                             ),
                         )

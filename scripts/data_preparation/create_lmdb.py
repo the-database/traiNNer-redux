@@ -33,8 +33,6 @@ def prepare_keys_folder(folder_path: str) -> tuple[list[str], list[str]]:
 
     seen: dict[str, str] = {}
     for path, key in zip(img_path_list, keys, strict=True):
-        if not key.isascii():
-            raise SystemExit(f"LMDB keys must be ASCII, rename {path}.")
         if key in seen:
             raise SystemExit(
                 f"{seen[key]} and {path} would share the LMDB key {key}; rename one."

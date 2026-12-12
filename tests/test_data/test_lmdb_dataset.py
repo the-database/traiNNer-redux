@@ -1,7 +1,9 @@
 """Datasets read images from LMDBs made by scripts/data_preparation/create_lmdb.py."""
 
 import importlib.util
+import os
 import pickle
+from os import path as osp
 from pathlib import Path
 from types import ModuleType
 
@@ -265,6 +267,96 @@ def test_create_lmdb_rejects_files_libvips_cannot_read_from_memory(
 ) -> None:
     folder = tmp_path / "imgs"
     folder.mkdir()
+    (folder / "a.png").write_bytes((TRAIN / "lr" / "0001.png").read_bytes())
     (folder / "broken.png").write_bytes(b"not an image")
+    out = tmp_path / "broken.lmdb"
     with pytest.raises(ValueError, match="from memory"):
-        _make_lmdb(folder, tmp_path / "broken.lmdb")
+        _make_lmdb(folder, out)
+    # nothing is left behind, so a rerun after fixing the file can write it
+    assert not out.exists()
+    (folder / "broken.png").unlink()
+    _make_lmdb(folder, out)
+    assert (out / "data.mdb").exists()
+
+
+def test_create_lmdb_rejects_keys_over_the_lmdb_limit(tmp_path: Path) -> None:
+    script = _create_lmdb_script()
+    out = tmp_path / "long.lmdb"
+    with pytest.raises(ValueError, match="longer than LMDB's 511 bytes"):
+        script.make_lmdb_from_files(
+            str(TRAIN / "lr"), str(out), ["0001.png"], ["k" * 512]
+        )
+    assert not out.exists()
+
+
+def _single_image_dataset(*folders: str) -> SingleImageDataset:
+    return SingleImageDataset(
+        DatasetOptions(
+            name="Lmdb",
+            type="SingleImageDataset",
+            dataroot_lq=list(folders),
+            io_backend={"type": "lmdb"},
+            phase="val",
+        )
+    )
+
+
+def _read_lq_paths(dataset: SingleImageDataset) -> list[str]:
+    """Read every image and return the sorted lq paths."""
+    paths = []
+    for i in range(len(dataset)):
+        item = dataset[i]
+        assert "lq" in item and "lq_path" in item
+        paths.append(item["lq_path"])
+    return sorted(paths)
+
+
+def test_non_ascii_and_dotted_names_read_back(tmp_path: Path) -> None:
+    folder = tmp_path / "imgs"
+    folder.mkdir()
+    png = (TRAIN / "lr" / "0001.png").read_bytes()
+    for name in ("アニメ_001.png", "a.v1.png", "a.v2.png"):
+        (folder / name).write_bytes(png)
+    dataset = _single_image_dataset(_make_lmdb(folder, tmp_path / "names.lmdb"))
+    paths = _read_lq_paths(dataset)
+    assert [_key(p) for p in paths] == ["a.v1", "a.v2", "アニメ_001"]
+    # validation names its outputs after the path without its extension; an
+    # LMDB key has none, so the dot in a.v1 must stay
+    assert sorted(osp.basename(dataset.strip_extension(p)) for p in paths) == [
+        "a.v1",
+        "a.v2",
+        "アニメ_001",
+    ]
+
+
+def test_lmdb_folder_inside_another_resolves_to_the_inner_one(
+    tmp_path: Path,
+) -> None:
+    # forward slashes, so the outer folder is a string prefix of the inner one
+    outer = Path(_make_lmdb(TRAIN / "lr", tmp_path / "outer.lmdb")).as_posix()
+    inner = Path(
+        _make_lmdb(TRAIN / "lr2", tmp_path / "outer.lmdb" / "inner.lmdb")
+    ).as_posix()
+    dataset = _single_image_dataset(outer, inner)
+    paths = _read_lq_paths(dataset)
+    assert len(paths) == 6
+    assert sum(p.startswith(f"{inner}/") for p in paths) == 1
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "/",
+        pytest.param(
+            "\\", marks=pytest.mark.skipif(os.name != "nt", reason="Windows paths")
+        ),
+    ],
+)
+def test_lmdb_folder_with_a_trailing_separator(
+    lmdbs: dict[str, str], suffix: str
+) -> None:
+    dataset = _single_image_dataset(lmdbs["lr"] + suffix)
+    assert len(dataset) == 5
+    item = dataset[0]
+    assert "lq" in item
+    assert torch.equal(item["lq"], _disk_tensor(TRAIN / "lr" / "0001.png"))

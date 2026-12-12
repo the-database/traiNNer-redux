@@ -404,7 +404,9 @@ class AEModel(BaseModel):
         gt_key = "img2"
 
         for val_data in dataloader:
-            img_name = osp.splitext(osp.basename(val_data["gt_path"][0]))[0]
+            img_name = osp.basename(
+                dataloader.dataset.strip_extension(val_data["gt_path"][0])
+            )
             self.feed_data(val_data)
             self.test()
 
@@ -454,7 +456,7 @@ class AEModel(BaseModel):
                         save_img_dir = osp.join(
                             self.opt.path.visualization,
                             osp.relpath(
-                                osp.splitext(gt_path)[0],
+                                dataloader.dataset.strip_extension(gt_path),
                                 matching_root,
                             ),
                         )

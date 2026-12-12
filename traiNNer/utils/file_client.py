@@ -112,7 +112,8 @@ class LmdbBackend(BaseStorageBackend):
 
     def _resolve(self, filepath: str) -> tuple[str, str]:
         """Split ``<lmdb folder>/<key>`` into client key and LMDB key."""
-        for client in self._client:
+        # longest first, so a folder inside another LMDB folder wins
+        for client in sorted(self._client, key=len, reverse=True):
             prefix = f"{client}/"
             if filepath.startswith(prefix):
                 return client, filepath[len(prefix) :]
@@ -139,7 +140,7 @@ class LmdbBackend(BaseStorageBackend):
         )
         client = self._client[client_key]
         with client.begin(write=False) as txn:
-            value_buf = txn.get(filepath.encode("ascii"))
+            value_buf = txn.get(filepath.encode("utf-8"))
         if value_buf is None:
             raise KeyError(f"Key {filepath} is not in LMDB {client_key}.")
         return value_buf

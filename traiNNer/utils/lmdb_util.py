@@ -1,3 +1,4 @@
+import shutil
 import sys
 from multiprocessing import Pool
 from os import path as osp
@@ -150,6 +151,9 @@ def make_lmdb_from_imgs(
     print("\nFinish writing lmdb.")
 
 
+MAX_KEY_BYTES = 511
+
+
 def make_lmdb_from_files(
     data_path: str,
     lmdb_path: str,
@@ -165,8 +169,6 @@ def make_lmdb_from_files(
     with each key's original extension and ``raw`` in place of the compression
     level.
     """
-    import pyvips
-
     assert len(img_path_list) == len(keys), (
         "img_path_list and keys should have the same length, "
         f"but got {len(img_path_list)} and {len(keys)}"
@@ -175,6 +177,14 @@ def make_lmdb_from_files(
         raise ValueError("lmdb_path must end with '.lmdb'.")
     if osp.exists(lmdb_path):
         raise FileExistsError(f"{lmdb_path} already exists.")
+
+    # LMDB's key size limit
+    too_long = [key for key in keys if len(key.encode("utf-8")) > MAX_KEY_BYTES]
+    if too_long:
+        raise ValueError(
+            f"{len(too_long)} keys are longer than LMDB's {MAX_KEY_BYTES} bytes, "
+            f"shorten their paths: {too_long[0]}"
+        )
 
     paths = [osp.join(data_path, path) for path in img_path_list]
     # Each value fills whole pages; on Windows the file is the full map size
@@ -185,34 +195,55 @@ def make_lmdb_from_files(
     print(f"Create lmdb for {data_path}, save to {lmdb_path}...")
     print(f"Total images: {len(paths)}")
     env = lmdb.open(lmdb_path, map_size=map_size)
-    txn = env.begin(write=True)
-    with open(osp.join(lmdb_path, "meta_info.txt"), "w", encoding="utf-8") as meta:
-        for idx, (path, rel, key) in enumerate(
-            tqdm(zip(paths, img_path_list, keys, strict=True), total=len(paths))
-        ):
-            with open(path, "rb") as f:
-                data = f.read()
-            # training decodes from memory, so check now that libvips can
-            try:
-                header = pyvips.Image.new_from_buffer(data, "")
-            except pyvips.Error as err:
-                txn.abort()
-                env.close()
-                raise ValueError(
-                    f"libvips can't read {path} from memory, convert it to PNG "
-                    f"first: {err}"
-                ) from err
-            txn.put(key.encode("ascii"), data)
-            ext = osp.splitext(rel)[1]
-            meta.write(
-                f"{key}{ext} ({header.height},{header.width},{header.bands}) raw\n"
-            )
-            if (idx + 1) % batch == 0:
-                txn.commit()
-                txn = env.begin(write=True)
-    txn.commit()
+    try:
+        _write_files(env, lmdb_path, paths, img_path_list, keys, batch)
+    except BaseException:
+        # a partial LMDB would block the next run with "already exists"
+        env.close()
+        shutil.rmtree(lmdb_path, ignore_errors=True)
+        raise
     env.close()
     print("Finish writing lmdb.")
+
+
+def _write_files(
+    env: Any,
+    lmdb_path: str,
+    paths: list[str],
+    img_path_list: list[str],
+    keys: list[str],
+    batch: int,
+) -> None:
+    import pyvips
+
+    txn = env.begin(write=True)
+    try:
+        with open(osp.join(lmdb_path, "meta_info.txt"), "w", encoding="utf-8") as meta:
+            for idx, (path, rel, key) in enumerate(
+                tqdm(zip(paths, img_path_list, keys, strict=True), total=len(paths))
+            ):
+                with open(path, "rb") as f:
+                    data = f.read()
+                # training decodes from memory, so check now that libvips can
+                try:
+                    header = pyvips.Image.new_from_buffer(data, "")
+                except pyvips.Error as err:
+                    raise ValueError(
+                        f"libvips can't read {path} from memory, convert it to PNG "
+                        f"first: {err}"
+                    ) from err
+                txn.put(key.encode("utf-8"), data)
+                ext = osp.splitext(rel)[1]
+                meta.write(
+                    f"{key}{ext} ({header.height},{header.width},{header.bands}) raw\n"
+                )
+                if (idx + 1) % batch == 0:
+                    txn.commit()
+                    txn = env.begin(write=True)
+    except BaseException:
+        txn.abort()
+        raise
+    txn.commit()
 
 
 def read_img_worker(

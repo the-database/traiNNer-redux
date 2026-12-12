@@ -276,7 +276,7 @@ def lmdb_keys(folder: str) -> list[str]:
     The keys come from the ``meta_info.txt`` next to ``data.mdb``. Each line is
     ``<key>.png (h,w,c) <compression>``, and the key is the name without ``.png``.
     """
-    if not folder.endswith(".lmdb"):
+    if not folder.rstrip("/\\").lower().endswith(".lmdb"):
         raise ValueError(f"LMDB folder {folder} should end with '.lmdb'.")
     keys = []
     with open(osp.join(folder, "meta_info.txt"), encoding="utf-8") as fin:
