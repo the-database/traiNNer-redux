@@ -81,7 +81,7 @@ For example, to train with the config created above:
 python train.py --auto_resume -opt ./options/train/SPAN/2x_my_model.yml
 ```
 
-To pause training, press `ctrl+C` or close the command window. To resume training, run the same command that was used to start training. The `--auto_resume` flag will resume training from when it was paused.
+To pause training, press `ctrl+C` or close the command window. To resume training, run the same command that was used to start training. The `--auto_resume` flag will resume training from when it was paused. [Resuming and Checkpoints](resuming.md) explains what is saved and which config changes apply when you resume.
 
 #### Multi GPU
 
@@ -161,3 +161,10 @@ python convert_to_onnx.py -opt ./options/onnx/SPANPlus/2x_my_model.yml
 ```
 
 The converted onnx files will be saved to the `onnx` directory.
+
+### Next steps
+
+- [Training Guidelines](training_guidelines.md): how to train a perceptual model, with or without an existing pretrain.
+- [Resuming and Checkpoints](resuming.md): what training saves, resuming, and fine-tuning from a pretrained model.
+- [Troubleshooting](troubleshooting.md): errors and warnings whose message doesn't already say the fix.
+- [Performance Tuning](performance_tuning.md): making the data loader and the training step faster.

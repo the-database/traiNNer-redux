@@ -16,6 +16,9 @@ traiNNer-redux is a deep learning training framework for image super resolution 
    /getting_started
    /dataset_preparation
    /training_guidelines
+   /resuming
+   /performance_tuning
+   /troubleshooting
    /architectures
 
 .. toctree::
