@@ -7,7 +7,7 @@ import pytest
 import torch
 from scripts.onnx.export_recurrent_onnx import export_recurrent_step_onnx
 from traiNNer.archs.fdat_arch import fdat_tiny
-from traiNNer.archs.recurrent_wrapper_arch import recurrent_wrapper
+from traiNNer.archs.rvsr_arch import recurrent_wrapper
 from traiNNer.data.stateful_video_sampler import (
     StatefulVideoBatchSampler,
     compute_held_skip_mask,
@@ -346,7 +346,7 @@ def test_onnx_step_export(tmp_path: Path) -> None:
     assert len(model_proto.graph.output) == 5
 
 
-# Small configs of each backbone RecurrentWrapper can wrap.
+# Small configs of each backbone RVSR can wrap.
 _BACKBONES = {
     "fdat_tiny": {
         "type": "fdat_tiny",
@@ -424,7 +424,7 @@ def test_wrapper_steps_any_backbone(name: str) -> None:
 
 @pytest.mark.parametrize("alignment", ["flow", "dcn"])
 def test_v2_step0_sisr_equivalence_and_state(alignment: str) -> None:
-    from traiNNer.archs.recurrent_wrapper_arch import recurrent_wrapper_v2
+    from traiNNer.archs.rvsr_arch import recurrent_wrapper_v2
 
     torch.manual_seed(0)
     sisr = fdat_tiny(
@@ -455,7 +455,7 @@ def test_v2_step0_sisr_equivalence_and_state(alignment: str) -> None:
 
 @pytest.mark.parametrize("alignment", ["flow", "dcn"])
 def test_v2_gradients_reach_memory_path(alignment: str) -> None:
-    from traiNNer.archs.recurrent_wrapper_arch import recurrent_wrapper_v2
+    from traiNNer.archs.rvsr_arch import recurrent_wrapper_v2
 
     torch.manual_seed(1)
     rec = recurrent_wrapper_v2(scale=2, hidden_channels=16, alignment=alignment).train()
@@ -473,7 +473,7 @@ def test_v2_gradients_reach_memory_path(alignment: str) -> None:
 
 
 def _v3_pair(lookahead: int = 2) -> tuple[Any, Any]:
-    from traiNNer.archs.recurrent_wrapper_arch import (
+    from traiNNer.archs.rvsr_arch import (
         recurrent_wrapper_v2,
         recurrent_wrapper_v3,
     )
@@ -605,3 +605,102 @@ def test_sampler_lookahead_windows_overlap() -> None:
         for i in range(1, len(stream)):
             if not (resets[i] or cuts[i]) and stream[i][0] == stream[i - 1][0]:
                 assert stream[i][1] == stream[i - 1][1] + 1
+
+
+def test_onnx_step_export_lr_memory(tmp_path: Path) -> None:
+    from traiNNer.archs.rvsr_arch import rvsr
+
+    rec = rvsr(scale=2, hidden_channels=16, lookahead=0).eval()
+    out_path = export_recurrent_step_onnx(
+        rec, tmp_path / "rvsr_step.onnx", height=64, width=64, fp16=False, opset=20
+    )
+    model_proto = onnx.load(str(out_path))
+    onnx.checker.check_model(model_proto)
+    h_prev = next(i for i in model_proto.graph.input if i.name == "h_prev")
+    # the memory is at the full (padded) LR resolution
+    dims = [d.dim_value for d in h_prev.type.tensor_type.shape.dim]
+    assert dims[:2] == [1, 16]
+    with pytest.raises(ValueError, match="look-ahead"):
+        export_recurrent_step_onnx(
+            rvsr(scale=2, hidden_channels=16).eval(), tmp_path / "x.onnx"
+        )
+
+
+def test_rvsr_fast_is_rvsr_defaults() -> None:
+    from traiNNer.archs.rvsr_arch import rvsr, rvsr_fast
+
+    torch.manual_seed(0)
+    fast = rvsr_fast(scale=2).eval()
+    torch.manual_seed(1)
+    full = rvsr(scale=2).eval()
+    full.load_state_dict(fast.state_dict(), strict=True)
+    x = torch.rand(1, 5, 3, 64, 64)
+    with torch.no_grad():
+        assert torch.equal(fast(x, n_out=2), full(x, n_out=2))
+    # the preset fixes the design: its options are not open
+    with pytest.raises(TypeError):
+        rvsr_fast(scale=2, lookahead=6)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("legacy", "options"),
+    [
+        (
+            {"type": "recurrent_wrapper"},
+            {
+                "memory": "trunk",
+                "hidden_channels": 32,
+                "gate_kernel_size": 1,
+                "lookahead": 0,
+            },
+        ),
+        ({"type": "recurrent_wrapper_v2"}, {"lookahead": 0}),
+        (
+            {"type": "recurrent_wrapper_v2", "alignment": "dcn"},
+            {"lookahead": 0, "alignment": "dcn"},
+        ),
+        ({"type": "recurrent_wrapper_v3", "lookahead": 6}, {"lookahead": 6}),
+    ],
+)
+def test_pilot_checkpoints_load_into_rvsr(
+    legacy: dict[str, Any], options: dict[str, Any]
+) -> None:
+    from traiNNer.archs import build_network
+
+    old = build_network({**legacy, "scale": 2})
+    new = build_network({"type": "rvsr", "scale": 2, **options})
+    new.load_state_dict(old.state_dict(), strict=True)
+
+
+def test_rvsr_rejects_dcn_without_lr_memory() -> None:
+    from traiNNer.archs.rvsr_arch import rvsr
+
+    with pytest.raises(ValueError, match="dcn"):
+        rvsr(memory="trunk", alignment="dcn")
+
+
+def test_trunk_memory_with_lookahead() -> None:
+    from traiNNer.archs.rvsr_arch import rvsr
+
+    torch.manual_seed(0)
+    rec = rvsr(scale=2, memory="trunk", hidden_channels=16, lookahead=2).train()
+    for name in ("fuse_in", "fuse_look"):
+        torch.nn.init.normal_(getattr(rec, name).weight, std=1e-2)
+    y = rec(torch.randn(1, 5, 3, 64, 64), n_out=3)
+    assert y.shape == (1, 3, 3, 128, 128)
+    y.mean().backward()
+    for n, p in rec.named_parameters():
+        if n.startswith(("look_", "fuse_look", "fuse_in", "reset_gate")):
+            assert p.grad is not None and p.grad.abs().sum() > 0, n
+
+
+def test_rvsr_lookahead_from_config() -> None:
+    from traiNNer.archs.rvsr_arch import rvsr_lookahead
+
+    assert rvsr_lookahead(None) == 0
+    assert rvsr_lookahead({"type": "fdat_tiny"}) == 0
+    assert rvsr_lookahead({"type": "rvsr"}) == 3
+    assert rvsr_lookahead({"type": "rvsr", "lookahead": 0}) == 0
+    assert rvsr_lookahead({"type": "rvsr_fast"}) == 3
+    assert rvsr_lookahead({"type": "recurrent_wrapper_v2"}) == 0
+    assert rvsr_lookahead({"type": "recurrent_wrapper_v3", "lookahead": 6}) == 6

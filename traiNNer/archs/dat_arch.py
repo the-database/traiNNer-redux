@@ -1270,7 +1270,7 @@ class DAT(nn.Module):
                     m.flex = flex
             self._flex_on = flex
 
-    # RecurrentWrapper's split of forward (pixelshuffle upsampler): features, body, tail
+    # RVSR's split of forward (pixelshuffle upsampler): features, body, tail
     def extract_features(self, x: torch.Tensor) -> torch.Tensor:
         if self.upsampler != "pixelshuffle":
             raise NotImplementedError(

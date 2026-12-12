@@ -1816,6 +1816,40 @@ unshuffle_mod: true
 dccm: false
 se: true
 ```
+### RVSR
+#### rvsr
+
+
+```yaml
+type: rvsr
+backbone: ~
+memory: lr
+alignment: flow
+hidden_channels: 64
+lookahead: 3
+lookahead_channels: 32
+flow_base_ch: 32
+gate_kernel_size: 3
+align: 32
+dcn_groups: 8
+dcn_max_residue: 10.0
+flow_aux_weight: 0.1
+flow_aux_smooth_weight: 0.1
+flow_aux_anneal_iters: 100000
+flow_sup_weight: 0.1
+```
+#### rvsr_fast
+
+
+```yaml
+type: rvsr_fast
+backbone: ~
+align: 32
+flow_aux_weight: 0.1
+flow_aux_smooth_weight: 0.1
+flow_aux_anneal_iters: 100000
+flow_sup_weight: 0.1
+```
 ### RealPLKSR
 #### realplksr
 
@@ -1867,62 +1901,6 @@ norm_groups: 4
 dropout: 0
 upsampler: pixelshuffle
 layer_norm: true
-```
-### RecurrentWrapper
-#### recurrent_wrapper
-
-
-```yaml
-type: recurrent_wrapper
-backbone: ~
-hidden_channels: 32
-flow_base_ch: 32
-gate_kernel_size: 1
-align: 32
-flow_aux_weight: 0.1
-flow_aux_smooth_weight: 0.1
-flow_aux_anneal_iters: 100000
-flow_sup_weight: 0.0
-```
-### RecurrentWrapperV2
-#### recurrent_wrapper_v2
-
-
-```yaml
-type: recurrent_wrapper_v2
-backbone: ~
-hidden_channels: 64
-flow_base_ch: 32
-gate_kernel_size: 3
-align: 32
-alignment: flow
-dcn_groups: 8
-dcn_max_residue: 10.0
-flow_aux_weight: 0.1
-flow_aux_smooth_weight: 0.1
-flow_aux_anneal_iters: 100000
-flow_sup_weight: 0.0
-```
-### RecurrentWrapperV3
-#### recurrent_wrapper_v3
-
-
-```yaml
-type: recurrent_wrapper_v3
-backbone: ~
-hidden_channels: 64
-flow_base_ch: 32
-gate_kernel_size: 3
-align: 32
-alignment: flow
-dcn_groups: 8
-dcn_max_residue: 10.0
-lookahead: 3
-lookahead_channels: 32
-flow_aux_weight: 0.1
-flow_aux_smooth_weight: 0.1
-flow_aux_anneal_iters: 100000
-flow_sup_weight: 0.0
 ```
 ### SAFMN
 #### safmn

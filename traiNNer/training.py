@@ -19,6 +19,7 @@ from torch.distributed import destroy_process_group
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard.writer import SummaryWriter
 
+from traiNNer.archs.rvsr_arch import RVSR_TYPES, rvsr_lookahead
 from traiNNer.data import build_dataloader, build_dataset
 from traiNNer.data.data_sampler import EnlargedSampler
 from traiNNer.data.paired_image_dataset import PairedImageDataset
@@ -26,7 +27,6 @@ from traiNNer.data.paired_video_dataset import PairedVideoDataset
 from traiNNer.data.prefetch_dataloader import CPUPrefetcher, CUDAPrefetcher
 from traiNNer.data.stateful_video_sampler import (
     StatefulVideoBatchSampler,
-    recurrent_lookahead,
 )
 from traiNNer.metrics.net_cache import metric_net_cache
 from traiNNer.models import build_model
@@ -114,8 +114,7 @@ def create_train_val_dataloader(
                 )
             use_stateful_video = (
                 opt.network_g is not None
-                and str(opt.network_g.get("type", "")).lower()
-                in ("recurrent_wrapper", "recurrent_wrapper_v2", "recurrent_wrapper_v3")
+                and str(opt.network_g.get("type", "")).lower() in RVSR_TYPES
                 and isinstance(train_set, PairedVideoDataset)
             )
             if use_stateful_video:
@@ -150,7 +149,7 @@ def create_train_val_dataloader(
                     held_proxy_scale=opt.scale
                     if dataset_opt.recurrent_lq_degradation == "dvd"
                     else None,
-                    lookahead=recurrent_lookahead(opt.network_g),
+                    lookahead=rvsr_lookahead(opt.network_g),
                 )
                 train_sampler = stateful_sampler  # type: ignore[assignment]
                 train_loader = build_dataloader(

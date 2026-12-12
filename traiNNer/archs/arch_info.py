@@ -102,6 +102,8 @@ ARCHS_WITHOUT_CHANNELS_LAST = {
     "temporalspanv2",
     "tfdat",
     "tfdatv2",
+    "rvsr",
+    "rvsr_fast",
     "recurrent_wrapper",
     "recurrent_wrapper_v2",
     "recurrent_wrapper_v3",
@@ -118,6 +120,8 @@ REQUIRE_32_HW = {
     "escrealm_xl",
     "srformerv2",
     "temporalspanv2",
+    "rvsr",
+    "rvsr_fast",
     "recurrent_wrapper",
     "recurrent_wrapper_v2",
     "recurrent_wrapper_v3",
@@ -145,6 +149,8 @@ TEMPORAL_ARCHS = {
     "temporalspanv2",
     "tfdat",
     "tfdatv2",
+    "rvsr",
+    "rvsr_fast",
     "recurrent_wrapper",
     "recurrent_wrapper_v2",
     "recurrent_wrapper_v3",
@@ -160,6 +166,14 @@ DEPRECATED_ARCHS: dict[str, str] = {
     "still train, test and export; use type: temporalspanv2 for new models.",
     "tfdat": "superseded by tfdatv2. Existing tfdat models "
     "still train, test and export; use type: tfdatv2 for new models.",
+    "recurrent_wrapper": "renamed: it is rvsr with memory: trunk and lookahead: 0. "
+    "Existing models still train, test and export; use type: rvsr_fast or rvsr "
+    "for new models.",
+    "recurrent_wrapper_v2": "renamed: it is rvsr with lookahead: 0. Existing "
+    "models still train, test and export; use type: rvsr_fast or rvsr for new "
+    "models.",
+    "recurrent_wrapper_v3": "renamed: it is rvsr. Existing models still train, "
+    "test and export; use type: rvsr_fast or rvsr for new models.",
 }
 
 # Urban100

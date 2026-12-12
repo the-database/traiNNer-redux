@@ -1431,7 +1431,7 @@ class HAT(nn.Module):
 
         return x
 
-    # RecurrentWrapper's split of forward (pixelshuffle upsampler): features, body, tail
+    # RVSR's split of forward (pixelshuffle upsampler): features, body, tail
     def extract_features(self, x: torch.Tensor) -> torch.Tensor:
         if self.upsampler != "pixelshuffle":
             raise NotImplementedError(

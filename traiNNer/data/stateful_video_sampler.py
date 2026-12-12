@@ -21,17 +21,6 @@ from torch.utils.data import Sampler
 from traiNNer.utils.img_util import img2rgb, vipsimfrompath
 
 
-def recurrent_lookahead(network_g: dict | None) -> int:
-    """Frames of look-ahead a recurrent generator reads past each output
-    frame (``recurrent_wrapper_v3``'s ``lookahead``, default 3; 0 otherwise)."""
-    if (
-        not network_g
-        or str(network_g.get("type", "")).lower() != "recurrent_wrapper_v3"
-    ):
-        return 0
-    return max(0, int(network_g.get("lookahead", 3)))
-
-
 @dataclass(frozen=True)
 class StreamSpec:
     """One batch slot's T-frame window request for stateful TBPTT (plus the

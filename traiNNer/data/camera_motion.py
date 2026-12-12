@@ -6,7 +6,7 @@ centred on ``center(idx)``. Position and log-zoom move at constant speed and
 bounce off the limits the source frame allows, so a stream can run any number
 of frames. ``still`` streams show one source frame throughout, a camera move
 over a single cel as in anime pans and zooms; their motion between consecutive
-frames is exact, which the recurrent wrapper uses to supervise its flow.
+frames is exact, which RVSR uses to supervise its flow.
 
 Zoom stays >= 1 (output never upsamples the source), with a Gaussian prefilter
 before the Lanczos resample when it shrinks.

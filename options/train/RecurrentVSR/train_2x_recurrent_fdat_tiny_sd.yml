@@ -31,11 +31,8 @@ datasets:
     temporal_window: 1
 
 network_g:
-  type: recurrent_wrapper
+  type: rvsr_fast  # or rvsr, to choose memory, alignment and look-ahead
   scale: 2
-  hidden_channels: 32
-  flow_base_ch: 32
-  gate_kernel_size: 1
   align: 32
   flow_aux_weight: 0.1
   flow_aux_smooth_weight: 0.1
@@ -53,7 +50,7 @@ network_g:
 
 path:
   # Optional warm-start from a pretrained 3-ch 2x FDAT-Tiny SISR checkpoint
-  # (RecurrentWrapper.map_state_dict automatically prepends 'backbone.')
+  # (RVSR.map_state_dict automatically prepends 'backbone.')
   pretrain_network_g: ~
   strict_load_g: false
 

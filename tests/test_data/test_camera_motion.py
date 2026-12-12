@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
 from PIL import Image
-from traiNNer.archs.recurrent_wrapper_arch import camera_flow_loss, warp_frame
+from traiNNer.archs.rvsr_arch import camera_flow_loss, warp_frame
 from traiNNer.data.camera_motion import (
     CameraOptions,
     CameraPath,

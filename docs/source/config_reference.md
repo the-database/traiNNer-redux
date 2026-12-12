@@ -418,7 +418,7 @@
   Type: float
 ### recurrent_camera_still_prob
 
-  Share of camera streams that move over a single HR frame, like an anime pan over one cel. Their frame-to-frame motion is exact and supervises the recurrent wrapper's flow (`flow_sup_weight`).
+  Share of camera streams that move over a single HR frame, like an anime pan over one cel. Their frame-to-frame motion is exact and supervises RVSR's flow (`flow_sup_weight`).
 
   Type: float
 ### recurrent_camera_max_speed

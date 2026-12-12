@@ -99,6 +99,8 @@ EXCLUDE_ARCH_SCALES = {
     "scunet_aaf6aa": [{"scale": 3, "extra_arch_params": {}}],
     "rtmosr_l": [{"scale": 3, "extra_arch_params": {}}],
     "rtmosr_ul": [{"scale": 3, "extra_arch_params": {}}],
+    "rvsr": [{"scale": 1, "extra_arch_params": {}}],
+    "rvsr_fast": [{"scale": 1, "extra_arch_params": {}}],
     "recurrent_wrapper": [{"scale": 1, "extra_arch_params": {}}],
     "recurrent_wrapper_v2": [{"scale": 1, "extra_arch_params": {}}],
     "recurrent_wrapper_v3": [{"scale": 1, "extra_arch_params": {}}],

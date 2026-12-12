@@ -232,7 +232,7 @@ class DatasetOptions(StrictStruct):
         Meta(
             ge=0,
             le=1,
-            description="Share of camera streams that move over a single HR frame, like an anime pan over one cel. Their frame-to-frame motion is exact and supervises the recurrent wrapper's flow (`flow_sup_weight`).",
+            description="Share of camera streams that move over a single HR frame, like an anime pan over one cel. Their frame-to-frame motion is exact and supervises RVSR's flow (`flow_sup_weight`).",
         ),
     ] = 0.75
     recurrent_camera_max_speed: Annotated[

@@ -1,6 +1,6 @@
 """DDP regression test for recurrent training with held-frame skips.
 
-Two CPU ranks (gloo) train a small RecurrentWrapper whose skip masks differ per
+Two CPU ranks (gloo) train a small RVSR whose skip masks differ per
 rank, including a microbatch that is all-skipped on one rank only. Without the
 zero parameter touch, DDP either raises "Expected to have finished reduction in
 the prior iteration" or hangs the rank that skipped less.
@@ -51,7 +51,7 @@ def _worker(rank: int, port: int, out_dir: str, use_touch: bool) -> None:
         os.environ["MASTER_PORT"] = str(port)
         torch.distributed.init_process_group("gloo", rank=rank, world_size=2)
         from torch.nn.parallel import DistributedDataParallel
-        from traiNNer.archs.recurrent_wrapper_arch import recurrent_wrapper
+        from traiNNer.archs.rvsr_arch import recurrent_wrapper
         from traiNNer.models.sr_model import SRModel
 
         torch.manual_seed(0)

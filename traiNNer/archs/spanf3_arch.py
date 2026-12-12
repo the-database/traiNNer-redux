@@ -122,7 +122,7 @@ class SPANF3(nn.Module):
         self.num_blocks = num_blocks
         self.upscale = upscale
         self.pad = 0
-        # RecurrentWrapper: the trunk's width and its stride against the input
+        # RVSR: the trunk's width and its stride against the input
         self.embed_dim = feature_channels
         self.trunk_stride = 1
 
@@ -180,7 +180,7 @@ class SPANF3(nn.Module):
         mod_pad_w = (self.pad - w % self.pad) % self.pad
         return F.pad(x, (0, mod_pad_w, 0, mod_pad_h), "reflect")
 
-    # RecurrentWrapper's split of forward: features, body, tail
+    # RVSR's split of forward: features, body, tail
     def extract_features(self, x: Tensor) -> Tensor:
         _b, _c, h, w = x.shape
         return self.conv_1(self.check_img_size(x, h, w))
