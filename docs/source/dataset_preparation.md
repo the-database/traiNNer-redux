@@ -24,6 +24,20 @@ datasets/train/mydata/
 
 Each HR image must be exactly `scale` times as wide and as high as its LR image: for a 4x model, a 512x512 HR image pairs with a 128x128 LR image. Subfolders are allowed, as long as both sides use the same ones.
 
+If you only have HR images, make the LR folder from them:
+
+```shell
+python scripts/data_preparation/make_lr.py --input datasets/train/mydata/hr --output datasets/train/mydata/lr --scale 4
+```
+
+The HR sizes must be multiples of the scale: for other sizes the LR image is rounded down, and training rejects the pair.
+
+If the images are much larger than the training crop, cut them into tiles so they load faster. With `--lr` and `--lr-output`, HR and LR are cut at matching positions and the tile folders still pair:
+
+```shell
+python scripts/data_preparation/tile_dataset.py --input datasets/train/mydata/hr --output datasets/train/mydata/hr_tiles --lr datasets/train/mydata/lr --lr-output datasets/train/mydata/lr_tiles --scale 4 --size 512
+```
+
 In the training config, point `dataroot_gt` at the HR folder and `dataroot_lq` at the LR folder. Both also take a list of folders; the first HR folder pairs with the first LR folder, and so on.
 
 ## How HR and LR files are paired
@@ -60,7 +74,7 @@ A dataset can list its images in a text file with the `meta_info` option instead
 
 Configs made with `--otf` (on-the-fly degradations, `high_order_degradation: true`) and the `SingleGtDataset` type read only HR images and make the LR images during training. Set `dataroot_gt` and leave out `dataroot_lq`.
 
-Images smaller than the HR patch (`gt_size`, or `lq_size` times the scale) are padded with black to fit, so part of each crop is black. The on-the-fly dataset crops the patch size plus 32 pixels before it degrades the crop, and pads images smaller than that, so its HR images should be at least the patch size plus 32 pixels on each side.
+Images smaller than the HR patch (`gt_size`, or `lq_size` times the scale) are padded with black to fit, so part of each crop is black. The on-the-fly dataset crops the patch size plus 32 pixels before it degrades the crop, and pads images smaller than that, so its HR images should be at least the patch size plus 32 pixels in width and height.
 
 ## Validation datasets
 
