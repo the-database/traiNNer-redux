@@ -785,3 +785,23 @@ class ReduxOptions(StrictStruct):
 
     find_unused_parameters: bool = False
     contents: str | None = None
+
+
+# ReduxOptions fields that the code fills in from the command line (--auto_resume,
+# --watch, --start-iter, --launcher) and the run; yaml_load rejects them in a config,
+# and the schema leaves them out.
+INTERNAL_FIELDS = frozenset(
+    {
+        "auto_resume",
+        "watch",
+        "start_iter",
+        "launcher",
+        "dist",
+        "rank",
+        "world_size",
+        "is_train",
+        "root_path",
+        "switch_iter_per_epoch",
+        "contents",
+    }
+)

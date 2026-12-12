@@ -18,18 +18,19 @@ that edge, overlapping its neighbor; strips ``--min-size`` pixels wide or narrow
 are dropped instead. Images smaller than one tile are skipped and listed.
 
 Images are read as training reads them (images with an ICC profile are converted to
-sRGB) and tiles are saved as PNG, keeping channels and bit depth. Tiles are named
-``<name>_s001.png``, ``<name>_s002.png``, ... row by row, in the same subfolder as
-their image. LR tiles get their HR image's name, so the tile folders pair with the
-default ``filename_tmpl``.
+sRGB; ``.v`` files work too) and tiles are saved as PNG, keeping channels and bit
+depth. Tiles are named ``<name>_s001.png``, ``<name>_s002.png``, ... row by row, in
+the same subfolder as their image. LR tiles get their HR image's name, so the tile
+folders pair with the default ``filename_tmpl``. Files and folders whose name starts
+with a dot are skipped, as training skips them.
 
 Existing tiles are skipped, so an interrupted run resumes where it stopped; pass
 ``--overwrite`` to cut them again. Skipping goes by tile name, so resuming needs the
 same settings (``--size``, ``--step``, ``--min-size`` and ``--scale``).
 """
 
-# Imports only pyvips and the standard library, so it starts quickly and its
-# threads don't load torch.
+# Imports only pyvips, the standard library and traiNNer.dataset_files, so it
+# starts quickly and its threads don't load torch.
 import argparse
 import os
 import sys
@@ -40,10 +41,9 @@ from typing import Any
 
 import pyvips
 
-IMAGE_EXTS = (
-    ".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".webp", ".bmp", ".tif", ".tiff",
-    ".tga", ".avif", ".jxl", ".gif", ".heic", ".heif", ".jp2", ".j2k", ".qoi",
-)  # fmt: skip
+# Use the traiNNer next to this script, not an older installed copy.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from traiNNer.dataset_files import is_image_name, walk
 
 # a temporary is named ".<tile name>" + this, in the tile's folder
 PARTIAL = ".tile-partial"
@@ -166,15 +166,13 @@ def tile_image(job: Job, s: Settings) -> tuple[int, int] | None:
 
 def list_images(root: Path) -> tuple[dict[str, list[Path]], int]:
     """Images below ``root`` by their relative stem (``sub/a`` for ``sub/a.png``),
-    and the number of other files. Names starting with a dot are left out, as
-    training leaves them out."""
+    and the number of other files. Files and folders whose name starts with a dot
+    are left out, as training leaves them out."""
     images: dict[str, list[Path]] = {}
     others = 0
-    for folder, _, files in os.walk(root):
-        for name in sorted(files):
-            if name.startswith("."):
-                continue
-            if not name.lower().endswith(IMAGE_EXTS):
+    for folder, files in walk(root):
+        for name in files:
+            if not is_image_name(name):
                 others += 1
                 continue
             path = Path(folder, name)

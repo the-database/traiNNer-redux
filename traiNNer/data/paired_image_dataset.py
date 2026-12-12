@@ -128,13 +128,13 @@ class PairedImageDataset(BaseDataset):
 
     Read LQ (Low Quality, e.g. LR (Low Resolution), blurry, noisy, etc) and GT image pairs.
 
-    There are four modes:
+    The pairs come from the first of these that applies:
 
-    1. **lmdb**: Use lmdb files. If opt['io_backend'] == lmdb.
-    2. **meta_info**: Use meta information file to generate paths. \
-        If opt['io_backend'] != lmdb and opt['meta_info'] is not None.
-    3. **folder**: Scan folders to generate paths. The rest.
-    4. **manifest**: Read weighted pairs from a manifest file. If opt['manifest'] is set.
+    1. **manifest**: Read weighted pairs from a manifest file. If opt['manifest'] is set.
+    2. **lmdb**: Read the keys of LMDB folders. If opt['io_backend'] type is lmdb.
+    3. **meta_info**: Pair the names a meta information file lists. \
+        If opt['meta_info'] is set.
+    4. **folder**: Scan folders and zip archives and pair their files by name.
 
     Args:
         opt (dict): Config for train datasets. It contains the following keys:

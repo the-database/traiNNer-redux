@@ -1,7 +1,10 @@
+import itertools
+import math
+
 import pytest
 import torch
 from torch import Tensor, nn
-from traiNNer.models.sr_model import infer_tiled
+from traiNNer.models.sr_model import infer_tiled, tile_starts
 
 SCALES = [1, 2, 4]
 
@@ -30,90 +33,140 @@ class NeighbourNet(nn.Module):
         return self.shuffle(self.conv(x))
 
 
-def old_srmodel_infer_tiled(
-    net: nn.Module, lq: Tensor, tile_size: int, tile_overlap: int, scale: int
-) -> Tensor:
-    """Copy of the tiling in the old ``SRModel.infer_tiled`` method (as fixed
-    by #378), with the ``self.opt`` lookups turned into arguments and autocast
-    left out."""
-    b, c, h, w = lq.shape
-    assert b == 1
+class RecordingNet(nn.Module):
+    """Wraps a network and records the input of every call."""
 
-    if h <= tile_size and w <= tile_size:
-        return net(lq)
+    def __init__(self, net: nn.Module) -> None:
+        super().__init__()
+        self.net = net
+        self.inputs: list[Tensor] = []
 
-    pad_h = (tile_size - (h % tile_size)) % tile_size if h > tile_size else 0
-    pad_w = (tile_size - (w % tile_size)) % tile_size if w > tile_size else 0
+    def forward(self, x: Tensor) -> Tensor:
+        self.inputs.append(x.clone())
+        return self.net(x)
 
-    lq = torch.nn.functional.pad(lq, (0, pad_w, 0, pad_h), mode="reflect")
-    _, _, h_pad, w_pad = lq.shape
 
-    output = torch.zeros((1, c, h_pad * scale, w_pad * scale), device=lq.device)
-    weight_map = torch.zeros_like(output)
+@pytest.mark.parametrize(
+    ("size", "tile", "overlap", "starts"),
+    [
+        (130, 64, 8, [0, 56, 66]),
+        (120, 64, 8, [0, 56]),
+        (128, 48, 0, [0, 48, 80]),
+        (128, 64, 0, [0, 64]),
+        (17, 8, 4, [0, 4, 8, 9]),
+        (9, 8, 2, [0, 1]),
+        (8, 8, 2, [0]),
+        (5, 8, 4, [0]),
+    ],
+)
+def test_tile_starts(size: int, tile: int, overlap: int, starts: list[int]) -> None:
+    assert tile_starts(size, tile, overlap) == starts
 
-    hr_tile = tile_size * scale
-    ramp = (torch.arange(hr_tile, device=lq.device) + 0.5) / hr_tile
-    ramp = 1 - torch.abs(ramp - 0.5) * 2
-    weight = torch.outer(ramp, ramp).unsqueeze(0).unsqueeze(0)
 
-    stride = tile_size - tile_overlap
-    tiles_y = max(1, (h_pad - tile_overlap + stride - 1) // stride)
-    tiles_x = max(1, (w_pad - tile_overlap + stride - 1) // stride)
+@pytest.mark.parametrize("size", range(1, 70))
+@pytest.mark.parametrize(("tile", "overlap"), [(16, 0), (16, 4), (16, 15), (7, 3)])
+def test_tiles_cover_the_side_with_at_least_the_overlap(
+    size: int, tile: int, overlap: int
+) -> None:
+    starts = tile_starts(size, tile, overlap)
+    length = min(tile, size)
+    assert starts[0] == 0
+    assert starts[-1] + length == size
+    # As few tiles as cover the side with tile_overlap between neighbours
+    assert len(starts) == max(1, math.ceil((size - tile) / (tile - overlap)) + 1)
+    for prev, nxt in itertools.pairwise(starts):
+        assert 0 < nxt - prev <= tile - overlap
 
-    for y in range(tiles_y):
-        for x in range(tiles_x):
-            in_y0 = y * stride
-            in_x0 = x * stride
-            in_y1 = min(in_y0 + tile_size, h_pad)
-            in_x1 = min(in_x0 + tile_size, w_pad)
 
-            lq_patch = lq[:, :, in_y0:in_y1, in_x0:in_x1]
+@pytest.mark.parametrize(
+    ("h", "w", "tile", "overlap", "calls"),
+    [
+        # Reflect padding to a multiple of the tile used to run 16 tiles here
+        (130, 130, 64, 8, 9),
+        (128, 128, 48, 8, 9),
+        (128, 128, 64, 0, 4),
+        (64, 200, 64, 16, 4),
+        (64, 64, 64, 16, 1),
+    ],
+)
+def test_tile_count(h: int, w: int, tile: int, overlap: int, calls: int) -> None:
+    net = RecordingNet(PixelNet(2)).eval()
+    with torch.inference_mode():
+        infer_tiled(net, torch.rand(1, 3, h, w), tile, overlap, 2)
+    assert len(net.inputs) == calls
 
-            ph, pw = lq_patch.shape[-2:]
-            pad_bottom = max(tile_size - ph, 0) if ph < tile_size else 0
-            pad_right = max(tile_size - pw, 0) if pw < tile_size else 0
 
-            if pad_bottom > 0 or pad_right > 0:
-                pad_bottom = min(pad_bottom, ph - 1)
-                pad_right = min(pad_right, pw - 1)
-                lq_patch = torch.nn.functional.pad(
-                    lq_patch,
-                    (0, pad_right, 0, pad_bottom),
-                    mode="reflect",
-                )
-
-            out_patch = net(lq_patch)
-            out_patch = out_patch[:, :, : ph * scale, : pw * scale]
-            w_patch = weight[:, :, : ph * scale, : pw * scale]
-
-            out_y0 = in_y0 * scale
-            out_x0 = in_x0 * scale
-            out_y1 = out_y0 + ph * scale
-            out_x1 = out_x0 + pw * scale
-
-            output[:, :, out_y0:out_y1, out_x0:out_x1] += out_patch * w_patch
-            weight_map[:, :, out_y0:out_y1, out_x0:out_x1] += w_patch
-
-    out_final = output / weight_map
-    return out_final[:, :, : h * scale, : w * scale]
+@pytest.mark.parametrize(
+    ("h", "w", "tile", "overlap"),
+    [(130, 130, 64, 8), (17, 23, 8, 4), (5, 20, 8, 4), (20, 5, 8, 0), (9, 9, 8, 2)],
+)
+def test_every_tile_is_a_full_window_of_the_image(
+    h: int, w: int, tile: int, overlap: int
+) -> None:
+    """No tile is padded: each is a ``tile``-sized window of the image, or as
+    long as the image along a side shorter than ``tile``."""
+    torch.manual_seed(0)
+    lq = torch.rand(1, 3, h, w)
+    net = RecordingNet(PixelNet(2)).eval()
+    with torch.inference_mode():
+        infer_tiled(net, lq, tile, overlap, 2)
+    windows = [
+        lq[:, :, y : y + min(tile, h), x : x + min(tile, w)]
+        for y in tile_starts(h, tile, overlap)
+        for x in tile_starts(w, tile, overlap)
+    ]
+    assert len(net.inputs) == len(windows)
+    for seen, window in zip(net.inputs, windows, strict=True):
+        assert torch.equal(seen, window)
 
 
 @pytest.mark.parametrize("scale", [2, 4])
 @pytest.mark.parametrize(
     ("h", "w", "tile", "overlap"),
-    [(20, 14, 8, 2), (17, 23, 8, 4), (16, 9, 6, 2), (8, 6, 8, 2)],
+    [
+        (128, 128, 48, 8),
+        (130, 130, 64, 8),
+        (17, 23, 8, 4),
+        (31, 45, 12, 0),
+        (5, 20, 8, 4),
+    ],
 )
-def test_matches_the_old_srmodel_method(
+def test_border_matches_the_whole_image(
     h: int, w: int, tile: int, overlap: int, scale: int
 ) -> None:
+    """With a 3x3 network, a tile's output can only be wrong on its rows and
+    columns next to a seam, where it misses the neighbouring pixels. Everywhere
+    else, the image border included, tiled and whole output must agree: the
+    border of the bottom and right tiles used to be computed from reflect
+    padding the whole image never saw."""
     torch.manual_seed(0)
     net = NeighbourNet(scale).eval()
     lq = torch.rand(1, 3, h, w)
     with torch.inference_mode():
-        new = infer_tiled(net, lq, tile, overlap, scale)
-        old = old_srmodel_infer_tiled(net, lq, tile, overlap, scale)
-    assert new.shape == (1, 3, h * scale, w * scale)
-    assert torch.equal(new, old)
+        tiled = infer_tiled(net, lq, tile, overlap, scale)
+        whole = net(lq)
+    assert tiled.shape == whole.shape
+
+    near_seam = torch.zeros(h, w, dtype=torch.bool)
+    th, tw = min(tile, h), min(tile, w)
+    for y in tile_starts(h, tile, overlap):
+        for x in tile_starts(w, tile, overlap):
+            if y > 0:
+                near_seam[y, x : x + tw] = True
+            if y + th < h:
+                near_seam[y + th - 1, x : x + tw] = True
+            if x > 0:
+                near_seam[y : y + th, x] = True
+            if x + tw < w:
+                near_seam[y : y + th, x + tw - 1] = True
+    exact = ~near_seam.repeat_interleave(scale, 0).repeat_interleave(scale, 1)
+    assert exact.any()
+    torch.testing.assert_close(
+        tiled[..., exact], whole[..., exact], rtol=1e-5, atol=1e-5
+    )
+    # The outermost HR rows and columns, away from the seams
+    for edge in (exact[0], exact[-1], exact[:, 0], exact[:, -1]):
+        assert edge.any()
 
 
 @pytest.mark.parametrize("scale", SCALES)
@@ -124,6 +177,9 @@ def test_matches_the_old_srmodel_method(
         (64, 64, 32, 0),
         (17, 23, 8, 4),
         (100, 100, 32, 16),
+        # odd sizes
+        (31, 45, 12, 5),
+        (129, 67, 64, 9),
         # smaller than a tile in one dimension only
         (5, 20, 8, 4),
         (20, 5, 8, 0),
@@ -154,3 +210,9 @@ def test_image_that_fits_one_tile_goes_through_whole(scale: int) -> None:
     lq = torch.rand(1, 3, 8, 6)
     with torch.inference_mode():
         assert torch.equal(infer_tiled(net, lq, 8, 2, scale), net(lq))
+
+
+@pytest.mark.parametrize("overlap", [-1, 48, 60])
+def test_overlap_outside_the_tile_is_rejected(overlap: int) -> None:
+    with pytest.raises(ValueError, match="tile_overlap"):
+        tile_starts(100, 48, overlap)

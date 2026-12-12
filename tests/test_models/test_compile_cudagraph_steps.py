@@ -5,7 +5,8 @@ crashed at its first step with "accessing tensor output of CUDAGraphs that has
 been overwritten by a subsequent run". SRModel now calls
 torch.compiler.cudagraph_mark_step_begin() once per optimizer update: not per
 microbatch, because the gradients accumulated over an update's microbatches live
-in that memory too."""
+in that memory too. AEModel, which compiles its network the same way, does the
+same."""
 
 import sys
 from os import path as osp
@@ -15,6 +16,7 @@ import pytest
 import torch
 import yaml
 from pytest import MonkeyPatch
+from traiNNer.models.ae_model import AEModel
 from traiNNer.models.sr_model import SRModel
 from traiNNer.utils.config import Config
 
@@ -80,6 +82,66 @@ def test_cudagraph_step_is_marked_once_per_update(
 
     # one mark per update, each before the update's first microbatch: a mark at a
     # later microbatch would let the accumulated gradients be overwritten
+    assert calls == [(update, 1) for update in range(1, marks + 1)]
+
+
+@pytest.mark.parametrize(
+    ("compile_mode", "accum", "marks"),
+    [
+        ("max-autotune", 1, 3),
+        ("reduce-overhead", 2, 3),
+        ("max-autotune-no-cudagraphs", 2, 0),
+    ],
+)
+def test_autoencoder_cudagraph_step_is_marked_once_per_update(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    compile_mode: str,
+    accum: int,
+    marks: int,
+) -> None:
+    with open(osp.join(ROOT, "options/_templates/train/SPAN/SPAN_S_fidelity.yml")) as f:
+        cfg = yaml.safe_load(f)
+    cfg.pop("network_g")
+    cfg["network_ae"] = {
+        "type": "autoencoder",
+        "decoder_opt": {"type": "span_s"},
+        "freeze_decoder": False,
+        "freeze_encoder": False,
+    }
+    cfg["train"]["optim_ae"] = cfg["train"].pop("optim_g")
+    cfg["train"]["losses"] = [{"type": "l1loss", "loss_weight": 1.0}]
+    cfg["datasets"]["train"]["accum_iter"] = accum
+    cfg["datasets"].pop("val", None)
+    cfg["val"]["val_enabled"] = False
+    cfg["use_amp"] = False
+    cfg["use_compile"] = True
+    cfg["compile_mode"] = compile_mode
+    cfg_path = tmp_path / "compile_ae.yml"
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setattr(sys, "argv", ["", "-opt", str(cfg_path)])
+    monkeypatch.setattr(Config, "_config", None)
+    monkeypatch.setattr(Config, "_args", None)
+    opt, _ = Config.load_config_from_file(ROOT, is_train=True)
+    opt.num_gpu = 0
+
+    monkeypatch.setattr(torch, "compile", lambda obj, *_a, **_k: obj)
+    calls: list[tuple[int, int]] = []
+    current = [0, 0]
+    model = AEModel(opt)
+    monkeypatch.setattr(
+        torch.compiler,
+        "cudagraph_mark_step_begin",
+        lambda: calls.append((current[0], current[1])),
+    )
+
+    data = {"lq": torch.rand(2, 3, 16, 16), "gt": torch.rand(2, 3, 64, 64)}
+    for update in range(1, 4):
+        for microbatch in range(1, accum + 1):
+            current[:] = [update, microbatch]
+            model.feed_data(data)  # pyright: ignore[reportArgumentType]
+            model.optimize_parameters(update, microbatch % accum, microbatch == accum)
+
     assert calls == [(update, 1) for update in range(1, marks + 1)]
 
 

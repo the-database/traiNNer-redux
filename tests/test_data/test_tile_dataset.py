@@ -198,3 +198,44 @@ def test_existing_tiles_are_skipped_unless_overwrite(
     assert "2 tiles written, 0 skipped" in out
     assert read_image(tile).shape == (16, 16, 3)
     assert not list((tmp_path / "out").rglob(f"*{tile_dataset.PARTIAL}"))
+
+
+def test_dot_files_and_folders_are_skipped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_image(tmp_path / "hr" / "a.png", 16, 16)
+    (tmp_path / "hr" / "._a.png").write_bytes(b"AppleDouble")
+    write_image(tmp_path / "hr" / ".thumbs" / "t.png", 16, 16)
+    write_image(tmp_path / "hr" / "sub" / ".cache" / "c.png", 16, 16)
+    code, out = run(
+        capsys, "--input", tmp_path / "hr", "--output", tmp_path / "out", "--size", 16
+    )
+    assert code == 0, out
+    assert "1 images tiled: 1 tiles written" in out
+    assert "aren't images" not in out
+    assert names(tmp_path / "out") == ["a_s001.png"]
+
+
+def test_vips_files_are_tiled_like_pngs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """.v images, which convert_to_vips.py makes, give the same PNG tiles."""
+    hr = write_image(tmp_path / "hr" / "sub" / "0001.v", 32, 16)
+    lr = write_image(tmp_path / "lr" / "sub" / "0001.v", 16, 8)
+    code, out = run(
+        capsys,
+        "--input", tmp_path / "hr",
+        "--output", tmp_path / "hr_tiles",
+        "--lr", tmp_path / "lr",
+        "--lr-output", tmp_path / "lr_tiles",
+        "--scale", 2,
+        "--size", 16,
+    )  # fmt: skip
+    assert code == 0, out
+    assert "1 images tiled: 2 tile pairs written" in out
+    assert names(tmp_path / "hr_tiles") == ["sub/0001_s001.png", "sub/0001_s002.png"]
+    assert names(tmp_path / "lr_tiles") == names(tmp_path / "hr_tiles")
+    hr_tile = read_image(tmp_path / "hr_tiles" / "sub" / "0001_s002.png")
+    np.testing.assert_array_equal(hr_tile, hr[:, 16:32])
+    lr_tile = read_image(tmp_path / "lr_tiles" / "sub" / "0001_s002.png")
+    np.testing.assert_array_equal(lr_tile, lr[:, 8:16])

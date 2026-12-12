@@ -5,6 +5,7 @@ import posixpath
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
+from traiNNer.dataset_files import VIDEO_FRAME_EXTS, is_hidden
 from traiNNer.utils.img_util import img2rgb, same_dtype, vipsimfrompath
 from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
@@ -15,8 +16,6 @@ from traiNNer.utils.zip_util import (
     list_zip_members,
     make_zip_path,
 )
-
-_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".v")
 
 
 @DATASET_REGISTRY.register()
@@ -44,7 +43,7 @@ class SingleVideoDataset(BaseDataset):
 
         for _i, lq_path in enumerate(self.dataroot_lq):
             if is_zip_archive(lq_path):
-                files = list_zip_members(lq_path, suffix=_VIDEO_IMAGE_EXTS)
+                files = list_zip_members(lq_path, suffix=VIDEO_FRAME_EXTS)
                 for f in files:
                     # scene keys are per dataroot, so a wrapper folder shared by
                     # every member does not change the grouping
@@ -62,7 +61,7 @@ class SingleVideoDataset(BaseDataset):
                     f
                     for f in os.listdir(lq_path)
                     # dot files such as macOS "._" twins aren't frames
-                    if f.lower().endswith(_VIDEO_IMAGE_EXTS) and not f.startswith(".")
+                    if f.lower().endswith(VIDEO_FRAME_EXTS) and not is_hidden(f)
                 )
                 for f in files:
                     show_prefix = os.path.basename(f).split("_")[0]

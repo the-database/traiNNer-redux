@@ -14,6 +14,7 @@ from traiNNer.data.transforms import (
     patch_wh,
     single_crop_vips,
 )
+from traiNNer.dataset_files import VIDEO_FRAME_EXTS, is_hidden
 from traiNNer.utils.img_util import img2rgb, same_dtype, vipsimfrompath
 from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
@@ -25,17 +26,15 @@ from traiNNer.utils.zip_util import (
     make_zip_path,
 )
 
-_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".v")
-
 
 def _list_video_files(root: str, is_zip: bool) -> list[str]:
     if is_zip:
-        return list_zip_members(root, suffix=_VIDEO_IMAGE_EXTS)
+        return list_zip_members(root, suffix=VIDEO_FRAME_EXTS)
     # dot files such as macOS "._" twins aren't frames
     return sorted(
         f
         for f in os.listdir(root)
-        if f.lower().endswith(_VIDEO_IMAGE_EXTS) and not f.startswith(".")
+        if f.lower().endswith(VIDEO_FRAME_EXTS) and not is_hidden(f)
     )
 
 

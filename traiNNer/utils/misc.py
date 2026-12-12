@@ -11,6 +11,7 @@ from typing import Any
 import torch
 from rich import print
 
+from traiNNer.dataset_files import is_hidden
 from traiNNer.utils.dist_util import master_only
 from traiNNer.utils.options import struct2dict
 from traiNNer.utils.redux_options import ReduxOptions
@@ -103,7 +104,7 @@ def scandir(
     ) -> Generator[str]:
         for entry in os.scandir(dir_path):
             # dot entries (.DS_Store, ._x.png, .git) are metadata, never data
-            if entry.name.startswith("."):
+            if is_hidden(entry.name):
                 continue
             if entry.is_file():
                 if full_path:

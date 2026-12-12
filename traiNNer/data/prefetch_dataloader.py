@@ -96,19 +96,9 @@ class PrefetchDataLoader(DataLoader):
 class CPUPrefetcher:
     def __init__(self, loader: TorchDataLoader) -> None:
         self.ori_loader = loader
-        self.loader: Iterator | None = None
 
     def __iter__(self) -> Iterator:
         return iter(self.ori_loader)
-
-    def next(self) -> Any:
-        if self.loader is None:
-            self.reset()
-        assert self.loader is not None
-        return next(self.loader, None)
-
-    def reset(self) -> None:
-        self.loader = iter(self)
 
 
 class CUDAPrefetcher(CPUPrefetcher):

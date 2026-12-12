@@ -2,16 +2,18 @@
 
     python scripts/data_preparation/make_lr.py --input datasets/train/hr --output datasets/train/lr --scale 4
 
-Every image below ``--input`` is downscaled by ``--scale`` and saved as PNG below
-``--output``, at the same path and with the same name without the extension, so
-the two folders pair the way training pairs them. Images are read as training
-reads them, and the LR images keep their channels and bit depth (grayscale with
-alpha becomes RGBA, as training reads it).
+Every image below ``--input`` (``.v`` files too) is downscaled by ``--scale`` and
+saved as PNG below ``--output``, at the same path and with the same name without the
+extension, so the two folders pair the way training pairs them. Files and folders
+whose name starts with a dot are skipped, as training skips them. Images are read
+as training reads them, and the LR images keep their channels and bit depth
+(grayscale with alpha becomes RGBA, as training reads it).
 
 The resize is training's own (``resize_pt``, the resize of ``lq_resize_mode``),
 with the same ``--filter`` choices. The LR image is ``width // scale`` by
 ``height // scale``; when the HR size isn't a multiple of the scale, it's made
-from the top-left crop of the HR image that validation compares.
+from the top-left crop of the HR image that validation compares. Training rejects
+such pairs, so the script lists how many there were at the end.
 
 Existing LR images are skipped, so an interrupted run resumes where it stopped;
 ``--overwrite`` makes them again.
@@ -30,13 +32,12 @@ import cv2
 import numpy as np
 import pyvips
 import torch
-from traiNNer.data.degradations import resize_pt
-from traiNNer.utils.img_util import vipsimfrompath
 
-IMAGE_EXTS = (
-    ".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".webp", ".bmp", ".tif", ".tiff",
-    ".tga", ".avif", ".jxl", ".gif", ".heic", ".heif", ".jp2", ".j2k", ".qoi",
-)  # fmt: skip
+# Use the traiNNer next to this script, not an older installed copy.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from traiNNer.data.degradations import resize_pt
+from traiNNer.dataset_files import is_image_name, walk
+from traiNNer.utils.img_util import vipsimfrompath
 
 # the choices of lq_resize_mode
 FILTERS = ("bicubic", "bilinear", "nearest-exact", "lanczos", "area")
@@ -128,6 +129,20 @@ def reason(exc: Exception) -> str:
     return (text.strip().splitlines() or [type(exc).__name__])[0]
 
 
+def list_images(root: Path) -> tuple[list[Path], int]:
+    """The images below ``root``, and the number of other files. Files and folders
+    whose name starts with a dot are left out, as training leaves them out."""
+    images: list[Path] = []
+    others = 0
+    for folder, files in walk(root):
+        for name in files:
+            if is_image_name(name):
+                images.append(Path(folder, name))
+            else:
+                others += 1
+    return images, others
+
+
 def remove_partials(root: Path) -> None:
     """Delete the temporaries a stopped run left below ``root``."""
     for folder, _, files in os.walk(root):
@@ -186,17 +201,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--output must be outside --input")
 
     jobs: list[tuple[Path, Path]] = []
-    others = 0
     by_key: dict[str, list[Path]] = {}
-    for folder, _, files in os.walk(args.input):
-        for name in sorted(files):
-            src = Path(folder, name)
-            if not name.lower().endswith(IMAGE_EXTS):
-                others += 1
-                continue
-            dst = (args.output / src.relative_to(args.input)).with_suffix(".png")
-            by_key.setdefault(os.path.normcase(dst), []).append(src)
-            jobs.append((src, dst))
+    sources, others = list_images(args.input)
+    for src in sources:
+        dst = (args.output / src.relative_to(args.input)).with_suffix(".png")
+        by_key.setdefault(os.path.normcase(dst), []).append(src)
+        jobs.append((src, dst))
     if not jobs:
         print(f"No images found in {args.input}", file=sys.stderr)
         return 1
@@ -211,6 +221,8 @@ def main(argv: list[str] | None = None) -> int:
         remove_partials(args.output)
     todo = [(s, d) for s, d in jobs if args.overwrite or not d.exists()]
     failed: list[str] = []
+    # HR images whose size isn't a multiple of the scale, with that size
+    uneven: list[tuple[Path, int, int]] = []
     window = 2 * args.workers
 
     def wait(saves: deque[tuple[Path, Future[None]]], keep: int) -> None:
@@ -236,6 +248,8 @@ def main(argv: list[str] | None = None) -> int:
             except (pyvips.Error, OSError, ValueError, RuntimeError) as exc:
                 failed.append(f"{src}: {reason(exc)}")
                 continue
+            if hr.shape[0] % args.scale or hr.shape[1] % args.scale:
+                uneven.append((src, hr.shape[1], hr.shape[0]))
             saves.append((src, pool.submit(save, lr, dst)))
             wait(saves, window)
             if done % 500 == 0:
@@ -253,6 +267,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Files skipped because they aren't images: {others}")
     for line in failed:
         print(f"Failed: {line}")
+    if uneven:
+        src, w, h = uneven[0]
+        print(
+            f"Warning: the width or height of {len(uneven)} HR images isn't a "
+            f"multiple of {args.scale}, such as {src} ({w}x{h}, LR "
+            f"{w // args.scale}x{h // args.scale}). Training rejects these pairs: "
+            f"crop the HR images to multiples of {args.scale}, then run again with "
+            "--overwrite. Validation crops them to fit."
+        )
     return 1 if failed else 0
 
 

@@ -87,7 +87,7 @@ def test_out_of_memory_in_an_update(
         "Out of GPU memory in update 1. To fit: lower batch_size_per_gpu (now 2) "
         "and raise accum_iter (now 3) to keep the same effective batch "
         "(batch_size_per_gpu x accum_iter); lower lq_size (now 32); turn on "
-        "use_amp; use lighter feature losses, or set aux_crop_size under train."
+        "use_amp."
     )
     # the traceback is still logged, right before the message
     assert caplog.records[-2].exc_info is not None
@@ -134,7 +134,15 @@ def test_message_names_the_gpu_and_the_rank(monkeypatch: MonkeyPatch) -> None:
         },
         use_amp=True,
         use_cuda_graph="auto",
+        network_g={"type": "span"},
         network_d={"type": "dunet"},
+        train=SimpleNamespace(
+            aux_crop_size=0,
+            losses=[
+                {"type": "ganloss", "loss_weight": 0.1},
+                {"type": "perceptualloss", "loss_weight": 0.03},
+            ],
+        ),
     )
 
     message = out_of_memory_message(
@@ -150,3 +158,76 @@ def test_message_names_the_gpu_and_the_rank(monkeypatch: MonkeyPatch) -> None:
         "96x64); set use_cuda_graph to false (now auto); use a lighter "
         "discriminator or feature losses, or set aux_crop_size under train."
     )
+
+
+@pytest.mark.parametrize(
+    ("losses", "network", "aux_crop_size", "hint"),
+    [
+        # pixel losses only: neither lighter losses nor aux_crop_size would help
+        ([("charbonnierloss", 1.0)], "network_g", 0, []),
+        ([("charbonnierloss", 1.0), ("perceptualloss", 0)], "network_g", 0, []),
+        (
+            [("charbonnierloss", 1.0), ("perceptualloss", 0.03)],
+            "network_g",
+            0,
+            ["use lighter feature losses, or set aux_crop_size under train"],
+        ),
+        (
+            [("ganloss", 0.1)],
+            "network_g",
+            0,
+            ["use a lighter discriminator, or set aux_crop_size under train"],
+        ),
+        (
+            [("ganloss", 0.1), ("DISTSLoss", 0.25)],
+            "network_g",
+            0,
+            [
+                (
+                    "use a lighter discriminator or feature losses, or set "
+                    "aux_crop_size under train"
+                )
+            ],
+        ),
+        # a negative weight still turns the loss on
+        (
+            [("charbonnierloss", 1.0), ("perceptualloss", -0.03)],
+            "network_g",
+            0,
+            ["use lighter feature losses, or set aux_crop_size under train"],
+        ),
+        # already cropping
+        (
+            [("ganloss", 0.1), ("perceptualloss", 0.03)],
+            "network_g",
+            128,
+            ["use a lighter discriminator or feature losses"],
+        ),
+        # the autoencoder model rejects aux_crop_size
+        (
+            [("perceptualloss", 0.03)],
+            "network_ae",
+            0,
+            ["use lighter feature losses"],
+        ),
+    ],
+)
+def test_aux_crop_size_is_only_suggested_where_it_crops(
+    losses: list[tuple[str, float]],
+    network: str,
+    aux_crop_size: int,
+    hint: list[str],
+) -> None:
+    from traiNNer.training import _lighter_losses_hint
+
+    opt = SimpleNamespace(
+        network_g=None,
+        network_ae=None,
+        network_d={"type": "dunet"} if any(t == "ganloss" for t, _ in losses) else None,
+        train=SimpleNamespace(
+            aux_crop_size=aux_crop_size,
+            losses=[{"type": t, "loss_weight": w} for t, w in losses],
+        ),
+    )
+    setattr(opt, network, {"type": "span"})
+    assert _lighter_losses_hint(cast(ReduxOptions, opt)) == hint

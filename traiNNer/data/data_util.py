@@ -6,9 +6,9 @@ from os import path as osp
 
 import numpy as np
 
+from traiNNer.dataset_files import is_image_name, is_sidecar
 from traiNNer.utils import get_root_logger, scandir
 from traiNNer.utils.zip_util import (
-    is_image_name,
     is_zip_archive,
     list_zip_members,
     make_zip_path,
@@ -164,32 +164,6 @@ def _stray_root_images_hint(
                 "from the archive."
             )
     return "".join(notes)
-
-
-# Files that sit next to images but are never images. They are left out before
-# pairing. Everything else is kept: the loader reads images by their content,
-# not their extension, so a file isn't dropped just for an unfamiliar extension.
-_SIDECAR_NAMES = ("thumbs.db", "desktop.ini", "license", "readme", "copying")
-_SIDECAR_EXTS = (
-    ".txt",
-    ".md",
-    ".json",
-    ".csv",
-    ".yml",
-    ".yaml",
-    ".xml",
-    ".ini",
-    ".db",
-    ".log",
-)
-
-
-def _is_sidecar(name: str) -> bool:
-    # folder scans on Windows use backslashes
-    base = posixpath.basename(name.replace("\\", "/")).lower()
-    return (
-        base in _SIDECAR_NAMES or base.startswith(".") or base.endswith(_SIDECAR_EXTS)
-    )
 
 
 def _templated_stem(stem: str, filename_tmpl: str) -> str:
@@ -557,8 +531,8 @@ def paired_paths_from_folder(
         # pair. Leave them out on both sides: with "{}" a sidecar on one side would
         # count as a missing file, and with a template one could take an image's
         # stem (0001x4.txt next to 0001x4.png).
-        gt_names = [name for name in gt_scan if not _is_sidecar(name)]
-        input_names = [name for name in input_scan if not _is_sidecar(name)]
+        gt_names = [name for name in gt_scan if not is_sidecar(name)]
+        input_names = [name for name in input_scan if not is_sidecar(name)]
         for names, folder in ((gt_names, gt_folder), (input_names, input_folder)):
             if names and not any(is_image_name(name) for name in names):
                 get_root_logger().warning(
@@ -740,10 +714,10 @@ def paths_from_folder(folder: str) -> list[str]:
         return [
             make_zip_path(folder, rel)
             for rel in list_zip_members(folder)
-            if not _is_sidecar(rel)
+            if not is_sidecar(rel)
         ]
     paths = sorted(scandir(folder, recursive=True))
-    return [osp.join(folder, path) for path in paths if not _is_sidecar(path)]
+    return [osp.join(folder, path) for path in paths if not is_sidecar(path)]
 
 
 def paths_from_lmdb(folders: list[str]) -> list[str]:

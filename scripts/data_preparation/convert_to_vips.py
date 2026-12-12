@@ -15,9 +15,10 @@ Existing outputs are skipped, so an interrupted run resumes where it stopped. Af
 the source images change, pass ``--overwrite`` to convert them all again.
 """
 
-# This script imports only pyvips and the standard library. On Windows each worker
-# re-imports it, and importing traiNNer would load torch in every worker, about
-# 1.8 GiB of commit memory each (and about 9 s before --help prints).
+# This script imports only pyvips, the standard library and traiNNer.dataset_files.
+# On Windows each worker re-imports it, and importing the rest of traiNNer would load
+# torch in every worker, about 1.8 GiB of commit memory each (and about 9 s before
+# --help prints).
 import argparse
 import math
 import os
@@ -31,9 +32,9 @@ from typing import Any
 
 import pyvips
 
-IMAGE_EXTS = {
-    ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".avif", ".jxl",
-}  # fmt: skip
+# Use the traiNNer next to this script, not an older installed copy.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from traiNNer.dataset_files import VIPS_EXTS, is_image_name, walk
 
 # ProcessPoolExecutor raises ValueError above this many workers on Windows.
 WINDOWS_MAX_WORKERS = 61
@@ -101,23 +102,22 @@ def destination_key(dst: Path) -> str:
 def find_sources(input_dir: Path, output_dir: Path) -> list[tuple[Path, Path]]:
     """Image files under input_dir, each with its .v destination.
 
-    Skips names starting with a dot (such as macOS ``._x.png`` files), which the
-    training loader skips too. Raises ValueError when two sources share a
-    destination, such as ``a.png`` and ``a.jpg``: only one could be kept, and HR and
-    LR folders could keep different ones and mispair.
+    Skips files and folders whose name starts with a dot (such as macOS ``._x.png``
+    files), which the training loader skips too, and files that are ``.v`` already.
+    Raises ValueError when two sources share a destination, such as ``a.png`` and
+    ``a.jpg``: only one could be kept, and HR and LR folders could keep different
+    ones and mispair.
     """
     jobs = []
     by_dst: dict[str, list[Path]] = defaultdict(list)
-    for src in sorted(input_dir.rglob("*")):
-        if (
-            src.name.startswith(".")
-            or not src.is_file()
-            or src.suffix.lower() not in IMAGE_EXTS
-        ):
-            continue
-        dst = (output_dir / src.relative_to(input_dir)).with_suffix(".v")
-        by_dst[destination_key(dst)].append(src)
-        jobs.append((src, dst))
+    for folder, names in walk(input_dir):
+        for name in names:
+            if not is_image_name(name) or name.lower().endswith(VIPS_EXTS):
+                continue
+            src = Path(folder, name)
+            dst = (output_dir / src.relative_to(input_dir)).with_suffix(".v")
+            by_dst[destination_key(dst)].append(src)
+            jobs.append((src, dst))
     duplicates = [srcs for srcs in by_dst.values() if len(srcs) > 1]
     if duplicates:
         lines = [
