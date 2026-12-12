@@ -119,3 +119,27 @@ def test_missing_file_is_reported(
     assert "don't pair up" in err
     assert "1 files are missing from gt_paths" in err
     assert "missing files are:\nb" in err
+
+
+@pytest.mark.parametrize(
+    ("tile", "overlap", "message"),
+    [
+        (0, -8, "must be 0 or more"),
+        (64, -8, "must be 0 or more"),
+        (64, 64, "smaller than --tile"),
+    ],
+)
+def test_bad_tile_overlap_is_rejected(
+    evaluate: ModuleType,
+    models: list[Path],
+    image_set: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+    tile: int,
+    overlap: int,
+    message: str,
+) -> None:
+    args = ["--lr", image_set["lr"], "--gt", image_set["gt"], "--model", models[0]]
+    args += ["--tile", tile, "--tile-overlap", overlap]
+    with pytest.raises(SystemExit):
+        evaluate.main([str(a) for a in args])
+    assert message in capsys.readouterr().err

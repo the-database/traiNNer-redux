@@ -189,6 +189,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--model needs --lr, the images to run the models on.")
     if args.crops and args.crop_dir is None:
         parser.error("--crops needs --crop-dir, the folder to save them in.")
+    if args.tile_overlap < 0:
+        parser.error("--tile-overlap must be 0 or more.")
     if args.tile and args.tile_overlap >= args.tile:
         parser.error("--tile-overlap must be smaller than --tile.")
     return args
@@ -466,7 +468,8 @@ def evaluate(args: argparse.Namespace) -> None:
     def add_crops(key: str, label: str, image: np.ndarray) -> None:
         for n, (x, y) in enumerate(crops[key]):
             size = min(args.crop_size, image.shape[0], image.shape[1])
-            panel = image[y : y + size, x : x + size]
+            # copy, so the panel doesn't keep the whole image alive
+            panel = image[y : y + size, x : x + size].copy()
             crop_panels.setdefault((key, n), []).append((label, panel))
 
     def lr_and_gt(item: Item) -> tuple[np.ndarray | None, np.ndarray]:
