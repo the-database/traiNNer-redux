@@ -453,3 +453,35 @@ def test_line_wobble_everywhere_moves_shading_too() -> None:
     out = line_wobble(img, (1.0, 13.37, 7.21), _wobble_params(wobble_lines_only=False))
     d = np.abs(out - img)[..., 0]
     assert d[30:50, 20:50].max() > 2e-3  # shading away from the lines moves
+
+
+@pytest.mark.parametrize("fc", [0.26, 0.33, 0.4])
+def test_lowpass_keeps_the_passband_and_cuts_above(fc: float) -> None:
+    from traiNNer.data.video_degradations import _lowpass_kernel
+
+    k = _lowpass_kernel(fc).astype(np.float64)
+    n = np.arange(len(k)) - len(k) // 2
+    resp = lambda f: abs((k * np.exp(-2j * np.pi * f * n)).sum())  # noqa: E731
+    assert k.sum() == pytest.approx(1.0, abs=1e-5)
+    assert resp(0.6 * fc) == pytest.approx(1.0, abs=0.03)
+    assert resp(min(0.5, fc + 0.12)) < 0.05
+
+
+def test_horizontal_lowpass_leaves_vertical_detail() -> None:
+    from traiNNer.data.video_degradations import master_frame, planes_to_rgb
+
+    yy, xx = np.mgrid[0 : H * 2, 0 : W * 2].astype(np.float32)
+    stripes_v = np.repeat((0.5 + 0.4 * np.sin(yy * 2 * np.pi * 0.2))[..., None], 3, -1)
+    stripes_h = np.repeat((0.5 + 0.4 * np.sin(xx * 2 * np.pi * 0.2))[..., None], 3, -1)
+    p = replace(_heavy(), composite="", halo_radius=0.0, noise_sigma=0.0, pre_blur=0.0,
+                soft_x=0.0, down_filter="lanczos")  # fmt: skip
+
+    def amp(img: np.ndarray, lp: float) -> float:
+        y = planes_to_rgb(
+            *master_frame(img, (W, H), replace(p, lowpass_x=lp), 0, "s", 0)
+        )
+        return float(y[8:-8, 8:-8, 0].std())
+
+    # 0.4 cycles/LR px: kept vertically, removed horizontally by a 0.28 cutoff
+    assert amp(stripes_v, 0.28) == pytest.approx(amp(stripes_v, 0.0), rel=0.02)
+    assert amp(stripes_h, 0.28) < 0.2 * amp(stripes_h, 0.0)

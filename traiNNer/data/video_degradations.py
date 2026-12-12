@@ -86,6 +86,9 @@ class DVDParams:
     wobble_hi: float = 60.0
     wobble_seed: float = 0.0
     wobble_lines_only: bool = True  # False: every detail moves, shading too
+    # steep horizontal lowpass on the LR grid (cycles / LR px, 0 = off): flat
+    # passband, sharp cutoff, as an analog video bandwidth limit
+    lowpass_x: float = 0.0
 
 
 def sample_dvd_params(
@@ -151,18 +154,28 @@ def _sample_dvd_params(
     # Non-linear MPEG-2 quantiser codes: 1-8 are the scale itself, 10 -> 12,
     # 12 -> 16, 16 -> 24. The Blacksmith disc (~6.7 Mbps) sits at 4 on I/P
     # and 5-6 on B; budget discs with 4+ episodes go much coarser.
-    q_p = rng.choice((3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12))
+    # CelAnime (128 DVD/BD pairs, mostly film-era cel titles) shows far milder
+    # blocking than fixed-q MPEG-2 at these codes: real encoders quantise
+    # flat areas finer. Weighting the codes low matches its blocking (median
+    # at q 3, tail to 10-12) and keeps the coarser discs covered.
+    q_p = rng.choice((2, 3, 3, 3, 4, 4, 5, 6, 7, 8, 10, 12))
     return DVDParams(
         clean=False,
         down_filter=down_filter,
         pre_blur=rng.uniform(0.3, 1.0) if rng.random() < 0.8 else 0.0,
-        soft_x=rng.uniform(0.3, 1.0) if rng.random() < 0.4 else 0.0,
+        # Horizontal softness on top: mostly a steep bandwidth limit (real
+        # pairs keep the horizontal mid band, then cut harder than vertically
+        # near 0.3 cycles/px), sometimes a gaussian (the older,
+        # horizontal-heavy discs).
+        soft_x=rng.uniform(0.3, 1.0) if rng.random() < 0.15 else 0.0,
+        lowpass_x=rng.uniform(0.26, 0.40) if rng.random() < 0.5 else 0.0,
         halo_radius=rng.uniform(1.0, 4.0) if halo else 0.0,
         halo_amount=rng.uniform(0.15, 1.0) if halo else 0.0,
         composite=rng.choice(("notch", "comb")) if composite else "",
         composite_chroma_sigma=rng.uniform(2.5, 3.5),
         composite_phase=rng.random(),
-        chroma_blur=rng.uniform(0.5, 3.0) if rng.random() < 0.75 else 0.0,
+        # weighted low (CelAnime's DVDs sit near sigma 1; older discs 2-3)
+        chroma_blur=0.5 + 2.5 * rng.random() ** 2 if rng.random() < 0.75 else 0.0,
         chroma_shift=rng.uniform(-1.5, 1.5) if rng.random() < 0.3 else 0.0,
         noise_sigma=rng.uniform(0.5, 2.5) if rng.random() < 0.6 else 0.0,
         gop=rng.choice((12, 12, 15, 15, 18)),
@@ -576,6 +589,14 @@ def line_wobble(img: np.ndarray, art: ArtMap, p: DVDParams) -> np.ndarray:
     return img + (moved - img) * m[..., None]
 
 
+@functools.lru_cache(maxsize=64)
+def _lowpass_kernel(fc: float, taps: int = 8) -> np.ndarray:
+    """Kaiser-windowed sinc lowpass, cutoff ``fc`` cycles/px, unit DC gain."""
+    n = np.arange(-taps, taps + 1, dtype=np.float64)
+    k = 2 * fc * np.sinc(2 * fc * n) * np.kaiser(2 * taps + 1, 6.0)
+    return (k / k.sum()).astype(np.float32)
+
+
 def master_frame(
     hr: np.ndarray,
     lr_size: tuple[int, int],
@@ -604,6 +625,10 @@ def master_frame(
             sigmaY=max(sy, 1e-3),
             borderType=cv2.BORDER_REFLECT,
         )
+    if p.lowpass_x > 0:
+        k = _lowpass_kernel(p.lowpass_x)
+        one = np.ones(1, np.float32)
+        img = cv2.sepFilter2D(img, -1, k, one, borderType=cv2.BORDER_REFLECT)
     ycc = rgb_to_ycbcr601(np.clip(img, 0, 1))
     if p.halo_radius > 0:
         y = ycc[..., 0]
