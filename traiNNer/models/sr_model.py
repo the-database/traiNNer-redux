@@ -3,6 +3,7 @@ import os
 import shutil
 import warnings
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from os import path as osp
 from typing import Any, cast
@@ -98,6 +99,88 @@ UPDATE_LOG_KEYS = frozenset({"grad_norm_g", "scale_g", "grad_norm_d", "scale_d"}
 
 # (loss_dict, l_g_finite, output) of one training step
 TrainStepOutputs = tuple[dict[str, Tensor | float], Tensor | None, Tensor]
+
+
+def infer_tiled(
+    net: Callable[[Tensor], Tensor],
+    lq: Tensor,
+    tile_size: int,
+    tile_overlap: int,
+    scale: int,
+) -> Tensor:
+    """Run ``net`` on overlapping ``tile_size`` tiles of ``lq`` and blend them.
+
+    Tiles overlap by ``tile_overlap`` LR pixels and are blended with a linear
+    weight that falls off towards each tile's edges. An image that fits in one
+    tile goes through ``net`` whole. Call it inside the autocast context the
+    network should run in; the blending itself is done in float32.
+    """
+    b, c, h, w = lq.shape
+    assert b == 1, "Only batch size 1 is supported for tiled inference"
+
+    if h <= tile_size and w <= tile_size:
+        return net(lq)
+
+    pad_h = (tile_size - (h % tile_size)) % tile_size if h > tile_size else 0
+    pad_w = (tile_size - (w % tile_size)) % tile_size if w > tile_size else 0
+
+    lq = torch.nn.functional.pad(lq, (0, pad_w, 0, pad_h), mode="reflect")
+    _, _, h_pad, w_pad = lq.shape
+
+    output = torch.zeros((1, c, h_pad * scale, w_pad * scale), device=lq.device)
+    weight_map = torch.zeros_like(output)
+
+    hr_tile = tile_size * scale
+    # Linear ramp sampled at pixel centers, highest in the middle of the
+    # tile. It never reaches 0: a pixel covered by only one tile (the image
+    # border, or every seam with tile_overlap 0) must keep that tile's output.
+    ramp = (torch.arange(hr_tile, device=lq.device) + 0.5) / hr_tile
+    ramp = 1 - torch.abs(ramp - 0.5) * 2
+    weight = torch.outer(ramp, ramp).unsqueeze(0).unsqueeze(0)
+
+    stride = tile_size - tile_overlap
+    tiles_y = max(1, (h_pad - tile_overlap + stride - 1) // stride)
+    tiles_x = max(1, (w_pad - tile_overlap + stride - 1) // stride)
+
+    for y in range(tiles_y):
+        for x in range(tiles_x):
+            in_y0 = y * stride
+            in_x0 = x * stride
+            in_y1 = min(in_y0 + tile_size, h_pad)
+            in_x1 = min(in_x0 + tile_size, w_pad)
+
+            lq_patch = lq[:, :, in_y0:in_y1, in_x0:in_x1]
+
+            ph, pw = lq_patch.shape[-2:]
+            pad_bottom = max(tile_size - ph, 0) if ph < tile_size else 0
+            pad_right = max(tile_size - pw, 0) if pw < tile_size else 0
+
+            if pad_bottom > 0 or pad_right > 0:
+                pad_bottom = min(pad_bottom, ph - 1)
+                pad_right = min(pad_right, pw - 1)
+                lq_patch = torch.nn.functional.pad(
+                    lq_patch,
+                    (0, pad_right, 0, pad_bottom),
+                    mode="reflect",
+                )
+
+            out_patch = net(lq_patch)
+            out_patch = out_patch[:, :, : ph * scale, : pw * scale]
+            w_patch = weight[:, :, : ph * scale, : pw * scale]
+
+            out_y0 = in_y0 * scale
+            out_x0 = in_x0 * scale
+            out_y1 = out_y0 + ph * scale
+            out_x1 = out_x0 + pw * scale
+
+            output[:, :, out_y0:out_y1, out_x0:out_x1] += out_patch * w_patch
+            weight_map[:, :, out_y0:out_y1, out_x0:out_x1] += w_patch
+
+    # Every output pixel is covered by at least one tile, with a weight of
+    # at least 1 / hr_tile**2, so no clamp is needed (a clamp at a fixed
+    # floor would darken tile corners once hr_tile reaches 1024).
+    out_final = output / weight_map
+    return out_final[:, :, : h * scale, : w * scale]
 
 
 class SRModel(BaseModel):
@@ -1599,82 +1682,6 @@ class SRModel(BaseModel):
         }
         return loss_dict, l_g_finite, output.detach()
 
-    def infer_tiled(self, net: nn.Module, lq: torch.Tensor) -> torch.Tensor:
-        assert self.opt.val is not None
-        tile_size = self.opt.val.tile_size
-        tile_overlap = self.opt.val.tile_overlap
-        scale = self.opt.scale
-
-        b, c, h, w = lq.shape
-        assert b == 1, "Only batch size 1 is supported for tiled inference"
-
-        if h <= tile_size and w <= tile_size:
-            with torch.autocast(
-                device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp
-            ):
-                return net(lq)
-
-        pad_h = (tile_size - (h % tile_size)) % tile_size if h > tile_size else 0
-        pad_w = (tile_size - (w % tile_size)) % tile_size if w > tile_size else 0
-
-        lq = torch.nn.functional.pad(lq, (0, pad_w, 0, pad_h), mode="reflect")
-        _, _, h_pad, w_pad = lq.shape
-
-        output = torch.zeros((1, c, h_pad * scale, w_pad * scale), device=lq.device)
-        weight_map = torch.zeros_like(output)
-
-        hr_tile = tile_size * scale
-        # Linear ramp sampled at pixel centers, highest in the middle of the
-        # tile. It never reaches 0: a pixel covered by only one tile (the image
-        # border, or every seam with tile_overlap 0) must keep that tile's output.
-        ramp = (torch.arange(hr_tile, device=lq.device) + 0.5) / hr_tile
-        ramp = 1 - torch.abs(ramp - 0.5) * 2
-        weight = torch.outer(ramp, ramp).unsqueeze(0).unsqueeze(0)
-
-        stride = tile_size - tile_overlap
-        tiles_y = max(1, (h_pad - tile_overlap + stride - 1) // stride)
-        tiles_x = max(1, (w_pad - tile_overlap + stride - 1) // stride)
-
-        for y in range(tiles_y):
-            for x in range(tiles_x):
-                in_y0 = y * stride
-                in_x0 = x * stride
-                in_y1 = min(in_y0 + tile_size, h_pad)
-                in_x1 = min(in_x0 + tile_size, w_pad)
-
-                lq_patch = lq[:, :, in_y0:in_y1, in_x0:in_x1]
-
-                ph, pw = lq_patch.shape[-2:]
-                pad_bottom = max(tile_size - ph, 0) if ph < tile_size else 0
-                pad_right = max(tile_size - pw, 0) if pw < tile_size else 0
-
-                if pad_bottom > 0 or pad_right > 0:
-                    pad_bottom = min(pad_bottom, ph - 1)
-                    pad_right = min(pad_right, pw - 1)
-                    lq_patch = torch.nn.functional.pad(
-                        lq_patch,
-                        (0, pad_right, 0, pad_bottom),
-                        mode="reflect",
-                    )
-
-                out_patch = net(lq_patch)
-                out_patch = out_patch[:, :, : ph * scale, : pw * scale]
-                w_patch = weight[:, :, : ph * scale, : pw * scale]
-
-                out_y0 = in_y0 * scale
-                out_x0 = in_x0 * scale
-                out_y1 = out_y0 + ph * scale
-                out_x1 = out_x0 + pw * scale
-
-                output[:, :, out_y0:out_y1, out_x0:out_x1] += out_patch * w_patch
-                weight_map[:, :, out_y0:out_y1, out_x0:out_x1] += w_patch
-
-        # Every output pixel is covered by at least one tile, with a weight of
-        # at least 1 / hr_tile**2, so no clamp is needed (a clamp at a fixed
-        # floor would darken tile corners once hr_tile reaches 1024).
-        out_final = output / weight_map
-        return out_final[:, :, : h * scale, : w * scale]
-
     def _inference_net(self) -> nn.Module:
         """The network test() runs: the EMA model if there is one, without a
         DDP or DataParallel wrapper."""
@@ -1723,7 +1730,13 @@ class SRModel(BaseModel):
             assert self.opt.val is not None
             with torch.inference_mode(), self._inference_cache(net):
                 if self.opt.val.tile_size > 0:
-                    tmp_out = self.infer_tiled(net, lq)
+                    tmp_out = infer_tiled(
+                        net,
+                        lq,
+                        self.opt.val.tile_size,
+                        self.opt.val.tile_overlap,
+                        self.opt.scale,
+                    )
                 else:
                     tmp_out = net(lq)
                 self.output = pixelformat2rgb_pt(

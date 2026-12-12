@@ -112,6 +112,28 @@ Then run this command to run the model on the images as specified in the config 
 python test.py -opt ./options/test/SPANPlus/2x_my_model.yml
 ```
 
+### Compare models on an image set
+
+`scripts/evaluation/evaluate.py` runs one or more model files on a folder of LR images, scores the outputs against the matching GT images and prints a table with each model's mean PSNR and SSIM, computed with the same metric code as validation during training. It needs no config file. For example, to compare two checkpoints on the bundled validation images:
+
+```
+python scripts/evaluation/evaluate.py --lr datasets/val/dataset1/lr --gt datasets/val/dataset1/hr --model experiments/4x_my_model/models/net_g_ema_1000.safetensors experiments/4x_my_model/models/net_g_ema_2000.safetensors
+```
+
+The commands in this section are the same on Windows and Linux. LR and GT images are paired by name without extension, like a paired dataset pairs them. Useful options:
+- `--crop-border` (default 4) and `--y-channel` work like `crop_border` and `test_y_channel` in the `val` section of a config.
+- `--save-outputs DIR`: save each model's outputs as PNG files.
+- `--crops N --crop-dir DIR` (and `--crop-size`, default 128): save N side-by-side crops per image as PNG files: the LR image enlarged without smoothing, each model's output and the GT, at native resolution. They are a handy way to share a comparison.
+- `--fp16` or `--bf16`, and `--tile` with `--tile-overlap`: run the models like `use_amp`, `amp_bf16`, `tile_size` and `tile_overlap` do in a config.
+
+It runs on the GPU if there is one and on the CPU otherwise, which is much slower. `--model` finds the architecture and scale of a model file with spandrel, the library chaiNNer uses. For an architecture that spandrel doesn't support, use `test.py` with a test config as described above.
+
+To score images you already have, such as the outputs of `test.py` or another program, give their folder with `--sr` instead of a model. This replaces the removed `scripts/metrics/calculate_psnr_ssim.py`. The file names must match the GT names, so leave `suffix` unset in the test config. For example, for the outputs of the SPAN_S test template:
+
+```
+python scripts/evaluation/evaluate.py --gt datasets/val/dataset1/hr --sr "results/4x_SPAN_S/visualization/Val Dataset"
+```
+
 ## Convert models to ONNX
 
 If you want to convert your PyTorch models to ONNX format, you can use the `convert_to_onnx.py` script to do so. First install the additional dependencies for ONNX:
