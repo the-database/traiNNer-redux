@@ -5,7 +5,7 @@ import posixpath
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
-from traiNNer.utils.img_util import img2rgb, img2tensor, vipsimfrompath
+from traiNNer.utils.img_util import img2rgb, same_dtype, vipsimfrompath
 from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
@@ -101,15 +101,10 @@ class SingleVideoDataset(BaseDataset):
             lq_path = clips[i]
             vips_img_lq = vipsimfrompath(lq_path)
             img_lq = img2rgb(vips_img_lq.numpy())
-            img_lq = img2tensor(
-                img_lq,
-                from_bgr=False,
-                float32=True,
-            )
-            lr_clip.append(img_lq)
+            lr_clip.append(self.to_tensor(img_lq))
 
         return {
-            "lq": torch.stack(lr_clip),
+            "lq": torch.stack(same_dtype(lr_clip)),
             "lq_path": clips[self.clip_size // 2],
         }
 

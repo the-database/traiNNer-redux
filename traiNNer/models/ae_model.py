@@ -21,6 +21,7 @@ from traiNNer.losses import build_loss
 from traiNNer.models.base_model import BaseModel
 from traiNNer.utils import get_root_logger, imwrite, tensor2img
 from traiNNer.utils.amp_util import make_grad_scaler, update_grad_scaler
+from traiNNer.utils.img_util import batch_to_device
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import loss_type_to_label
 from traiNNer.utils.redux_options import ReduxOptions
@@ -268,17 +269,9 @@ class AEModel(BaseModel):
 
     def feed_data(self, data: DataFeed) -> None:
         assert "lq" in data
-        self.lq = data["lq"].to(
-            self.device,
-            memory_format=self.memory_format,
-            non_blocking=True,
-        )
+        self.lq = batch_to_device(data["lq"], self.device, self.memory_format)
         if "gt" in data:
-            self.gt = data["gt"].to(
-                self.device,
-                memory_format=self.memory_format,
-                non_blocking=True,
-            )
+            self.gt = batch_to_device(data["gt"], self.device, self.memory_format)
 
     def optimize_parameters(
         self,

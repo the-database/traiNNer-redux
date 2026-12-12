@@ -17,6 +17,7 @@ from traiNNer.data.transforms import paired_random_crop
 from traiNNer.models.sr_model import SRModel
 from traiNNer.utils import RNG, DiffJPEG, get_root_logger
 from traiNNer.utils.img_process_util import USMSharp, filter2d
+from traiNNer.utils.img_util import batch_to_device
 from traiNNer.utils.misc import cudnn_benchmark_disabled
 from traiNNer.utils.redux_options import ReduxOptions
 from traiNNer.utils.registry import MODEL_REGISTRY
@@ -130,11 +131,7 @@ class RealESRGANModel(SRModel):
                 and "sinc_kernel" in data
             )
             # training data synthesis
-            self.gt = data["gt"].to(
-                self.device,
-                memory_format=self.memory_format,
-                non_blocking=True,
-            )
+            self.gt = batch_to_device(data["gt"], self.device, self.memory_format)
             self.kernel1 = data["kernel1"].to(
                 self.device,
                 non_blocking=True,
@@ -360,17 +357,9 @@ class RealESRGANModel(SRModel):
         else:
             # for paired training or validation
             assert "lq" in data
-            self.lq = data["lq"].to(
-                self.device,
-                memory_format=self.memory_format,
-                non_blocking=True,
-            )
+            self.lq = batch_to_device(data["lq"], self.device, self.memory_format)
             if "gt" in data:
-                self.gt = data["gt"].to(
-                    self.device,
-                    memory_format=self.memory_format,
-                    non_blocking=True,
-                )
+                self.gt = batch_to_device(data["gt"], self.device, self.memory_format)
 
         # ECO post-process (no-op if disabled). Must be the last step.
         self._apply_eco()

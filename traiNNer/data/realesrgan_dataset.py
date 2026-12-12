@@ -10,10 +10,7 @@ from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb, read_meta_info
 from traiNNer.data.degradations import circular_lowpass_kernel, random_mixed_kernels
 from traiNNer.data.transforms import augment_np, single_random_crop_vips
-from traiNNer.utils import (
-    RNG,
-    img2tensor,
-)
+from traiNNer.utils import RNG
 from traiNNer.utils.img_util import img2rgb, vipsimread
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
@@ -191,7 +188,7 @@ class RealESRGANDataset(BaseDataset):
             sinc_kernel = self.pulse_tensor
 
         # BGR to RGB, HWC to CHW, numpy to tensor
-        img_gt = img2tensor(img_gt, from_bgr=False, float32=True)
+        img_gt = self.to_tensor(img_gt)
         kernel = torch.tensor(kernel, dtype=torch.float32)
         kernel2 = torch.tensor(kernel2, dtype=torch.float32)
 

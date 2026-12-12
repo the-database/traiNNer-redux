@@ -5,7 +5,6 @@ import pyvips
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb, read_meta_info
 from traiNNer.data.transforms import augment_np, single_random_crop_vips
-from traiNNer.utils import img2tensor
 from traiNNer.utils.img_util import img2rgb, vipsimread
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
@@ -86,7 +85,7 @@ class SingleGtDataset(BaseDataset):
             img_gt, self.opt.use_hflip, self.opt.use_rot, self.opt.use_rot
         )
 
-        img_gt_tensor = img2tensor(img_gt, from_bgr=False, float32=True)
+        img_gt_tensor = self.to_tensor(img_gt)
 
         out: DataFeed = {
             "gt": img_gt_tensor,

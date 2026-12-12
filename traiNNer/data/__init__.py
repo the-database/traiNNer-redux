@@ -3,10 +3,12 @@ import random
 import signal
 from functools import partial
 from os import path as osp
+from typing import Any
 
 import numpy as np
 import torch
 import torch.utils.data
+from torch.utils.data import default_collate
 from torch.utils.data.dataset import Dataset
 
 from traiNNer.data.base_dataset import BaseDataset
@@ -15,6 +17,7 @@ from traiNNer.data.parallel_spawn import parallel_spawn_context
 from traiNNer.data.prefetch_dataloader import DataLoader, PrefetchDataLoader
 from traiNNer.utils import get_root_logger, scandir
 from traiNNer.utils.dist_util import get_dist_info
+from traiNNer.utils.img_util import same_dtype
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.rng import RNG
@@ -107,6 +110,10 @@ def build_dataloader(
         }
         if sampler is None:
             dataloader_args["shuffle"] = True
+        if isinstance(dataset, BaseDataset):
+            # Before the workers start: spawned ones get a pickled copy.
+            dataset.keep_uint8()
+            dataloader_args["collate_fn"] = collate_images
         dataloader_args["worker_init_fn"] = partial(
             worker_init_fn,
             rank=rank,
@@ -148,6 +155,18 @@ def build_dataloader(
         # prefetch_mode=None: Normal dataloader
         # prefetch_mode='cuda': dataloader for CUDAPrefetcher
         return DataLoader(**dataloader_args)
+
+
+def collate_images(batch: list[Any]) -> Any:
+    """default_collate, after making the uint8 images of a key float32 when other
+    samples in the batch have 16-bit or float ones (see same_dtype)."""
+    if isinstance(batch[0], dict):
+        for key, value in batch[0].items():
+            if isinstance(value, torch.Tensor):
+                values = same_dtype([sample[key] for sample in batch])
+                for sample, v in zip(batch, values, strict=True):
+                    sample[key] = v
+    return default_collate(batch)
 
 
 def limit_worker_threads() -> None:
