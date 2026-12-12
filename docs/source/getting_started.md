@@ -63,7 +63,7 @@ The templates in `options/_templates` are updated by git, so don't edit them. Th
 
 ### Edit the config file
 1. Open the config file in a text editor. A text editor that supports YAML syntax highlighting is recommended, such as [VS Code](https://code.visualstudio.com/) (with the [YAML](https://marketplace.visualstudio.com/items?itemName=redhat.vscode-yaml) extension) or [Sublime Text](https://www.sublimetext.com/) (with the [LSP](https://packagecontrol.io/packages/LSP) and [LSP-yaml](https://packagecontrol.io/packages/LSP-yaml) packages). The `name` and `scale` at the top of the file are already set from `--new` and `--scale`.
-2. Set the paths to your dataset HR and LR images, at `dataroot_gt` and `dataroot_lq` under the `train:` section. The HR images and LR images should match in number of images and filenames. For each matching LR/HR pair, the image resolutions should work with the selected scale, so if a scale of 2 is selected then each HR must be 2x the resolution of its matching LR image. With `--otf`, only `dataroot_gt` is needed, since the LR images are created during training.
+2. Set the paths to your dataset HR and LR images, at `dataroot_gt` and `dataroot_lq` under the `train:` section. The HR images and LR images should match in number of images and filenames. For each matching LR/HR pair, the image resolutions should work with the selected scale, so if a scale of 2 is selected then each HR must be exactly 2x the width and height of its matching LR image, and each LR image must be at least `lq_size` in both dimensions. Training checks this when it starts: it reads each pair's image header and stops with a list of the pairs that don't fit. Validation images aren't cropped, so validation datasets aren't checked, and neither are lmdb datasets. The check takes roughly 0.3 ms per pair on every start and resume; for a very large dataset you have already checked, set `check_image_sizes: false` in its dataset section to skip it. With `--otf`, only `dataroot_gt` is needed, since the LR images are created during training.
 3. If you want to enable validation during training, set `val_enabled` to `true` and set the paths to your validation HR and LR images, at `dataroot_gt` and `dataroot_lq` under the `val` section.
 4. If you want to use a pretrain model, set the path of the pretrain model at `pretrain_network_g` and remove the `#` to uncomment that line. With `--gan`, this line is already uncommented, and it must point to the pretrained model you want to fine-tune.
 
@@ -97,19 +97,19 @@ torchrun --nproc-per-node 4 train.py --launcher pytorch --auto_resume -opt ./opt
 
 Models are saved in the `safetensors` format to `traiNNer-redux/experiments/<name>/models`, where `name` is whatever was used in the config file. [chaiNNer](https://github.com/chaiNNer-org/chaiNNer) can be used to run most models. If you want to run the model on images during training to monitor the progress of the model, set up validation in the config file, and find the validation results in `traiNNer-redux/experiments/<name>/visualization`.
 
-The test script can also be used to test trained models, which is required to test models with architectures not yet supported by chaiNNer. Test configs start from the templates in `options/_templates/test`. Templates are updated by git and `test.py` refuses to load them directly, so copy the one for your architecture to `options/test` first. For example, to test a SPANPlus model:
+The test script can also be used to test trained models, which is required to test models with architectures not yet supported by chaiNNer. First create a test config for the architecture variant you trained, the same way as a training config. For example, if you trained a 2x `SPANPlus_STS` model:
+```
+python test.py --new spanplus_sts --scale 2 --name 2x_my_model
+```
 
-- Windows: `copy options\_templates\test\SPANPlus\SPANPlus.yml options\test\SPANPlus\SPANPlus.yml`
-- Linux and macOS: `cp options/_templates/test/SPANPlus/SPANPlus.yml options/test/SPANPlus/SPANPlus.yml`
-
-The `options/test` folder is ignored by git, so `git pull` doesn't overwrite your copy. Then open the copied config file at `./options/test/SPANPlus/SPANPlus.yml`, and update the following:
+This creates `options/test/SPANPlus/2x_my_model.yml`. `--new`, `--scale` and `--name` work as they do for `train.py`. The `options/test` folder is ignored by git, so `git pull` doesn't overwrite your config. Open the config file and update the following:
 1. Edit the `dataroot_lq` option to point to a folder that contains the images you want to run the model on.
-2. Make sure the options under `network_g` match the options under `network_g` in the training config file that you used. For example, if you trained `SPANPlus_STS`, then set the type to `SPANPlus_STS` under `network_g` in the test config file as well.
+2. Make sure the options under `network_g` match the options under `network_g` in the training config file that you used.
 3. Update `pretrain_network_g` to point to the path of the model you want to test.
 
 Then run this command to run the model on the images as specified in the config file:
 ```
-python test.py -opt ./options/test/SPANPlus/SPANPlus.yml
+python test.py -opt ./options/test/SPANPlus/2x_my_model.yml
 ```
 
 ## Convert models to ONNX
@@ -121,13 +121,13 @@ pip install -e .[onnx]
 
 Keep the `-e`: without it, pip replaces the editable install with a copy of the code, which `git pull` doesn't update.
 
-Then copy the ONNX config template for the architecture of the model you trained from `options/_templates/onnx` to `options/onnx`, like the test configs above. For example, if you trained `SPANPlus`:
+Then create an ONNX config for the architecture variant you trained. For example, if you trained a 2x `SPANPlus_STS` model:
+```
+python convert_to_onnx.py --new spanplus_sts --scale 2 --name 2x_my_model
+```
 
-- Windows: `copy options\_templates\onnx\SPANPlus\SPANPlus.yml options\onnx\SPANPlus\SPANPlus.yml`
-- Linux and macOS: `cp options/_templates/onnx/SPANPlus/SPANPlus.yml options/onnx/SPANPlus/SPANPlus.yml`
-
-Open the copied config file at `./options/onnx/SPANPlus/SPANPlus.yml`, and update the following:
-1. Set the `name` to the name of your model, the ONNX filename will include this name.
+This creates `options/onnx/SPANPlus/2x_my_model.yml`. `--new`, `--scale` and `--name` work as they do for `train.py`. Open the config file and update the following:
+1. The `name` is set from `--name`. The ONNX filename will include this name.
 2. Make sure the setting under `network_g` match the settings you used to train your model.
 3. Set `pretrain_network_g` to point to the path of your `.safetensors` or `.pth` model that you want to convert.
 4. Set the options in the `onnx` section of the config file as needed.
@@ -135,7 +135,7 @@ Open the copied config file at `./options/onnx/SPANPlus/SPANPlus.yml`, and updat
 Then run this command to do the conversion (make sure the path points to the `.yml` file you edited):
 
 ```
-python convert_to_onnx.py -opt ./options/onnx/SPANPlus/SPANPlus.yml
+python convert_to_onnx.py -opt ./options/onnx/SPANPlus/2x_my_model.yml
 ```
 
 The converted onnx files will be saved to the `onnx` directory.

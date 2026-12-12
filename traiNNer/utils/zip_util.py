@@ -1107,7 +1107,8 @@ class _ZipArchiveHandle:
         offsets[member] = data_offset
         return data_offset
 
-    def read_member(self, member: str) -> bytes:
+    def read_member(self, member: str, limit: int | None = None) -> bytes:
+        """Read ``member``, or only its first ``limit`` bytes."""
         target = member.encode("utf-8")
         while True:
             index = self._index
@@ -1136,11 +1137,24 @@ class _ZipArchiveHandle:
                     f"ZIP index for '{self.zip_path}' does not match the archive "
                     f"at member '{member}'."
                 )
+            if limit is not None:
+                file_size = min(file_size, limit)
             if file_size == 0:
                 return b""
             return self._pread_exact(data_offset, file_size)
 
     def close(self) -> None:
+        self.close_payload()
+        for mm in [self._index.mm, *self._retired]:
+            if mm is not None:
+                try:
+                    mm.close()
+                except (OSError, BufferError):
+                    pass
+        self._retired.clear()
+
+    def close_payload(self) -> None:
+        """Close the payload file handle. The next read opens it again."""
         if self._fd is not None:
             try:
                 os.close(self._fd)
@@ -1153,13 +1167,6 @@ class _ZipArchiveHandle:
             except OSError:
                 pass
             self._file = None
-        for mm in [self._index.mm, *self._retired]:
-            if mm is not None:
-                try:
-                    mm.close()
-                except (OSError, BufferError):
-                    pass
-        self._retired.clear()
 
 
 _CACHE_LOCK = threading.Lock()
@@ -1185,6 +1192,16 @@ def close_zip_handles() -> None:
 
 
 atexit.register(close_zip_handles)
+
+
+def close_zip_payloads() -> None:
+    """Close the payload file handles of this process's cached archives, keeping
+    their indexes. Reads open them again."""
+    pid = os.getpid()
+    with _CACHE_LOCK:
+        for (owner, _), handle in _HANDLE_CACHE.items():
+            if owner == pid:
+                handle.close_payload()
 
 
 def has_cached_or_existing_zip(zip_path: str) -> bool:
@@ -1226,9 +1243,10 @@ def list_zip_members(
     return get_zip_handle(zip_path).list_members(suffix=suffix)
 
 
-def read_zip_member(zip_path: str, member: str) -> bytes:
-    """Read raw bytes of ``member`` from the Store ZIP at ``zip_path``."""
-    return get_zip_handle(zip_path).read_member(member)
+def read_zip_member(zip_path: str, member: str, limit: int | None = None) -> bytes:
+    """Read raw bytes of ``member`` from the Store ZIP at ``zip_path``, or only
+    its first ``limit`` bytes."""
+    return get_zip_handle(zip_path).read_member(member, limit)
 
 
 def read_zip_bytes(virtual_path: str) -> bytes:
