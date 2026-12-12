@@ -16,6 +16,10 @@ from traiNNer.utils.zip_util import (
     split_zip_path,
 )
 
+# Bytes of a zip member vips_image_size reads first. PNG, JPEG and WebP keep
+# their size near the start of the file, after any EXIF and ICC data.
+ZIP_HEADER_BYTES = 256 * 1024
+
 
 def img2batchedtensor(
     img: np.ndarray,
@@ -371,6 +375,26 @@ def vipsimfrompath(path: str) -> pyvips.Image:
         return vipsimfrombuffer(read_zip_member(*split))
     img = pyvips.Image.new_from_file(path, access="sequential", fail=True)
     return _vips_to_srgb(img)
+
+
+def vips_image_size(path: str) -> tuple[int, int]:
+    """(width, height) of the image at ``path``, as ``vipsimfrompath`` reads it.
+
+    Reads only the header, no pixels. A zip member is read from its first
+    ``ZIP_HEADER_BYTES`` bytes, or whole if its header isn't in them.
+    """
+    split = split_zip_path(path)
+    if split is not None and has_cached_or_existing_zip(split[0]):
+        try:
+            img = pyvips.Image.new_from_buffer(
+                read_zip_member(*split, limit=ZIP_HEADER_BYTES), ""
+            )
+        except pyvips.Error:
+            img = pyvips.Image.new_from_buffer(read_zip_member(*split), "")
+    else:
+        img = pyvips.Image.new_from_file(path)
+    assert isinstance(img, pyvips.Image)
+    return int(img.width), int(img.height)
 
 
 def imwrite(
