@@ -191,6 +191,8 @@ While using an existing pretrain is recommended when training a perceptual model
 
 1. Train 2x bicubic from scratch:
    - LR images are simply bicubic downscales of the HR images.
+      - Make them with `python scripts/data_preparation/make_lr.py --input <hr folder> --output <lr folder> --scale 2`. It resizes with training's own resize, the one `lq_resize_mode` uses: `--filter` takes the same choices, with `bicubic` as the default. The LR images keep the channels and bit depth of the HR images and are saved as PNG under the HR file names, so the two folders pair. `--chroma-subsample` adds 4:2:0 chroma subsampling after the resize. LR images that already exist are skipped unless `--overwrite` is given; `--help` lists all options.
+      - This replaces `create_lrs_bicubic_downscale.py` (now `make_lr.py --input <hr folder> --output <lr folder> --scale N`) and `create_lrs_bicubic_chroma_subsample_downscale.py` (the same command with `--chroma-subsample`).
    - Only Charbonnier loss is enabled.
    - The training settings of the official paper models are often a safe choice for batch size, crop size, scheduler milestones, and total iterations. The training settings are often available on their GitHub repo or described in their paper. For example the training settings for DAT_2_X2 are [here](https://github.com/zhengchen1999/DAT/blob/main/options/Train/train_DAT_2_x2.yml):
       - This model is trained until distortion validation metrics (PSNR and SSIM) peak, which is often at least 500,000 iterations, depending on the architecture

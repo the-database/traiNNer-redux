@@ -26,6 +26,7 @@ from traiNNer.models.base_model import BaseModel
 from traiNNer.utils.config import Config
 from traiNNer.utils.logger import clickable_file_path, get_root_logger
 from traiNNer.utils.misc import format_duration_min_sec
+from traiNNer.utils.options import create_config_from_args
 from traiNNer.utils.redux_options import ReduxOptions
 
 MAX_LEGACY_OPSET = 20
@@ -685,6 +686,11 @@ def verify_onnx(
 
 def convert_pipeline(root_path: str) -> None:
     install()
+
+    # convert_to_onnx.py --new creates a config and exits
+    if create_config_from_args(root_path, "onnx"):
+        return
+
     opt, _ = Config.load_config_from_file(root_path, is_train=False)
     torch.cuda.set_per_process_memory_fraction(fraction=1.0)
     model = build_model(opt)

@@ -8,7 +8,7 @@ import torch
 from packaging.requirements import Requirement
 from traiNNer import training
 from traiNNer.check.check_dependencies import get_requirements_from_pyproject
-from traiNNer.utils.options import build_arg_parser
+from traiNNer.utils.options import ConfigKind, build_arg_parser
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -55,14 +55,12 @@ def test_pyproject_requirements_load_from_another_cwd(
     assert reqs
 
 
-@pytest.mark.parametrize("is_train", [True, False])
-def test_resume_flag_is_rejected(is_train: bool) -> None:
+@pytest.mark.parametrize("new_kind", ["train", None])
+def test_resume_flag_is_rejected(new_kind: ConfigKind | None) -> None:
     with pytest.raises(SystemExit):
-        build_arg_parser(is_train).parse_args(["-opt", "x.yml", "--resume", "3"])
+        build_arg_parser(new_kind).parse_args(["-opt", "x.yml", "--resume", "3"])
 
 
 def test_auto_resume_flag_still_parses() -> None:
-    args = build_arg_parser(is_train=True).parse_args(
-        ["-opt", "x.yml", "--auto_resume"]
-    )
+    args = build_arg_parser("train").parse_args(["-opt", "x.yml", "--auto_resume"])
     assert args.auto_resume

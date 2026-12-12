@@ -6,9 +6,9 @@
   // "Create SPAN_S training config" writes options/train/SPAN/debug_SPAN_S.yml
   // from the SPAN_S template; run it once before "Train SPAN_S". It stops with
   // an error if that file already exists.
-  // "Test SPAN_S" needs options/test/SPAN/SPAN_S.yml, copied from
-  // options/_templates/test/SPAN/SPAN_S.yml, and a trained model at the path
-  // set in pretrain_network_g.
+  // "Create SPAN_S test config" writes options/test/SPAN/debug_SPAN_S.yml the
+  // same way; "Test SPAN_S" also needs a trained model at the path set in
+  // pretrain_network_g.
   "version": "0.2.0",
   "configurations": [
     {
@@ -40,12 +40,22 @@
       "justMyCode": false
     },
     {
+      "name": "Create SPAN_S test config",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/test.py",
+      "cwd": "${workspaceFolder}",
+      "args": ["--new", "span_s", "--name", "debug_SPAN_S"],
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
       "name": "Test SPAN_S",
       "type": "debugpy",
       "request": "launch",
       "program": "${workspaceFolder}/test.py",
       "cwd": "${workspaceFolder}",
-      "args": ["-opt", "./options/test/SPAN/SPAN_S.yml"],
+      "args": ["-opt", "./options/test/SPAN/debug_SPAN_S.yml"],
       "console": "integratedTerminal",
       "justMyCode": false
     }
