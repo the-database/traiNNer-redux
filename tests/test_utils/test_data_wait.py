@@ -111,6 +111,9 @@ def test_hr_size_hint_only_for_images_much_larger_than_the_crop(
     assert hint is not None
     assert "1024x768" in hint
     assert "128x128" in hint
+    # the hint names a script that exists
+    assert "scripts/data_preparation/tile_dataset.py" in hint
+    assert (ROOT / "scripts/data_preparation/tile_dataset.py").is_file()
     assert hr_size_hint([str(p) for p in small], 128) is None
     # rectangular crops are (width, height)
     assert hr_size_hint([str(p) for p in big], (128, 96)) is not None

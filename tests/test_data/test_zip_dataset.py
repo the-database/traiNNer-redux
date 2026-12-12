@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import pytest
 import torch
+from traiNNer.data.data_util import paths_from_folder
 from traiNNer.data.paired_image_dataset import PairedImageDataset
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
 from traiNNer.data.realesrgan_dataset import RealESRGANDataset
@@ -1851,3 +1852,16 @@ def test_zip_image_size_from_a_short_read(
         80,
         48,
     )
+
+
+def test_paths_from_folder_zip_leaves_out_sidecar_files(tmp_path: Path) -> None:
+    zp = tmp_path / "hr.zip"
+    with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("0001.png", _encode_png(8, 8))
+        zf.writestr("0001.txt", b"a caption")
+        zf.writestr("sub/0002.png", _encode_png(8, 8, seed=1))
+        zf.writestr("sub/Thumbs.db", b"")
+    assert paths_from_folder(str(zp)) == [
+        make_zip_path(str(zp), "0001.png"),
+        make_zip_path(str(zp), "sub/0002.png"),
+    ]

@@ -8,7 +8,7 @@ import shlex
 import sys
 from os import path as osp
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import msgspec
 import torch
@@ -16,6 +16,15 @@ import yaml
 
 from traiNNer.utils.dist_util import get_dist_info, init_dist, master_only
 from traiNNer.utils.redux_options import DatasetOptions, ReduxOptions
+
+ConfigKind = Literal["train", "test", "onnx"]
+
+# Script that runs (and with --new, creates) each kind of config.
+CONFIG_SCRIPTS: dict[ConfigKind, str] = {
+    "train": "train.py",
+    "test": "test.py",
+    "onnx": "convert_to_onnx.py",
+}
 
 
 def assert_not_using_template(opt_path: str) -> None:
@@ -39,17 +48,33 @@ def assert_not_using_template(opt_path: str) -> None:
         ]
         new_cmd = " ".join(shlex.quote(arg) for arg in new_args)
 
-        # Training templates are named <variant>[_OTF]_<fidelity|gan>.yml
-        new_config_hint = ""
+        # Training templates are named <variant>[_OTF]_<fidelity|gan>.yml,
+        # test and ONNX templates <variant>.yml. Only suggest --new for
+        # variants it accepts: some templates, such as HEART and NERVE, aren't
+        # named after a variant.
+        new_cmd_hint = None
         match = re.fullmatch(r"(.+?)(_OTF)?_(fidelity|gan)", abs_path.stem)
-        if rel_path.parts[0] == "train" and match is not None:
+        if (
+            rel_path.parts[0] == "train"
+            and match is not None
+            and match.group(1).lower() in new_variants()
+        ):
             flags = (" --otf" if match.group(2) else "") + (
                 " --gan" if match.group(3) == "gan" else ""
             )
+            new_cmd_hint = f"train.py --new {match.group(1).lower()}{flags}"
+        elif (
+            rel_path.parts[0] in ("test", "onnx")
+            and abs_path.stem.lower() in new_variants()
+        ):
+            script = CONFIG_SCRIPTS[rel_path.parts[0]]
+            new_cmd_hint = f"{script} --new {abs_path.stem.lower()}"
+
+        if new_cmd_hint is not None:
             new_config_hint = (
                 "To create your own config from this template, run this command "
                 "(change my_model to your model's name):\n"
-                f"  python train.py --new {match.group(1).lower()}{flags} --name my_model\n\n"
+                f"  python {new_cmd_hint} --name my_model\n\n"
                 "Or copy the template yourself, "
             )
         else:
@@ -111,9 +136,12 @@ def dict2str(opt: dict[str, Any], indent_level: int = 1) -> str:
     return msg
 
 
-def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
+def build_arg_parser(new_kind: ConfigKind | None) -> argparse.ArgumentParser:
+    """Build the command line parser. new_kind adds the --new options that
+    create a config of that kind. The training-only flags are only added when
+    new_kind is "train"."""
     parser = argparse.ArgumentParser()
-    # Not required=True: train.py --new runs without a config file.
+    # Not required=True: --new runs without a config file.
     parser.add_argument("-opt", type=str, help="Path to option YAML file.")
     parser.add_argument(
         "--launcher",
@@ -132,26 +160,36 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
         "the file name of the new config.",
     )
 
-    if is_train:
+    if new_kind == "train":
         # train.py resumes, retest.py uses --watch/--start-iter.
         parser.add_argument("--auto_resume", action="store_true")
         parser.add_argument("--watch", action="store_true")
         parser.add_argument("--start-iter", type=int, default=0)
-        group = parser.add_argument_group("create a new training config")
-        group.add_argument(
-            "--new",
-            nargs="?",
-            const="",
-            metavar="VARIANT",
-            help="Create a training config for an architecture variant, such as "
-            "span_s, in options/train and exit. Run --new without a variant to "
-            "list all variants.",
-        )
-        group.add_argument(
-            "--scale",
-            type=int,
-            help="Scale for --new. Defaults to the template's scale.",
-        )
+
+    if new_kind is None:
+        return parser
+
+    description = {"train": "training", "test": "test", "onnx": "ONNX conversion"}[
+        new_kind
+    ]
+    group = parser.add_argument_group(f"create a new {description} config")
+    group.add_argument(
+        "--new",
+        nargs="?",
+        const="",
+        metavar="VARIANT",
+        help=f"Create {'an' if new_kind == 'onnx' else 'a'} {description} config "
+        "for an architecture variant, such "
+        f"as span_s, in options/{new_kind} and exit. Run --new without a "
+        "variant to list all variants.",
+    )
+    group.add_argument(
+        "--scale",
+        type=int,
+        help="Scale for --new. Defaults to the template's scale.",
+    )
+
+    if new_kind == "train":
         group.add_argument(
             "--gan",
             action="store_true",
@@ -171,7 +209,7 @@ def build_arg_parser(is_train: bool) -> argparse.ArgumentParser:
 def parse_options(
     root_path: str, is_train: bool = True
 ) -> tuple[ReduxOptions, argparse.Namespace]:
-    parser = build_arg_parser(is_train)
+    parser = build_arg_parser("train" if is_train else None)
     args = parser.parse_args()
     if args.opt is None:
         parser.error("the following arguments are required: -opt")
@@ -327,7 +365,7 @@ def find_arch_entry(variant: str) -> Any:
     raise ValueError(f"Unknown variant: {variant}")
 
 
-def list_train_variants() -> str:
+def list_variants() -> str:
     from traiNNer.archs.arch_info import ALL_ARCHS, DEPRECATED_ARCHS, arch_folder_name
 
     lines = []
@@ -338,21 +376,40 @@ def list_train_variants() -> str:
     return "\n".join(sorted(lines, key=str.lower))
 
 
-def create_train_config(
+def new_variants() -> dict[str, str]:
+    """The variants --new accepts: lowercase name to registered name, without
+    deprecated archs."""
+    from traiNNer.archs.arch_info import ALL_ARCHS, DEPRECATED_ARCHS
+
+    return {
+        n.lower(): n
+        for arch in ALL_ARCHS
+        for n in arch["names"]
+        if n.lower() not in DEPRECATED_ARCHS
+    }
+
+
+def create_config(
     root_path: Path,
     variant: str,
+    kind: ConfigKind = "train",
+    *,
     scale: int | None = None,
     name: str | None = None,
     gan: bool = False,
     otf: bool = False,
 ) -> Path:
-    """Copy a training template to options/train/<ARCH>/<name>.yml.
+    """Copy a template to options/<kind>/<ARCH>/<name>.yml.
 
     Only the top-level name and scale lines are changed, so the copy keeps all
-    of the template's comments.
+    of the template's comments. gan and otf pick the training template and
+    can't be used for test or ONNX configs, which have one template per variant.
     """
+    if kind != "train" and (gan or otf):
+        raise ValueError("gan and otf are only used for training configs")
+    script = CONFIG_SCRIPTS[kind]
+
     from traiNNer.archs.arch_info import (
-        ALL_ARCHS,
         DEPRECATED_ARCHS,
         arch_folder_name,
         template_filename,
@@ -362,28 +419,24 @@ def create_train_config(
     if deprecated:
         raise ValueError(f"{variant} is deprecated: {deprecated}")
 
-    variants = {
-        n.lower(): n
-        for arch in ALL_ARCHS
-        for n in arch["names"]
-        if n.lower() not in DEPRECATED_ARCHS
-    }
+    variants = new_variants()
     canonical = variants.get(variant.lower())
     if canonical is None:
         close = difflib.get_close_matches(variant.lower(), variants, n=5)
         hint = f" Did you mean: {', '.join(close)}?" if close else ""
         raise ValueError(
             f"Unknown variant '{variant}'.{hint} "
-            "Run `python train.py --new` to list all variants."
+            f"Run `python {script} --new` to list all variants."
         )
     arch = find_arch_entry(canonical.upper())
     folder = arch_folder_name(arch)
 
-    template_rel = (
-        Path("options/_templates/train")
-        / folder
-        / template_filename(canonical, otf=otf, fromscratch=not gan)
+    filename = (
+        template_filename(canonical, otf=otf, fromscratch=not gan)
+        if kind == "train"
+        else f"{canonical}.yml"
     )
+    template_rel = Path("options/_templates") / kind / folder / filename
     text = (root_path / template_rel).read_text(encoding="utf-8")
 
     scale_match = re.search(r"^scale: (\d+)", text, flags=re.MULTILINE)
@@ -410,7 +463,7 @@ def create_train_config(
             "since it's also used as the file and experiment folder name."
         )
 
-    out_path = root_path / "options" / "train" / folder / f"{name}.yml"
+    out_path = root_path / "options" / kind / folder / f"{name}.yml"
     if out_path.exists():
         raise FileExistsError(
             f"{out_path.relative_to(root_path)} already exists. Choose a different "
@@ -419,54 +472,66 @@ def create_train_config(
 
     text = re.sub(r"^name: .+$", f"name: {name}", text, count=1, flags=re.MULTILINE)
     text = re.sub(r"^scale: \d+", f"scale: {scale}", text, count=1, flags=re.MULTILINE)
-    header = f"# Created from {template_rel.as_posix()} by train.py --new\n"
+    header = f"# Created from {template_rel.as_posix()} by {script} --new\n"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(header + text, encoding="utf-8")
     return out_path
 
 
-def create_config_from_args(root_path: str) -> bool:
-    """Handle train.py --new. Returns True if the caller should exit."""
-    parser = build_arg_parser(is_train=True)
+def create_config_from_args(root_path: str, kind: ConfigKind = "train") -> bool:
+    """Handle --new for train.py, test.py or convert_to_onnx.py.
+    Returns True if the caller should exit."""
+    parser = build_arg_parser(kind)
     args = parser.parse_args()
+    gan = kind == "train" and args.gan
+    otf = kind == "train" and args.otf
 
     if args.new is None:
-        if args.scale is not None or args.gan or args.otf:
-            parser.error("--scale, --gan and --otf are only used with --new")
+        if args.scale is not None or gan or otf:
+            parser.error(
+                "--scale, --gan and --otf are only used with --new"
+                if kind == "train"
+                else "--scale is only used with --new"
+            )
         return False
     if args.opt is not None:
         parser.error("--new creates a new config, so it can't be combined with -opt")
 
     if args.new == "":
         print("Variants available for --new, by architecture:")
-        print(list_train_variants())
+        print(list_variants())
         return True
 
     try:
-        out_path = create_train_config(
+        out_path = create_config(
             Path(root_path),
             args.new,
+            kind,
             scale=args.scale,
             name=args.name,
-            gan=args.gan,
-            otf=args.otf,
+            gan=gan,
+            otf=otf,
         )
     except (ValueError, FileExistsError, FileNotFoundError) as e:
         sys.exit(f"Error: {e}")
 
     rel_path = out_path.relative_to(root_path)
-    to_set = ["dataroot_gt"] if args.otf else ["dataroot_gt", "dataroot_lq"]
-    if args.gan:
-        to_set.append("pretrain_network_g")
+    if kind == "train":
+        to_set = ["dataroot_gt"] if otf else ["dataroot_gt", "dataroot_lq"]
+        if gan:
+            to_set.append("pretrain_network_g")
+        run = f"start training with:\n  python train.py --auto_resume -opt {rel_path}"
+    elif kind == "test":
+        to_set = ["pretrain_network_g", "dataroot_lq"]
+        run = f"run the model with:\n  python test.py -opt {rel_path}"
+    else:
+        to_set = ["pretrain_network_g"]
+        run = f"convert the model with:\n  python convert_to_onnx.py -opt {rel_path}"
     to_set_str = (
         to_set[0] if len(to_set) == 1 else f"{', '.join(to_set[:-1])} and {to_set[-1]}"
     )
-    print(
-        f"Created {rel_path}\n\n"
-        f"Open it and set {to_set_str}, then start training with:\n"
-        f"  python train.py --auto_resume -opt {rel_path}"
-    )
+    print(f"Created {rel_path}\n\nOpen it and set {to_set_str}, then {run}")
     return True
 
 
