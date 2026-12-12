@@ -549,6 +549,7 @@ def test_convert_to_vips_stops_once_when_the_pool_breaks(
 def test_convert_to_vips_workers_do_not_import_torch(tmp_path: Path) -> None:
     # On Windows each worker is spawned and re-imports the script; torch there
     # costs ~1.8 GiB of commit memory per worker. Spawn one here the same way.
+    # traiNNer.dataset_files is fine: it imports only the standard library.
     src = tmp_path / "a.png"
     _write_png(src)
     (tmp_path / "tmp").mkdir()
@@ -566,7 +567,7 @@ import convert_to_vips
 
 def probe(src, dst, tmp_dir):
     convert_to_vips.convert(src, dst, tmp_dir)
-    return [m for m in ("torch", "traiNNer") if m in sys.modules]
+    return [m for m in ("torch", "traiNNer.utils") if m in sys.modules]
 
 
 if __name__ == "__main__":
@@ -611,7 +612,7 @@ for argv in (["--help"], [{str(src)!r}, {str(tmp_path / "out")!r}, "--workers", 
         runpy.run_path(script, run_name="__main__")
     except SystemExit as exc:
         assert not exc.code, exc.code
-print("loaded:", [m for m in ("torch", "traiNNer") if m in sys.modules])
+print("loaded:", [m for m in ("torch", "traiNNer.utils") if m in sys.modules])
 """
     )
     result = subprocess.run(

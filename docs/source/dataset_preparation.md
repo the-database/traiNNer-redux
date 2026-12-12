@@ -30,7 +30,7 @@ If you only have HR images, make the LR folder from them:
 python scripts/data_preparation/make_lr.py --input datasets/train/mydata/hr --output datasets/train/mydata/lr --scale 4
 ```
 
-The HR sizes must be multiples of the scale: for other sizes the LR image is rounded down, and training rejects the pair.
+It reads `.v` files too and saves the LR images as PNG. The HR sizes must be multiples of the scale: for other sizes the LR image is rounded down and training rejects the pair, so `make_lr.py` warns about such images at the end.
 
 If the images are much larger than the training crop, cut them into tiles so they load faster. With `--lr` and `--lr-output`, HR and LR are cut at matching positions and the tile folders still pair:
 
@@ -48,8 +48,9 @@ Training lists every file below each folder, including subfolders, and pairs the
 - Letter case counts: `hr/A.png` doesn't pair with `lr/a.png`, on Windows too.
 - With the default `filename_tmpl: "{}"`, every HR file needs an LR file and every LR file needs an HR file. Training stops with an error listing the first few files without a partner.
 - With a template, such as `filename_tmpl: "{}x4"` for DIV2K, where the LR file of `0001.png` is `0001x4.png`, each HR file looks for the LR file the template names. The template applies to the file name, not the subfolder. HR files without a match are skipped with one warning (training stops if none match), and LR files that no HR file names aren't used.
+- Files and folders whose name starts with a dot, such as `.DS_Store`, macOS `._0001.png` files and `.thumbs/`, are skipped, in folders and zip archives alike. The scripts in `scripts/data_preparation` skip them too.
 - Sidecar files are left out on both sides: `Thumbs.db`, `desktop.ini`, files named `license`, `readme` or `copying`, and files ending in `.txt`, `.md`, `.json`, `.csv`, `.yml`, `.yaml`, `.xml`, `.ini`, `.db` or `.log`.
-- Two files in one folder that share a name apart from the extension, such as `0001.png` and `0001.jpg`, clash: rename or remove one of them.
+- Two images in one folder that share a name apart from the extension, such as `0001.png` and `0001.jpg`, clash: training warns and pairs only one of them, so rename or remove the other.
 
 ## Supported image formats
 
@@ -65,6 +66,26 @@ Use lossless formats (PNG, or `.v`, see below) for HR images. JPEG artifacts in 
 ## Zip archives, `.v` files and manifests
 
 For large datasets, `dataroot_gt` and `dataroot_lq` can also point at uncompressed zip archives (see the [config reference](config_reference.md)), and libvips `.v` files and manifests make loading faster or give some images a larger share of each epoch; see [Training guidelines](training_guidelines.md).
+
+## LMDB
+
+An LMDB packs a folder of images into one database file, which can help on file systems that are slow with many small files. Install the `lmdb` package with `pip install -e .[lmdb]`, then pack the HR and LR folders:
+
+```shell
+python scripts/data_preparation/create_lmdb.py --input datasets/train/mydata/hr --output datasets/train/mydata/hr.lmdb
+python scripts/data_preparation/create_lmdb.py --input datasets/train/mydata/lr --output datasets/train/mydata/lr.lmdb
+```
+
+The image files are stored unchanged. Each image's key is its path below the folder without the extension, such as `city/0003`, so subfolders are kept and HR and LR pair by key, the way folders pair. Names can be in any language: keys are stored as UTF-8. `filename_tmpl` doesn't apply: both LMDBs need the same keys. `.v` files can't be packed; pack the original images instead.
+
+Point `dataroot_gt` and `dataroot_lq` at the `.lmdb` folders and set the dataset's `io_backend`:
+
+```yaml
+dataroot_gt: [datasets/train/mydata/hr.lmdb]
+dataroot_lq: [datasets/train/mydata/lr.lmdb]
+io_backend:
+  type: lmdb
+```
 
 ## `meta_info` files
 

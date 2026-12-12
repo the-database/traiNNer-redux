@@ -80,60 +80,6 @@ phase: train
         osp.normpath(f"datasets/val/dataset1/hr/{x:04d}.png") for x in image_names
     }
 
-    # ------------------ test lmdb backend and with y channel-------------------- #
-    # TODO
-    # opt["dataroot_gt"] = "tests/data/gt.lmdb"
-    # opt["dataroot_lq"] = "tests/data/lq.lmdb"
-    # opt["io_backend"] = {"type": "lmdb"}
-    # opt["color"] = "y"
-    # opt["mean"] = [0.5]
-    # opt["std"] = [0.5]
-
-    # dataset = PairedImageDataset(opt)
-    # assert dataset.io_backend_opt["type"] == "lmdb"  # io backend
-    # assert len(dataset) == 2  # whether to read correct meta info
-    # assert dataset.std == [0.5]
-
-    # # test __getitem__
-    # result = dataset.__getitem__(1)
-    # # check returned keys
-    # expected_keys = ["lq", "gt", "lq_path", "gt_path"]
-    # assert set(expected_keys).issubset(set(result.keys()))
-    # # check shape and contents
-    # assert (
-    #     "gt" in result
-    #     and "lq" in result
-    #     and "lq_path" in result
-    #     and "gt_path" in result
-    # )
-    # assert result["gt"].shape == (1, 128, 128)
-    # assert result["lq"].shape == (1, 32, 32)
-    # assert result["lq_path"] == "comic"
-    # assert result["gt_path"] == "comic"
-
-    # ------------------ test case: val/test mode -------------------- #
-    # TODO
-    # opt["phase"] = "test"
-    # opt["io_backend"] = {"type": "lmdb"}
-    # dataset = PairedImageDataset(opt)
-
-    # # test __getitem__
-    # result = dataset.__getitem__(0)
-    # # check returned keys
-    # expected_keys = ["lq", "gt", "lq_path", "gt_path"]
-    # assert set(expected_keys).issubset(set(result.keys()))
-    # # check shape and contents
-    # assert (
-    #     "gt" in result
-    #     and "lq" in result
-    #     and "lq_path" in result
-    #     and "gt_path" in result
-    # )
-    # assert result["gt"].shape == (1, 480, 492)
-    # assert result["lq"].shape == (1, 120, 123)
-    # assert result["lq_path"] == "baboon"
-    # assert result["gt_path"] == "baboon"
-
 
 def test_meta_info_pairs_every_folder(tmp_path: Path) -> None:
     """A meta_info file lists GT names; each name is paired in every dataroot pair."""

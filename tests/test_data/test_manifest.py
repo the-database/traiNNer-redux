@@ -239,3 +239,25 @@ def test_paired_dataset_manifest_checks_pair_sizes(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match=r"1 of 2 training pairs[\s\S]*HR 128x128"):
         PairedImageDataset(_opt(manifest))
+
+
+def test_symlinks_to_manifest_skips_dot_files_and_folders(tmp_path: Path) -> None:
+    """macOS ._ twins and folders such as .thumbs/ aren't pairs, as in training."""
+    hr, lr = tmp_path / "hr", tmp_path / "lr"
+    shutil.copytree(DATA / "hr", hr)
+    shutil.copytree(DATA / "lr", lr)
+    (hr / "._0007.png").write_bytes(b"AppleDouble")
+    (lr / ".thumbs").mkdir()
+    shutil.copy(DATA / "lr" / "0007.png", lr / ".thumbs" / "extra.png")
+    out = tmp_path / "mix.tsv"
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--gt", str(hr), "--lq", str(lr), "-o", str(out)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    count = len(list((DATA / "hr").iterdir()))
+    assert f"{count} pairs, {count} samples" in result.stdout
+    names = {Path(p["gt_path"]).name for p in read_manifest(str(out))}
+    assert names == {p.name for p in (DATA / "hr").iterdir()}

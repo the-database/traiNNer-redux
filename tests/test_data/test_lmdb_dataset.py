@@ -201,15 +201,26 @@ def test_dataset_pickles_after_reading_lmdb(lmdbs: dict[str, str]) -> None:
 
 
 def test_reencoded_png_lmdb_still_reads(tmp_path: Path) -> None:
-    # LMDBs made by the BasicSR presets store PNGs re-encoded with OpenCV
-    from traiNNer.utils.lmdb_util import make_lmdb_from_imgs
+    # LMDBs made by the removed BasicSR presets store PNGs re-encoded with OpenCV
+    import lmdb  # type: ignore
 
     folder = TRAIN / "lr"
     names = sorted(p.name for p in folder.iterdir())
     out = str(tmp_path / "legacy.lmdb")
-    make_lmdb_from_imgs(
-        str(folder), out, names, [n.rsplit(".", 1)[0] for n in names], batch=2
-    )
+    env = lmdb.open(out, map_size=2**26)
+    with (
+        env.begin(write=True) as txn,
+        open(osp.join(out, "meta_info.txt"), "w") as meta,
+    ):
+        for name in names:
+            img = cv2.imread(str(folder / name), cv2.IMREAD_UNCHANGED)
+            assert img is not None
+            _, data = cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            key = name.rsplit(".", 1)[0]
+            txn.put(key.encode("ascii"), data.tobytes())
+            h, w, c = img.shape
+            meta.write(f"{key}.png ({h},{w},{c}) 1\n")
+    env.close()
     dataset = SingleImageDataset(
         DatasetOptions(
             name="LmdbLegacy",

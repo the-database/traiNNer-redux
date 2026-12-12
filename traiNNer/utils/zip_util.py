@@ -21,7 +21,6 @@ import io
 import logging
 import mmap
 import os
-import posixpath
 import re
 import struct
 import threading
@@ -31,6 +30,8 @@ from collections.abc import Callable, Iterable
 from os import path as osp
 from typing import IO
 
+from traiNNer.dataset_files import IMAGE_EXTS, VIPS_EXTS, is_hidden, is_image_name
+
 _LOGGER = logging.getLogger("traiNNer")
 
 _LFH_SIGNATURE = b"PK\x03\x04"
@@ -38,7 +39,8 @@ _LFH_SIZE = 30
 _LFH_FLAG_DATA_DESCRIPTOR = 0x08
 _LFH_FLAG_UTF8 = 0x800
 _UNICODE_PATH_EXTRA_ID = 0x7075
-_INDEX_MAGIC = b"TRZIDX01"
+# 02: members in folders whose name starts with a dot are left out
+_INDEX_MAGIC = b"TRZIDX02"
 _INDEX_HEADER_FMT = "<8sQ"
 _INDEX_HEADER_SIZE = struct.calcsize(_INDEX_HEADER_FMT)
 _INDEX_ENTRY_FMT = "<QQQ"
@@ -66,43 +68,6 @@ _ZIP64_EOCD_SIZE = 56
 _ZIP64_LOCATOR_SIGNATURE = b"PK\x06\x07"
 _ZIP64_LOCATOR_SIZE = 20
 
-# Image formats that may appear in dataset zips. Compressed entries with these
-# extensions raise an error; other compressed entries are skipped with a warning.
-_MEDIA_EXTS = (
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".jpe",
-    ".jfif",
-    ".webp",
-    ".bmp",
-    ".tif",
-    ".tiff",
-    ".tga",
-    ".avif",
-    ".jxl",
-    ".exr",
-    ".gif",
-    ".hdr",
-    ".pfm",
-    ".pbm",
-    ".pgm",
-    ".ppm",
-    ".pnm",
-    ".heic",
-    ".heif",
-    ".jp2",
-    ".j2k",
-    ".qoi",
-    ".svg",
-    ".v",  # libvips native format, from scripts/convert_to_vips.py
-    ".vips",  # the same format under its other name
-    ".apng",
-    ".mpo",
-    ".hif",
-)
-# libvips' native format, read from a file only
-_VIPS_EXTS = (".v", ".vips")
 
 # Tokens that name the HR/LR role of a wrapper folder rather than its content,
 # e.g. ``hr/`` or ``train_LR/``. Folder names are split into tokens on ``-``,
@@ -191,11 +156,6 @@ def split_zip_path(virtual_path: str) -> tuple[str, str] | None:
             continue
         return zip_path, member
     return None
-
-
-def is_image_name(name: str) -> bool:
-    """Return True if ``name`` has an image file extension."""
-    return name.lower().endswith(_MEDIA_EXTS)
 
 
 def wrapper_prefixes(names: Iterable[str]) -> list[str]:
@@ -432,7 +392,7 @@ def _encode_index_bytes(zip_path: str) -> bytes:
             if info.is_dir():
                 continue
             name = info.filename.replace("\\", "/")
-            if name.startswith("__MACOSX/") or posixpath.basename(name).startswith("."):
+            if name.startswith("__MACOSX/") or is_hidden(name):
                 continue
             compress_type = info.compress_type & 0xFF
             records.append(
@@ -1001,7 +961,7 @@ class _ZipArchiveHandle:
             name_bytes, _header_offset, _file_size, compress_type = index.entry_at(idx)
             name = name_bytes.decode("utf-8")
             lower_name = name.lower()
-            if lower_name.endswith(_VIPS_EXTS) and (
+            if lower_name.endswith(VIPS_EXTS) and (
                 lower_suffix is None or lower_name.endswith(lower_suffix)
             ):
                 raise _vips_in_zip_error(self.zip_path, name)
@@ -1015,7 +975,7 @@ class _ZipArchiveHandle:
                 members.append(name)
             else:
                 if compress_type != zipfile.ZIP_STORED:
-                    if lower_name.endswith(_MEDIA_EXTS):
+                    if lower_name.endswith(IMAGE_EXTS):
                         raise _compressed_error(self.zip_path, name, compress_type)
                     skipped.append(name)
                     continue

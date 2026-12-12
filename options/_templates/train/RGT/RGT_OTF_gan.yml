@@ -71,7 +71,6 @@ datasets:
       datasets/train/dataset1/hr2
     ]
     # Path to the LR (low res) images in your training dataset. Specify one or multiple folders, separated by commas.
-    # meta_info: data/meta_info/dataset1.txt
 
     blur_kernel_size: 12
     kernel_list: ['iso', 'aniso', 'generalized_iso', 'generalized_aniso', 'plateau_iso', 'plateau_aniso']

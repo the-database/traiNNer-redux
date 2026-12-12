@@ -3,6 +3,7 @@ import io
 import json
 import os
 import pickle
+import posixpath
 import subprocess
 import sys
 import time
@@ -426,6 +427,8 @@ def test_video_zip_subfolders_and_wrapper_isolation(tmp_path: Path) -> None:
 
 _CHILD_SCRIPT = r"""
 import hashlib, importlib.util, json, os, sys, time
+# -I leaves out PYTHONPATH; zip_util imports traiNNer.dataset_files from its repo
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(sys.argv[1]))))
 spec = importlib.util.spec_from_file_location("zip_util_child", sys.argv[1])
 zu = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(zu)
@@ -1865,3 +1868,42 @@ def test_paths_from_folder_zip_leaves_out_sidecar_files(tmp_path: Path) -> None:
         make_zip_path(str(zp), "0001.png"),
         make_zip_path(str(zp), "sub/0002.png"),
     ]
+
+
+def test_dot_folders_in_zips_are_skipped_like_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    png = _encode_png(16, 16, seed=40)
+    files = {
+        "a.png": png,
+        "sub/b.png": png,
+        "._a.png": b"AppleDouble",
+        ".cache/b.png": png,
+        "sub/.thumbs/t.png": png,
+    }
+    zp = _write_store_zip(tmp_path / "imgs.zip", files)
+    folder = tmp_path / "imgs"
+    for rel, data in files.items():
+        (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+        (folder / rel).write_bytes(data)
+    on_disk = [
+        Path(p).relative_to(folder).as_posix() for p in paths_from_folder(str(folder))
+    ]
+    in_zip = [p.split("imgs.zip/", 1)[1] for p in paths_from_folder(str(zp))]
+    assert in_zip == on_disk == ["a.png", "sub/b.png"]
+
+    # an index cached by an earlier version, which kept dot folders, is rebuilt
+    close_zip_handles()
+    for index in Path(zip_index_cache_dir()).glob("*.bin"):
+        index.unlink()
+    magic, is_hidden = zip_util._INDEX_MAGIC, zip_util.is_hidden  # noqa: SLF001
+    monkeypatch.setattr(zip_util, "_INDEX_MAGIC", b"TRZIDX01")
+    monkeypatch.setattr(
+        zip_util, "is_hidden", lambda name: posixpath.basename(name).startswith(".")
+    )
+    old = list_zip_members(str(zp))
+    assert old == [".cache/b.png", "a.png", "sub/.thumbs/t.png", "sub/b.png"]
+    close_zip_handles()
+    monkeypatch.setattr(zip_util, "_INDEX_MAGIC", magic)
+    monkeypatch.setattr(zip_util, "is_hidden", is_hidden)
+    assert list_zip_members(str(zp)) == ["a.png", "sub/b.png"]

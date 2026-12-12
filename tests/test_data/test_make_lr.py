@@ -199,3 +199,56 @@ def test_make_lr_catrom_matches_pinned_chainner_ext_values() -> None:
     reference = np.array(REFERENCE_3X2, np.float32)
     np.testing.assert_allclose(out, reference, rtol=0, atol=1.5e-7)
     np.testing.assert_array_equal(np.rint(out * 255), np.rint(reference * 255))
+
+
+def test_make_lr_skips_dot_files_and_folders(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """macOS ._ files and folders such as .thumbs/ aren't data, as in training."""
+    src, out = tmp_path / "hr", tmp_path / "lr"
+    write_image(src / "a b.png", 16, 16)
+    (src / "._a b.png").write_bytes(b"\x00\x05\x16\x07 AppleDouble")
+    write_image(src / ".thumbs" / "t.png", 16, 16)
+    code, text = run(capsys, "--input", src, "--output", out, "--scale", 2)
+    assert code == 0, text
+    assert "1 LR images written, 0 skipped" in text
+    assert "Failed" not in text and "aren't images" not in text
+    assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*")) == ["a b.png"]
+
+
+def test_make_lr_reads_vips_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """.v HR images, which convert_to_vips.py makes, give PNG LR images."""
+    src, out = tmp_path / "hr", tmp_path / "lr"
+    hr = write_image(src / "sub" / "a.v", 16, 8)
+    code, text = run(capsys, "--input", src, "--output", out, "--scale", 2)
+    assert code == 0, text
+    assert "1 LR images written" in text
+    lr = read_image(out / "sub" / "a.png")
+    assert lr.shape == (4, 8, 3)
+    np.testing.assert_array_equal(lr, make_lr.make_lr(hr, 2, "bicubic", False))
+
+
+def test_make_lr_warns_about_sizes_that_are_not_a_multiple_of_the_scale(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    src, out = tmp_path / "hr", tmp_path / "lr"
+    write_image(src / "even.png", 256, 256)
+    write_image(src / "odd.png", 258, 255)
+    write_image(src / "sub" / "wide.png", 257, 256)
+    code, text = run(capsys, "--input", src, "--output", out, "--scale", 4)
+    # validation sets with such sizes still work, so it isn't an error
+    assert code == 0
+    assert "the width or height of 2 HR images isn't a multiple of 4" in text
+    assert f"such as {src / 'odd.png'} (258x255, LR 64x63)" in text
+    assert read_image(out / "odd.png").shape == (63, 64, 3)
+    code, text = run(capsys, "--input", src, "--output", tmp_path / "x2", "--scale", 2)
+    assert "of 2 HR images isn't a multiple of 2" in text
+    write_image(src / "odd.png", 256, 256)
+    (src / "sub" / "wide.png").unlink()
+    code, text = run(
+        capsys, "--input", src, "--output", out, "--scale", 4, "--overwrite"
+    )
+    assert code == 0
+    assert "multiple" not in text

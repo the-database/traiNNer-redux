@@ -3,23 +3,15 @@ import os
 from abc import ABCMeta, abstractmethod
 from collections.abc import Sequence
 from types import MappingProxyType
-from typing import Any, Never
+from typing import Any
 
 
 class BaseStorageBackend(metaclass=ABCMeta):
-    """Abstract class of storage backends.
-
-    All backends need to implement two apis: ``get()`` and ``get_text()``.
-    ``get()`` reads the file as a byte stream and ``get_text()`` reads the file
-    as texts.
-    """
+    """Abstract class of storage backends, which implement ``get()``: read a file
+    as bytes."""
 
     @abstractmethod
     def get(self, filepath: str) -> bytes:
-        pass
-
-    @abstractmethod
-    def get_text(self, filepath: str) -> str:
         pass
 
 
@@ -29,12 +21,6 @@ class HardDiskBackend(BaseStorageBackend):
     def get(self, filepath: str) -> bytes:
         filepath = str(filepath)
         with open(filepath, "rb") as f:
-            value_buf = f.read()
-        return value_buf
-
-    def get_text(self, filepath: str) -> str:
-        filepath = str(filepath)
-        with open(filepath) as f:
             value_buf = f.read()
         return value_buf
 
@@ -145,16 +131,12 @@ class LmdbBackend(BaseStorageBackend):
             raise KeyError(f"Key {filepath} is not in LMDB {client_key}.")
         return value_buf
 
-    def get_text(self, filepath: str) -> Never:
-        raise NotImplementedError
-
 
 class FileClient:
     """A general file client to access files in different backend.
 
-    The client loads a file or text in a specified backend from its path
-    and return it as a binary file. it can also register other backend
-    accessor with a given name and backend class.
+    The client loads a file in a specified backend from its path and returns
+    its bytes.
 
     Attributes:
         backend (str): The storage backend type. Options are "disk", and "lmdb".
@@ -185,6 +167,3 @@ class FileClient:
             return self.client.get(filepath, client_key)  # type: ignore
         else:
             return self.client.get(filepath)
-
-    def get_text(self, filepath: str) -> str:
-        return self.client.get_text(filepath)
