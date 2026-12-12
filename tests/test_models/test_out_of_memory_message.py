@@ -189,6 +189,13 @@ def test_message_names_the_gpu_and_the_rank(monkeypatch: MonkeyPatch) -> None:
                 )
             ],
         ),
+        # a negative weight still turns the loss on
+        (
+            [("charbonnierloss", 1.0), ("perceptualloss", -0.03)],
+            "network_g",
+            0,
+            ["use lighter feature losses, or set aux_crop_size under train"],
+        ),
         # already cropping
         (
             [("ganloss", 0.1), ("perceptualloss", 0.03)],

@@ -290,7 +290,7 @@ def _lighter_losses_hint(opt: ReduxOptions) -> list[str]:
     losses = [
         loss
         for loss in (opt.train.losses if opt.train is not None else None) or []
-        if float(loss.get("loss_weight", 0)) > 0
+        if float(loss.get("loss_weight", 0)) != 0
     ]
     gan = opt.network_d is not None and any(
         loss_type_to_label(loss["type"]) == "l_g_gan" for loss in losses

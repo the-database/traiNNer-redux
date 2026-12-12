@@ -31,6 +31,9 @@ from pathlib import Path
 from typing import Any
 
 import pyvips
+
+# Use the traiNNer next to this script, not an older installed copy.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from traiNNer.dataset_files import VIPS_EXTS, is_image_name, walk
 
 # ProcessPoolExecutor raises ValueError above this many workers on Windows.

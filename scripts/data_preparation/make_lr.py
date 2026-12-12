@@ -32,6 +32,9 @@ import cv2
 import numpy as np
 import pyvips
 import torch
+
+# Use the traiNNer next to this script, not an older installed copy.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from traiNNer.data.degradations import resize_pt
 from traiNNer.dataset_files import is_image_name, walk
 from traiNNer.utils.img_util import vipsimfrompath

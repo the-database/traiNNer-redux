@@ -24,7 +24,7 @@ The install scripts install traiNNer-redux in editable mode (`pip install -e .`)
 
 With a ROCm or CPU-only build of PyTorch, run `pip install -e .` instead of the install script, which would replace it with the CUDA build. When a pull raises the required version of `torch` or `torchvision`, install the newer build for your hardware with the command from the [PyTorch install selector](https://pytorch.org/get-started/locally/). The error message gives the right command for the PyTorch build you have.
 
-If you installed traiNNer-redux before the install scripts switched to editable mode, run the install script (or `pip install -e .` with a ROCm or CPU-only PyTorch) again once. Until then, scripts in the `scripts` folder and `pytest` keep using the copy of traiNNer-redux from the first install, which `git pull` doesn't update; `python train.py` and the other scripts in the traiNNer-redux folder already use the current code. The install script also deletes the `build` and `traiNNer_redux.egg-info` folders the old install left in the traiNNer-redux folder.
+If you installed traiNNer-redux before the install scripts switched to editable mode, run the install script (or `pip install -e .` with a ROCm or CPU-only PyTorch) again once. Until then, `pytest` and most scripts in the `scripts` folder keep using the copy of traiNNer-redux from the first install, which `git pull` doesn't update; `python train.py`, the other scripts in the traiNNer-redux folder and the dataset scripts in `scripts/data_preparation` already use the current code. The install script also deletes the `build` and `traiNNer_redux.egg-info` folders the old install left in the traiNNer-redux folder.
 
 ## Training a Model
 

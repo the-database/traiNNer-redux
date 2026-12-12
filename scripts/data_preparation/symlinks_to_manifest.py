@@ -33,6 +33,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+# Use the traiNNer next to this script, not an older installed copy.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from traiNNer.dataset_files import is_image_name, walk
 
 

@@ -210,3 +210,9 @@ def test_image_that_fits_one_tile_goes_through_whole(scale: int) -> None:
     lq = torch.rand(1, 3, 8, 6)
     with torch.inference_mode():
         assert torch.equal(infer_tiled(net, lq, 8, 2, scale), net(lq))
+
+
+@pytest.mark.parametrize("overlap", [-1, 48, 60])
+def test_overlap_outside_the_tile_is_rejected(overlap: int) -> None:
+    with pytest.raises(ValueError, match="tile_overlap"):
+        tile_starts(100, 48, overlap)

@@ -1,7 +1,11 @@
 import argparse
 import os
+import sys
 from os import path as osp
+from pathlib import Path
 
+# Use the traiNNer next to this script, not an older installed copy.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from traiNNer.dataset_files import VIPS_EXTS, is_image_name
 from traiNNer.utils import scandir
 from traiNNer.utils.lmdb_util import make_lmdb_from_files

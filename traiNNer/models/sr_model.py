@@ -108,6 +108,11 @@ def tile_starts(size: int, tile_size: int, tile_overlap: int) -> list[int]:
     moved back to end at the border, so every tile is ``tile_size`` long and
     lies inside the image. A side that fits in one tile gets one tile.
     """
+    if not 0 <= tile_overlap < tile_size:
+        raise ValueError(
+            f"tile_overlap ({tile_overlap}) must be at least 0 and less than "
+            f"tile_size ({tile_size})"
+        )
     if size <= tile_size:
         return [0]
     starts = list(range(0, size - tile_size, tile_size - tile_overlap))
