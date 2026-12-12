@@ -60,7 +60,7 @@ path:
   resume_state: experiments/2x_my_model/training_states/5000.state
 ```
 
-The weights are loaded from the numbered files with the same update number, so `net_g_5000` (and `net_g_ema_5000` and `net_d_5000` when they are in use) must still exist. If one is missing, training stops with `Unable to resume, pretrain_network_g not found at path: ...`.
+The weights are loaded from the numbered files with the same update number, so `net_g_5000` (and `net_g_ema_5000` and `net_d_5000` when they are in use) must still exist. If one is missing, training stops with `Unable to resume, pretrain_network_... not found at path: ...`, naming the missing file.
 
 Later numbered files from the first attempt stay in the folder and are overwritten as the new attempt reaches them. If you later switch back to `--auto_resume`, it picks the highest number in `training_states/`, which may be a file from the first attempt. Move those later files out of the folder, or keep using `resume_state`. When `--auto_resume` is given, it takes priority and `resume_state` is ignored.
 

@@ -28,23 +28,6 @@ A `ValidationError` names the unknown option or wrong type and where it is (`$` 
 
 ## During training
 
-### CUDA out of memory
-
-```text
-torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 0 has a
-```
-
-The model, its activations for the current batch, the losses and the optimizer state didn't fit in the GPU's memory. The trainer doesn't catch this, so training stops; resume with `--auto_resume` after lowering one of the following. The log line shows `peak VRAM` for each interval, so you can see how close a setting is to the limit.
-
-1. **`use_amp: true`**, if it's off; the templates turn it on. The amounts in this list are from the SPAN_S 4x GAN template at batch 16 and `lq_size: 64` on an RTX 5080, which peaked at 5.14 GB; other architectures and settings give other amounts. Turning AMP off raised the peak to 7.95 GB.
-2. **`batch_size_per_gpu`**. Batch 8 peaked at 2.64 GB. To keep the same effective batch, raise `accum_iter` by the same factor, for example batch 8 with `accum_iter: 2` instead of batch 16. Its speed wasn't measured here.
-3. **`lq_size`** (the crop size). 48 instead of 64 peaked at 2.96 GB, since memory grows with the crop's area.
-4. **The discriminator and the feature losses** of a GAN config. Without the GAN loss and discriminator the peak was 2.83 GB, and `aux_crop_size: 128`, which shows them a smaller window of each patch, gave 4.27 GB. DISTS (8.25 GB) and the ConvNeXt perceptual loss (6.75 GB) added the most.
-5. **`use_cuda_graph`** uses somewhat more memory than running without it. Turn it off when memory limits the batch or crop size.
-6. **`reuse_d_fake_forward`** raises peak memory when it's on; it's off by default.
-
-Other programs using the GPU (a game, a browser, a second training run) count against the same memory; the out-of-memory message lists them as `Process <pid> has ... memory in use`.
-
 ### NaN or Inf in the loss
 
 When a loss is not a finite number, that update is skipped: the weights aren't changed, and the next log line is preceded by:
