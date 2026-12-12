@@ -81,7 +81,7 @@ datasets:
     manifest: datasets/train/mix.tsv
 ```
 
-Each pair is used `count` times per epoch, and relative paths are resolved against the manifest's folder. At startup the dataset checks that every listed file exists, logs the number of pairs, the samples per epoch and each group's share, then checks that each pair's sizes fit the scale and `lq_size`. Repeats of one pair share its `decoded_cache_mib` entry. Manifests work for training datasets with the default `disk` io_backend; validation still uses `dataroot_gt` and `dataroot_lq`.
+Each pair is used `count` times per epoch, and relative paths are resolved against the manifest's folder. At startup the dataset checks that every listed file exists, logs the number of pairs, the samples per epoch and each group's share, then checks that each pair's sizes fit the scale and `lq_size` (`check_image_sizes: false` skips this). Repeats of one pair share its `decoded_cache_mib` entry. Manifests work for training datasets with the default `disk` io_backend; validation still uses `dataroot_gt` and `dataroot_lq`.
 
 Symlink folders cost disk space at this scale: on ext4 a symlink whose target path is longer than 60 bytes takes a whole 4 KiB block, so 1.6 million links use about 6.5 GB. To convert an existing symlink dataset, run `python scripts/data_preparation/symlinks_to_manifest.py --gt <hr folder> --lq <lr folder> -o <manifest>`. It follows each link to its file, counts the links that share a pair, and names each group after the folder its HR file is in.
 

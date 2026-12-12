@@ -54,6 +54,12 @@ class DatasetOptions(StrictStruct):
         bool, Meta(description="Randomly flip the images horizontally.")
     ] = True
     use_rot: Annotated[bool, Meta(description="Randomly rotate the images.")] = True
+    check_image_sizes: Annotated[
+        bool,
+        Meta(
+            description="Check at startup that every training pair can be cropped: each HR image exactly scale times its LR image, and each LR image at least lq_size. Reads every image header, which adds roughly 0.3 ms per pair on each start and resume. Turn it off for very large datasets you have already checked."
+        ),
+    ] = True
     mean: list[float] | None = None
     std: list[float] | None = None
     gt_size: int | tuple[int, int] | None = None

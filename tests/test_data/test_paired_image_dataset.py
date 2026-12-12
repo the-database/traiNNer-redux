@@ -1,3 +1,4 @@
+import logging
 import pickle
 import random
 from os import path as osp
@@ -457,6 +458,22 @@ def test_size_error_lists_the_first_pairs(tmp_path: Path) -> None:
     assert "8 of 8 training pairs" in message
     assert message.count("is not 2x") == 5
     assert "and 3 more" in message
+
+
+def test_size_check_can_be_turned_off(tmp_path: Path) -> None:
+    root = _write_pairs(tmp_path, [(16, 16, 34, 32)])
+    opt = _pair_opt(root)
+    opt.check_image_sizes = False
+    assert len(PairedImageDataset(opt)) == 1
+
+
+def test_size_check_log_names_the_option(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    root = _write_pairs(tmp_path, [(16, 16, 32, 32)])
+    with caplog.at_level(logging.INFO, logger="traiNNer"):
+        PairedImageDataset(_pair_opt(root))
+    assert "check_image_sizes: false" in caplog.text
 
 
 def test_validation_pairs_are_not_size_checked(tmp_path: Path) -> None:

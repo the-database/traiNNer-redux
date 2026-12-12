@@ -91,7 +91,8 @@ def check_pair_sizes(
     # Leave no zip open in the main process: workers open their own.
     close_zip_payloads()
     get_root_logger().info(
-        "Dataset %s: checked the image sizes of %d pairs in %.1f s.",
+        "Dataset %s: checked the image sizes of %d pairs in %.1f s. "
+        "Set check_image_sizes: false in this dataset to skip the check.",
         name,
         len(pairs),
         time.perf_counter() - start,
@@ -189,7 +190,11 @@ class PairedImageDataset(BaseDataset):
     def _check_sizes(self) -> None:
         """Fail at startup on pairs every training crop would reject. Validation
         isn't cropped, and lmdb keys aren't files."""
-        if self.opt.phase != "train" or self.io_backend_opt["type"] == "lmdb":
+        if (
+            self.opt.phase != "train"
+            or not self.opt.check_image_sizes
+            or self.io_backend_opt["type"] == "lmdb"
+        ):
             return
         assert self.opt.scale is not None
         assert self.opt.gt_size is not None
