@@ -295,6 +295,11 @@
   Randomly rotate the images.
 
   Type: bool
+### check_image_sizes
+
+  Check at startup that every training pair can be cropped: each HR image exactly scale times its LR image, and each LR image at least lq_size. Reads every image header, which adds roughly 0.3 ms per pair on each start and resume. Turn it off for very large datasets you have already checked.
+
+  Type: bool
 
 
 

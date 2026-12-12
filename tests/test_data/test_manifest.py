@@ -226,3 +226,16 @@ def test_symlinks_to_manifest_relative_across_drives_is_an_error(
     # Absolute paths don't need relpath.
     mod.write(counts, out, False, "gt")
     assert "D:/x/lr/a.png" in out.read_text(encoding="utf-8")
+
+
+def test_paired_dataset_manifest_checks_pair_sizes(tmp_path: Path) -> None:
+    # 0007's LR paired with itself as HR: 128x128 is not 4x 128x128
+    manifest = _write(
+        tmp_path / "m.tsv",
+        [
+            f"3\t{DATA / 'lr' / '0007.png'}\t{DATA / 'hr' / '0007.png'}",
+            f"2\t{DATA / 'lr' / '0007.png'}\t{DATA / 'lr' / '0007.png'}",
+        ],
+    )
+    with pytest.raises(ValueError, match=r"1 of 2 training pairs[\s\S]*HR 128x128"):
+        PairedImageDataset(_opt(manifest))
