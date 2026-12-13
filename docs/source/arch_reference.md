@@ -1837,6 +1837,7 @@ flow_aux_weight: 0.1
 flow_aux_smooth_weight: 0.1
 flow_aux_anneal_iters: 100000
 flow_sup_weight: 0.1
+fb_cue: false
 ```
 #### rvsr_fast
 

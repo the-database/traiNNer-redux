@@ -679,6 +679,46 @@ def test_rvsr_rejects_dcn_without_lr_memory() -> None:
         rvsr(memory="trunk", alignment="dcn")
 
 
+def test_fb_cues() -> None:
+    from traiNNer.archs.rvsr_arch import fb_cues
+
+    h, w = 8, 10
+    fw = torch.zeros(1, 2, h, w)
+    fw[:, 0] = 1.5  # sample 1.5 px to the right
+    cues = fb_cues(fw, -fw)  # consistent reverse flow
+    assert cues.shape == (1, 2, h, w)
+    assert cues[:, 0].abs().max() < 1e-6
+    assert cues[0, 1, :, : w - 2].sum() == 0  # inside the frame
+    assert (cues[0, 1, :, w - 1] == 1).all()  # samples past the right edge
+    # an inconsistent reverse flow: a 3 px round trip
+    assert torch.allclose(
+        fb_cues(fw, fw)[0, 0, :, : w - 2], torch.log1p(torch.tensor(3.0))
+    )
+
+
+def test_fb_cue_option() -> None:
+    from traiNNer.archs.rvsr_arch import rvsr
+
+    with pytest.raises(ValueError, match="fb_cue"):
+        rvsr(memory="trunk", fb_cue=True)
+    torch.manual_seed(0)
+    rec = rvsr(scale=2, hidden_channels=16, lookahead=2, fb_cue=True).train()
+    assert rec.reset_gate.in_channels == 16 + 5 + 16
+    x = torch.rand(2, 5, 3, 32, 32)
+    reset = torch.zeros(2, 5, dtype=torch.bool)
+    reset[1, 2] = True
+    y, _ = rec.forward_sequence(x, reset_mask=reset, n_out=3)
+    assert y.shape == (2, 3, 3, 64, 64)
+    y.mean().backward()
+    assert rec.reset_gate.weight.grad is not None
+    # starts as exact SISR like every other design
+    rec.eval()
+    with torch.no_grad():
+        y, _ = rec.forward_sequence(x, reset_mask=reset, n_out=3)
+        sisr = torch.stack([rec.backbone(x[:, t]) for t in range(3)], 1)
+    assert torch.allclose(y, sisr, atol=1e-5), (y - sisr).abs().max().item()
+
+
 def test_trunk_memory_with_lookahead() -> None:
     from traiNNer.archs.rvsr_arch import rvsr
 

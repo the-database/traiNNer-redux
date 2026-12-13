@@ -89,6 +89,23 @@ def camera_flow_loss(flow: Tensor, cam: Tensor) -> Tensor:
     return (epe * inside).sum() / inside.sum().clamp_min(1.0)
 
 
+def fb_cues(flow_fw: Tensor, flow_bw: Tensor) -> Tensor:
+    """Two flow-reliability cues for frame t, from the flow ``flow_fw`` that
+    warps the previous frame onto t and the reverse flow ``flow_bw``:
+    forward-backward inconsistency (``log1p`` of the round trip's length in
+    pixels; near 0 where the two flows agree) and out-of-frame (1 where
+    ``flow_fw`` samples outside the previous frame)."""
+    _b, _c, h, w = flow_fw.shape
+    round_trip = flow_fw + warp_frame(flow_bw, flow_fw)
+    fb = torch.log1p(round_trip.float().pow(2).sum(1, keepdim=True).sqrt())
+    xx = torch.arange(w, device=flow_fw.device, dtype=torch.float32).view(1, 1, 1, w)
+    yy = torch.arange(h, device=flow_fw.device, dtype=torch.float32).view(1, 1, h, 1)
+    sx = xx + flow_fw[:, 0:1].float()
+    sy = yy + flow_fw[:, 1:2].float()
+    oof = ((sx < 0) | (sx > w - 1) | (sy < 0) | (sy > h - 1)).float()
+    return torch.cat([fb, oof], dim=1).to(flow_fw.dtype)
+
+
 def _flow_head(in_ch: int, hidden_ch: int) -> nn.Sequential:
     return nn.Sequential(
         nn.Conv2d(in_ch, hidden_ch, 3, 1, 1),
@@ -222,6 +239,9 @@ class RVSR(nn.Module):
     - ``alignment`` (``"lr"`` memory only): ``"flow"`` warps the memory by the
       flow; ``"dcn"`` uses a flow-guided deformable convolution (the flow gives
       each tap's base offset, a small net adds a bounded residual and a mask).
+    - ``fb_cue`` (``"lr"`` memory only): besides the photometric error, the
+      reset gate sees the forward-backward flow inconsistency and an
+      out-of-frame mask (``fb_cues``), at the cost of a reverse flow per frame.
     - ``lookahead``: frames of future a light backward ConvGRU reads, from
       ``t + lookahead`` down to ``t + 1``, at trunk resolution; its state,
       aligned to ``t`` and gated by occlusion, enters through a second
@@ -252,6 +272,7 @@ class RVSR(nn.Module):
         flow_aux_smooth_weight: float = 0.1,
         flow_aux_anneal_iters: int = 100000,
         flow_sup_weight: float = 0.1,
+        fb_cue: bool = False,
     ) -> None:
         super().__init__()
         from traiNNer.archs import build_network
@@ -264,6 +285,8 @@ class RVSR(nn.Module):
             raise ValueError("alignment 'dcn' needs memory 'lr'")
         if lookahead < 0:
             raise ValueError(f"lookahead must be >= 0, got {lookahead}")
+        if fb_cue and memory != "lr":
+            raise ValueError("fb_cue needs memory 'lr'")
 
         if backbone is None:
             backbone = {
@@ -297,6 +320,7 @@ class RVSR(nn.Module):
         self.gate_kernel_size = gate_kernel_size
         self.dcn_groups = dcn_groups
         self.dcn_max_residue = dcn_max_residue
+        self.fb_cue = fb_cue
         self.feat_channels = int(getattr(self.backbone, "embed_dim", 96))
         self.trunk_stride = int(getattr(self.backbone, "trunk_stride", 1))
         if self.trunk_stride not in (1, 2):
@@ -326,7 +350,8 @@ class RVSR(nn.Module):
                 nn.LeakyReLU(0.2, inplace=True),
             )
             _he_init(self.lr_embed)
-            self.reset_gate = nn.Conv2d(c_h + 3 + c_h, c_h, k, 1, p)
+            c_cue = 3 + (2 if fb_cue else 0)  # photometric error (+ fb_cues)
+            self.reset_gate = nn.Conv2d(c_h + c_cue + c_h, c_h, k, 1, p)
             self.fuse_in = nn.Conv2d(c_f + c_h * s * s, c_f, k, 1, p)
             self.state_cand = nn.Conv2d(c_d + c_h, c_h, k, 1, p)
             self.update_gate = nn.Conv2d(c_d + c_h, c_h, k, 1, p)
@@ -516,7 +541,11 @@ class RVSR(nn.Module):
             )
             emb = self.lr_embed(x_t)
             h_al = self._align_hidden(h_prev, flow_full, emb) * mask_h
-            r_gate = torch.sigmoid(self.reset_gate(torch.cat([emb, occ, h_al], dim=1)))
+            cues = occ
+            if self.fb_cue:
+                flow_bw, _ = self.flow_net(pyr_t, pyr_anchor)
+                cues = torch.cat([occ, fb_cues(flow_full, flow_bw)], dim=1)
+            r_gate = torch.sigmoid(self.reset_gate(torch.cat([emb, cues, h_al], dim=1)))
             h_reset = r_gate * h_al
             h_trunk = F.pixel_unshuffle(h_reset, s) if s > 1 else h_reset
 
@@ -866,6 +895,7 @@ def rvsr(
     flow_aux_smooth_weight: float = 0.1,
     flow_aux_anneal_iters: int = 100000,
     flow_sup_weight: float = 0.1,
+    fb_cue: bool = False,
 ) -> RVSR:
     """Recurrent VSR with every design option open (see ``RVSR``)."""
     return RVSR(
@@ -885,6 +915,7 @@ def rvsr(
         flow_aux_smooth_weight=flow_aux_smooth_weight,
         flow_aux_anneal_iters=flow_aux_anneal_iters,
         flow_sup_weight=flow_sup_weight,
+        fb_cue=fb_cue,
     )
 
 
