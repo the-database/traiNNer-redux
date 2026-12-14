@@ -360,8 +360,8 @@ def test_message_logger_leaves_saves_and_validation_out_of_the_window(
     msg_logger.logger = logging.getLogger("data_wait_pause_test")
     caplog.set_level(logging.INFO, logger="data_wait_pause_test")
 
-    def log(it: int, waited: float, paused: float) -> None:
-        clock[0] += 10.0 + paused
+    def log(it: int, waited: float, paused: float, save: float = 0.0) -> None:
+        clock[0] += 10.0 + paused + save
         msg_logger(
             {
                 "epoch": 0,
@@ -369,7 +369,7 @@ def test_message_logger_leaves_saves_and_validation_out_of_the_window(
                 "lrs": [1e-4],
                 "samples_per_update": 8,
                 "data_wait_s": waited,
-                "paused_s": paused,
+                "paused_s": {"save": save, "validation": paused},
             }
         )
 
@@ -379,6 +379,21 @@ def test_message_logger_leaves_saves_and_validation_out_of_the_window(
     for i in range(STARVED_WINDOWS):
         log(20 + 10 * i, 3.0, 30.0)
     assert "data wait: 30%" in caplog.text
+    # and the rate counts the 10 iterations over those 10 s, not the 40 s window
+    logged = [r.getMessage() for r in caplog.records if "it/s" in r.getMessage()]
+    assert all("1.000 it/s" in m for m in logged[1:]), logged[1:]
+    # each pause of a second or more is named; the usual quick save isn't
+    assert all("[paused: validation 30.0 s]" in m for m in logged[1:]), logged[1:]
+    assert "paused" not in logged[0]
+    it = 10 + 10 * STARVED_WINDOWS
+    log(it + 10, 0.0, 0.0, save=0.4)
+    log(it + 20, 0.0, 0.0, save=8.4)
+    log(it + 30, 0.0, 30.0, save=2.0)
+    logged = [r.getMessage() for r in caplog.records if "it/s" in r.getMessage()]
+    assert "paused" not in logged[-3]
+    assert "[paused: save 8.4 s]" in logged[-2]
+    assert "[paused: save 2.0 s, validation 30.0 s]" in logged[-1]
+    assert all("1.000 it/s" in m for m in logged[-3:]), logged[-3:]
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
 

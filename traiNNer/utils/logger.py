@@ -23,6 +23,9 @@ from traiNNer.utils.redux_options import ReduxOptions
 
 initialized_logger = {}
 
+# Saves and validation that took at least this many seconds are named in the log line
+PAUSE_SHOWN_S = 1.0
+
 
 class AvgTimer:
     def __init__(self, window: int = 200) -> None:
@@ -117,7 +120,7 @@ class MessageLogger:
                 lrs (list): List of learning rates.
                 samples_per_update (int): Global effective batch size.
                 data_wait_s (float): Seconds spent waiting for the data loader.
-                paused_s (float): Seconds spent saving and validating.
+                paused_s (dict): Seconds spent on each pause (save, validation).
         """
         # epoch, current iteration, and learning rates
         epoch = log_vars.pop("epoch")
@@ -133,12 +136,14 @@ class MessageLogger:
             torch.cuda.current_stream().synchronize()
             now = time.monotonic()
             window = now - self.last_time
-            rate = (current_iter - self.last_iter) / window
+            # Saves and validation since the last log, left out of the rate and of
+            # the data wait share's denominator (the loader refills its queue
+            # meanwhile), so both describe training alone.
+            pauses: dict[str, float] = log_vars.pop("paused_s", {})
+            paused = sum(pauses.values())
+            rate = (current_iter - self.last_iter) / max(window - paused, 1e-9)
             samples_per_sec = rate * log_vars.pop("samples_per_update")
             data_wait = log_vars.pop("data_wait_s", None)
-            # Saves and validation since the last log: the loader refills its queue
-            # meanwhile, so they're left out of the share's denominator.
-            paused = log_vars.pop("paused_s", 0.0)
             data_share = (
                 None
                 if data_wait is None
@@ -157,7 +162,13 @@ class MessageLogger:
                 eta_sec = time_sec_avg * (self.max_iters - current_iter)
                 eta_str = str(dt.timedelta(seconds=int(eta_sec)))
             data_str = "" if data_share is None else f", data wait: {data_share:.0%}"
-            message += f"[performance: {rate:.3f} it/s, {samples_per_sec:.1f} samples/s{data_str}] [eta: {eta_str}] "
+            message += f"[performance: {rate:.3f} it/s, {samples_per_sec:.1f} samples/s{data_str}] "
+            # Shown from PAUSE_SHOWN_S, so the cost of validation and of slow saves
+            # stays visible while the usual sub-second save adds nothing
+            shown = [f"{k} {t:.1f} s" for k, t in pauses.items() if t >= PAUSE_SHOWN_S]
+            if shown:
+                message += f"[paused: {', '.join(shown)}] "
+            message += f"[eta: {eta_str}] "
             if data_share is not None:
                 if self.tb_logger is not None:
                     self.tb_logger.add_scalar(
