@@ -436,6 +436,16 @@
   Widest camera zoom, as source px per output px; the output never upsamples the source.
 
   Type: float
+### recurrent_layer_prob
+
+  Share of still camera streams (`recurrent_camera_still_prob`) that also get a moving layer: a cel cut from another frame of the scene, outlined like line art, moving on its own path (position, rotation, scale and a smooth bend that changes over time, like hair or cloth) over the camera's frames. Its exact per-pixel flow, with occluded and uncovered pixels left out, supervises RVSR's flow and `CameraTemporalLoss` on character-like motion.
+
+  Type: float
+### recurrent_layer_static_camera_prob
+
+  Share of moving-layer streams (`recurrent_layer_prob`) whose camera holds still, so only the layer moves.
+
+  Type: float
 ### dataroot_gt
 
   Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.)

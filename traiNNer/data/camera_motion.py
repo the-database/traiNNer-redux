@@ -110,22 +110,31 @@ class CameraPath:
             (z * (o - qy) + cy - 0.5) / scale,
         )
 
+    def window_backward(self, idx: int, prev: int) -> tuple[float, float, float]:
+        """(r, bx, by): HR window pixel ``q`` of frame ``idx`` shows what pixel
+        ``r * q + b`` of frame ``prev`` shows."""
+        z_t, z_a = self.zoom(idx), self.zoom(prev)
+        (cxt, cyt), (cxa, cya) = self.center(idx), self.center(prev)
+        r = z_t / z_a
+        b = [
+            (n - 1) / 2 * (1 - r) + (c_t - c_a) / z_a
+            for c_t, c_a, n in ((cxt, cxa, self.out_w), (cyt, cya, self.out_h))
+        ]
+        return r, b[0], b[1]
+
     def backward_flow(
         self, idx: int, prev: int, scale: int, margin: int
     ) -> tuple[float, float, float]:
         """Flow from frame ``idx`` back to frame ``prev`` on the LR crop:
         ``flow(p) = (r - 1) * p + (tx, ty)`` for LR crop pixel ``p``, where the
         crop starts ``margin`` LR px into the rendered window."""
-        z_t, z_a = self.zoom(idx), self.zoom(prev)
-        (cxt, cyt), (cxa, cya) = self.center(idx), self.center(prev)
-        r = z_t / z_a
+        r, bx, by = self.window_backward(idx, prev)
         o = (scale - 1) / 2  # LR pixel p's centre is HR q = scale * p + o
-        out = []
-        for c_t, c_a, n in ((cxt, cxa, self.out_w), (cyt, cya, self.out_h)):
-            qc = (n - 1) / 2
-            b = qc - r * qc + (c_t - c_a) / z_a  # q_prev = r * q + b
-            out.append((r - 1) * margin + (r * o + b - o) / scale)
-        return r, out[0], out[1]
+        return (
+            r,
+            (r - 1) * margin + (r * o + bx - o) / scale,
+            (r - 1) * margin + (r * o + by - o) / scale,
+        )
 
 
 def hflip_flow(r: float, tx: float, width: int) -> float:

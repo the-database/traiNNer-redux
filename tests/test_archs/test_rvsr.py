@@ -744,3 +744,40 @@ def test_rvsr_lookahead_from_config() -> None:
     assert rvsr_lookahead({"type": "rvsr_fast"}) == 3
     assert rvsr_lookahead({"type": "recurrent_wrapper_v2"}) == 0
     assert rvsr_lookahead({"type": "recurrent_wrapper_v3", "lookahead": 6}) == 6
+
+
+def test_dense_flow_loss() -> None:
+    from traiNNer.archs.rvsr_arch import dense_flow_loss
+
+    target = torch.zeros(2, 3, 8, 8)
+    target[:, 0] = 1.5
+    target[:, 2] = 1.0
+    target[1, 2, :, :4] = 0.0  # left half invalid
+    flow = torch.zeros(2, 2, 8, 8)
+    flow[:, 0] = 1.5
+    assert dense_flow_loss(flow, target).item() < 1e-2
+    flow[1, 0, :, :4] = 9.0  # wrong only where invalid
+    assert dense_flow_loss(flow, target).item() < 1e-2
+    flow[0, 0] = 0.0
+    assert abs(dense_flow_loss(flow, target).item() - 1.5 * 64 / 96) < 1e-2
+
+
+def test_layer_flow_supervises_flow_net() -> None:
+    from traiNNer.archs.rvsr_arch import rvsr
+
+    torch.manual_seed(0)
+    rec = rvsr(scale=2, hidden_channels=16, lookahead=0, flow_sup_weight=0.1).train()
+    x = torch.rand(2, 4, 3, 32, 32)
+    lf = torch.zeros(2, 4, 3, 32, 32)
+    lf[:, 1:, 0] = 1.0
+    lf[0, 1:, 2] = 1.0  # stream 0 has a known layer flow, stream 1 none
+    _y, _ = rec.forward_sequence(x, layer_flow=lf)
+    assert rec.flow_sup_loss is not None and rec.flow_sup_loss.item() > 0
+    rec.flow_sup_loss.backward()
+    grads = [p.grad for p in rec.flow_net.parameters() if p.grad is not None]
+    assert grads and any(g.abs().sum() > 0 for g in grads)
+    # no known pixels anywhere: no supervision
+    rec.zero_grad()
+    lf[:, :, 2] = 0
+    rec.forward_sequence(x, layer_flow=lf)
+    assert rec.flow_sup_loss is None

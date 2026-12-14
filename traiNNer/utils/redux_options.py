@@ -253,6 +253,22 @@ class DatasetOptions(StrictStruct):
             description="Widest camera zoom, as source px per output px; the output never upsamples the source.",
         ),
     ] = 1.3
+    recurrent_layer_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="Share of still camera streams (`recurrent_camera_still_prob`) that also get a moving layer: a cel cut from another frame of the scene, outlined like line art, moving on its own path (position, rotation, scale and a smooth bend that changes over time, like hair or cloth) over the camera's frames. Its exact per-pixel flow, with occluded and uncovered pixels left out, supervises RVSR's flow and `CameraTemporalLoss` on character-like motion.",
+        ),
+    ] = 0.0
+    recurrent_layer_static_camera_prob: Annotated[
+        float,
+        Meta(
+            ge=0,
+            le=1,
+            description="Share of moving-layer streams (`recurrent_layer_prob`) whose camera holds still, so only the layer moves.",
+        ),
+    ] = 0.4
 
     dataroot_gt: Annotated[
         str | list[str] | None,

@@ -89,6 +89,16 @@ def camera_flow_loss(flow: Tensor, cam: Tensor) -> Tensor:
     return (epe * inside).sum() / inside.sum().clamp_min(1.0)
 
 
+def dense_flow_loss(flow: Tensor, target: Tensor) -> Tensor:
+    """Mean end-point error of ``flow`` (B, 2, H, W) against an exact per-pixel
+    flow ``target`` (B, 3, H, W) = (fx, fy, valid), over its valid pixels."""
+    v = target[:, 2]
+    epe = torch.sqrt(
+        (flow[:, 0] - target[:, 0]) ** 2 + (flow[:, 1] - target[:, 1]) ** 2 + 1e-6
+    )
+    return (epe * v).sum() / v.sum().clamp_min(1.0)
+
+
 def fb_cues(flow_fw: Tensor, flow_bw: Tensor) -> Tensor:
     """Two flow-reliability cues for frame t, from the flow ``flow_fw`` that
     warps the previous frame onto t and the reverse flow ``flow_bw``:
@@ -634,6 +644,7 @@ class RVSR(nn.Module):
         use_checkpoint: bool = False,
         cam_flow: Tensor | None = None,
         n_out: int | None = None,
+        layer_flow: Tensor | None = None,
     ) -> tuple[Tensor, RecurrentState]:
         """Unroll over a clip ``(B, T, 3, H, W)``; output its first ``n_out``
         frames (default: all), reading the rest as look-ahead only.
@@ -653,6 +664,9 @@ class RVSR(nn.Module):
                 synthetic camera moves, ``(valid, r, tx, ty)`` (see
                 ``camera_flow_loss``); supervises the flow net when
                 ``flow_sup_weight`` > 0.
+            layer_flow: Optional ``(B, T, 3, H, W)`` exact per-pixel flow to the
+                previous frame on moving-layer streams, ``(fx, fy, valid)``;
+                supervises the flow net like ``cam_flow``, on its valid pixels.
             n_out: Frames to output; the returned state is the state after
                 the last of them.
         """
@@ -672,7 +686,9 @@ class RVSR(nn.Module):
         aux_count = 0
         self.flow_aux_loss = None
         compute_sup = (
-            self.training and self.flow_sup_weight > 0 and cam_flow is not None
+            self.training
+            and self.flow_sup_weight > 0
+            and (cam_flow is not None or layer_flow is not None)
         )
         sup_sum: Tensor | None = None
         sup_count = 0
@@ -805,15 +821,25 @@ class RVSR(nn.Module):
                     aux_sum = step_aux if aux_sum is None else aux_sum + step_aux
                     aux_count += 1
             if compute_sup:
-                assert cam_flow is not None
-                sup = (cam_flow[:, t, 0] > 0) & (~is_reset) & (~eff_skip)
-                if bool(sup.any()):
-                    step_sup = camera_flow_loss(
-                        flow_full[sup, :, :orig_h, :orig_w].float(),
-                        cam_flow[sup, t, 1:],
-                    )
-                    sup_sum = step_sup if sup_sum is None else sup_sum + step_sup
-                    sup_count += 1
+                live = (~is_reset) & (~eff_skip)
+                if cam_flow is not None:
+                    sup = (cam_flow[:, t, 0] > 0) & live
+                    if bool(sup.any()):
+                        step_sup = camera_flow_loss(
+                            flow_full[sup, :, :orig_h, :orig_w].float(),
+                            cam_flow[sup, t, 1:],
+                        )
+                        sup_sum = step_sup if sup_sum is None else sup_sum + step_sup
+                        sup_count += 1
+                if layer_flow is not None:
+                    sup = (layer_flow[:, t, 2].flatten(1).amax(1) > 0) & live
+                    if bool(sup.any()):
+                        step_sup = dense_flow_loss(
+                            flow_full[sup, :, :orig_h, :orig_w].float(),
+                            layer_flow[sup, t].float(),
+                        )
+                        sup_sum = step_sup if sup_sum is None else sup_sum + step_sup
+                        sup_count += 1
 
             # per-slot held-frame freeze when only some slots are skipped
             if state.y_prev is not None and bool(eff_skip.any()):
@@ -853,6 +879,7 @@ class RVSR(nn.Module):
         return_state: bool = False,
         cam_flow: Tensor | None = None,
         n_out: int | None = None,
+        layer_flow: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, RecurrentState]:
         """Unrolling 5D forward ``(B, T, 3, H, W) -> (B, n_out, 3, sH, sW)``."""
         y_seq, next_state = self.forward_sequence(
@@ -864,6 +891,7 @@ class RVSR(nn.Module):
             use_checkpoint=use_checkpoint,
             cam_flow=cam_flow,
             n_out=n_out,
+            layer_flow=layer_flow,
         )
         if return_state:
             return y_seq, next_state

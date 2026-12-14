@@ -297,6 +297,7 @@ class SRModel(BaseModel):
         self._recurrent_skip_mask: Tensor | None = None
         self._recurrent_cut_mask: Tensor | None = None
         self._recurrent_cam_flow: Tensor | None = None
+        self._recurrent_layer_flow: Tensor | None = None
         self._recurrent_slot_key: tuple[int, ...] | None = None
         self._recurrent_scene_key: str | None = None
         # Whether any rank had a kept (non-skipped) frame in any microbatch of the
@@ -973,6 +974,12 @@ class SRModel(BaseModel):
                 if isinstance(cf, Tensor)
                 else None
             )
+            lf = data.get("layer_flow")
+            self._recurrent_layer_flow = (
+                lf.to(self.device, non_blocking=True)
+                if isinstance(lf, Tensor)
+                else None
+            )
             self._recurrent_reset_mask = (
                 rm.to(self.device, non_blocking=True)
                 if isinstance(rm, Tensor)
@@ -1373,6 +1380,11 @@ class SRModel(BaseModel):
                         use_checkpoint=True,
                         return_state=True,
                         cam_flow=self._recurrent_cam_flow,
+                        **(
+                            {"layer_flow": self._recurrent_layer_flow}
+                            if self._recurrent_layer_flow is not None
+                            else {}
+                        ),
                         **({"n_out": gt.shape[1]} if rec_look else {}),
                     )
                     self._recurrent_train_states[slot_key] = next_state.detach()
@@ -1383,6 +1395,7 @@ class SRModel(BaseModel):
                             "_recurrent_skip_mask",
                             "_recurrent_cut_mask",
                             "_recurrent_cam_flow",
+                            "_recurrent_layer_flow",
                         ):
                             v = getattr(self, name)
                             if v is not None:
@@ -1509,7 +1522,25 @@ class SRModel(BaseModel):
                                 cf[:, 1:, 0] = cf[:, 1:, 0] * (
                                     ~(sm[:, 1:] | sm[:, :-1])
                                 ).to(cf.dtype)
-                            l_g_loss = loss(output_seq, gt, cf, self.opt.scale)
+                            lf = self._recurrent_layer_flow
+                            if lf is not None:
+                                live = torch.ones_like(lf[:, :, 2, 0, 0])
+                                if self._recurrent_reset_mask is not None:
+                                    live = live * (~self._recurrent_reset_mask).to(
+                                        lf.dtype
+                                    )
+                                if self._recurrent_skip_mask is not None:
+                                    sm = self._recurrent_skip_mask
+                                    live[:, 1:] = live[:, 1:] * (
+                                        ~(sm[:, 1:] | sm[:, :-1])
+                                    ).to(lf.dtype)
+                                lf = lf.clone()
+                                lf[:, :, 2] = lf[:, :, 2] * live[..., None, None]
+                                l_g_loss = loss(
+                                    output_seq, gt, cf, self.opt.scale, layer_flow=lf
+                                )
+                            else:
+                                l_g_loss = loss(output_seq, gt, cf, self.opt.scale)
                     elif is_temporal_loss:
                         if output_seq is None:
                             raise ValueError(

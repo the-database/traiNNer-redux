@@ -133,3 +133,60 @@ def test_max_lag_needs_every_step_known() -> None:
         CameraTemporalLoss(1.0, eps=1e-8, max_lag=3)(out, gt, cf, 2),
         CameraTemporalLoss(1.0, eps=1e-8, max_lag=1)(out, gt, cf, 2),
     )
+
+
+def _layer_clip(n: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """n HR frames with a moving cel, invalid cam_flow, and the dense LR layer flow."""
+    import random
+
+    from traiNNer.data.layer_motion import (
+        LayerOptions,
+        backward_flow,
+        composite,
+        make_cel,
+        sample_layer,
+    )
+
+    src = _smooth_image(640, 480)
+    scale, out = 2, (192, 160)
+    cam = CameraPath(640, 480, *out, True, 0, 300.0, 250.0, 0.8, 0.3, 0.1, 0.0, 0.0)
+    rng = random.Random(3)
+    layer = sample_layer(rng, LayerOptions(prob=1.0, max_speed=3.0), out, scale)
+    assert layer is not None
+    cel = make_cel(rng, _smooth_image(layer.cel_w, layer.cel_h, 5, 0.08))
+    hr = [
+        torch.from_numpy(composite(layer, cel, cam.render(src, i), i)).permute(2, 0, 1)
+        for i in range(10, 10 + n)
+    ]
+    lf = torch.zeros(1, n, 3, out[1] // 2, out[0] // 2)
+    for s in range(1, n):
+        lf[0, s] = torch.from_numpy(
+            backward_flow(
+                layer, cel, cam, 10 + s, 9 + s, scale, 0, (out[0] // 2, out[1] // 2)
+            )
+        )
+    cf = torch.zeros(1, n, 4)
+    cf[..., 1] = 1.0
+    return torch.stack(hr)[None], cf, lf
+
+
+def test_layer_flow_supervises_neighbouring_frames() -> None:
+    torch.manual_seed(0)
+    gt, cf, lf = _layer_clip(4)
+    loss = CameraTemporalLoss(1.0, eps=1e-8, max_lag=3)
+    assert loss(gt, gt, cf, 2, layer_flow=lf).item() < 1e-3
+    steady = loss(gt * 0.9, gt, cf, 2, layer_flow=lf).item()
+    noise = 0.05 * torch.randn_like(gt)
+    flicker = loss(gt + noise, gt, cf, 2, layer_flow=lf).item()
+    assert flicker > 10 * steady, (flicker, steady)
+    # without the layer flow these streams carry no known motion: zero
+    assert loss(gt + noise, gt, cf, 2).item() == 0.0
+    # invalid pixels are left out: an error confined to them costs nothing
+    hv = torch.nn.functional.interpolate(lf[0, :, 2:3], scale_factor=2, mode="nearest")[
+        :, 0
+    ]
+    out = gt.clone()
+    out[0, 1:] = out[0, 1:] + 0.3 * (hv[1:] == 0)[:, None].float() * torch.rand_like(
+        out[0, 1:]
+    )
+    assert loss(out, gt, cf, 2, layer_flow=lf).item() < 1e-3

@@ -1,10 +1,12 @@
 # https://github.com/Demetter/TSCUNet_Trainer/blob/main/Train_TSCUNet.py
+import dataclasses
 import hashlib
 import os
 import posixpath
 import random
 from typing import cast
 
+import cv2
 import numpy as np
 import torch
 
@@ -25,6 +27,14 @@ from traiNNer.data.content_augment import (
     to_unit_float,
 )
 from traiNNer.data.data_util import select_wrapper_prefixes, strip_wrapper
+from traiNNer.data.layer_motion import (
+    LayerOptions,
+    LayerPath,
+    composite,
+    make_cel,
+    sample_layer,
+)
+from traiNNer.data.layer_motion import backward_flow as layer_backward_flow
 from traiNNer.data.stateful_video_sampler import (
     StreamSpec,
     _held_diff_255,
@@ -98,6 +108,10 @@ class PairedVideoDataset(BaseDataset):
             max_speed=opt.recurrent_camera_max_speed,
             zoom_prob=opt.recurrent_camera_zoom_prob,
             max_zoom=opt.recurrent_camera_max_zoom,
+        )
+        self.layer = LayerOptions(
+            prob=opt.recurrent_layer_prob,
+            static_camera_prob=opt.recurrent_layer_static_camera_prob,
         )
         if self.otf_dvd:
             self._init_hr_only(opt)
@@ -377,6 +391,7 @@ class PairedVideoDataset(BaseDataset):
         gt_out: list[np.ndarray] = [np.empty(0)] * n_steps
         flips: list[bool] = [False] * n_steps
         cams: list[CameraPath | None] = [None] * n_steps
+        lays: list[tuple[LayerPath, np.ndarray] | None] = [None] * n_steps
         hr_paths: list[str] = []
         prev0: np.ndarray | None = None  # frame before step 0, for the veto
         t = 0
@@ -402,12 +417,17 @@ class PairedVideoDataset(BaseDataset):
             )
             cache: dict[tuple[str, int], np.ndarray] = {}
             scene_cams: dict[str, CameraPath | None] = {}
+            scene_layers: dict[str, LayerPath | None] = {}
+            scene_cels: dict[str, np.ndarray] = {}
 
             def camera(
-                scene_key: str, aug: int = aug, scene_cams: dict = scene_cams
+                scene_key: str,
+                aug: int = aug,
+                scene_cams: dict = scene_cams,
+                scene_layers: dict = scene_layers,
             ) -> CameraPath | None:
                 if scene_key not in scene_cams:
-                    scene_cams[scene_key] = sample_camera(
+                    cam = sample_camera(
                         random.Random(f"camera|{aug}|{scene_key}"),
                         self.camera,
                         self._scene_size(scene_key),
@@ -415,7 +435,51 @@ class PairedVideoDataset(BaseDataset):
                         scale,
                         len(self.frames[scene_key]),
                     )
+                    lp = None
+                    if cam is not None and cam.still and self.layer.prob > 0:
+                        lrng = random.Random(f"layer|{aug}|{scene_key}")
+                        lp = sample_layer(
+                            lrng, self.layer, (rw * scale, rh * scale), scale
+                        )
+                        if (
+                            lp is not None
+                            and lrng.random() < self.layer.static_camera_prob
+                        ):
+                            cam = dataclasses.replace(cam, vx=0.0, vy=0.0, vlz=0.0)
+                    scene_cams[scene_key] = cam
+                    scene_layers[scene_key] = lp
                 return scene_cams[scene_key]
+
+            def layer(
+                scene_key: str,
+                aug: int = aug,
+                camera=camera,  # noqa: ANN001
+                scene_layers: dict = scene_layers,
+                scene_cels: dict = scene_cels,
+            ) -> tuple[LayerPath, np.ndarray] | None:
+                cam = camera(scene_key)
+                lp = scene_layers.get(scene_key)
+                if cam is None or lp is None:
+                    return None
+                if scene_key not in scene_cels:
+                    # the cel: a crop of another frame of the scene
+                    lrng = random.Random(f"layer-cel|{aug}|{scene_key}")
+                    n = len(self.frames[scene_key])
+                    src = (cam.still_idx + lrng.randrange(1, n)) % n if n > 1 else 0
+                    w, h = self._scene_size(scene_key)
+                    cw, ch = min(lp.cel_w, w), min(lp.cel_h, h)
+                    img = vipsimfrompath(self._hr_path(scene_key, src)).crop(
+                        lrng.randint(0, w - cw), lrng.randint(0, h - ch), cw, ch
+                    )
+                    arr = img2rgb(img.numpy())
+                    peak = 65535.0 if arr.dtype == np.uint16 else 255.0
+                    crop = np.ascontiguousarray(arr, dtype=np.float32) / peak
+                    if (cw, ch) != (lp.cel_w, lp.cel_h):
+                        crop = cv2.resize(
+                            crop, (lp.cel_w, lp.cel_h), interpolation=cv2.INTER_LINEAR
+                        )
+                    scene_cels[scene_key] = make_cel(lrng, crop)
+                return lp, scene_cels[scene_key]
 
             def noise_key(scene_key: str, idx: int, camera=camera) -> int:  # noqa: ANN001
                 # a camera move changes every frame: fresh noise and grain
@@ -446,6 +510,7 @@ class PairedVideoDataset(BaseDataset):
                 aug: int = aug,
                 camera=camera,  # noqa: ANN001
                 noise_key=noise_key,  # noqa: ANN001
+                layer=layer,  # noqa: ANN001
             ) -> np.ndarray:
                 hit = cache.get((scene_key, idx))
                 if hit is not None:
@@ -464,6 +529,9 @@ class PairedVideoDataset(BaseDataset):
                 out = np.ascontiguousarray(arr, dtype=np.float32) / peak
                 if cam is not None:
                     out = cam.render(out, idx, (x0, y0))
+                    lay = layer(scene_key)
+                    if lay is not None:
+                        out = composite(lay[0], lay[1], out, idx)
                 if content.active:
                     # on the HR before mastering, so grain and overlays are
                     # degraded with the picture; held frames share grain
@@ -522,6 +590,7 @@ class PairedVideoDataset(BaseDataset):
                 ]
                 flips[k] = hflip
                 cams[k] = camera(scene_key)
+                lays[k] = layer(scene_key)
                 hr_paths.append(self._hr_path(scene_key, idx))
             t = u
 
@@ -534,6 +603,11 @@ class PairedVideoDataset(BaseDataset):
         # (valid, r, tx, ty), flow(p) = (r - 1) * p + (tx, ty) on the LR crop
         cam_flow = torch.zeros((n_steps, 4))
         cam_flow[:, 1] = 1.0
+        # ... and per-pixel on moving-layer streams, (fx, fy, valid) on the LR
+        # crop; their cam_flow stays invalid (the layer breaks the one motion)
+        layer_flow = (
+            torch.zeros((n_steps, 3, lr_h, lr_w)) if self.layer.prob > 0 else None
+        )
         for k, ((_scene_key, idx), cam) in enumerate(
             zip(spec.steps, cams, strict=True)
         ):
@@ -544,6 +618,17 @@ class PairedVideoDataset(BaseDataset):
                 or spec.cut_steps[k]
                 or segs[k] >= idx  # opens a segment: no previous frame
             ):
+                continue
+            lay = lays[k]
+            if lay is not None:
+                assert layer_flow is not None
+                f = layer_backward_flow(
+                    lay[0], lay[1], cam, idx, idx - 1, scale, m, (lr_w, lr_h)
+                )
+                if flips[k]:
+                    f = f[:, :, ::-1].copy()
+                    f[0] = -f[0]
+                layer_flow[k] = torch.from_numpy(f)
                 continue
             r, tx, ty = cam.backward_flow(idx, idx - 1, scale, m)
             if flips[k]:
@@ -572,7 +657,9 @@ class PairedVideoDataset(BaseDataset):
 
         lq = torch.stack([to_tensor(x, f) for x, f in zip(lr_out, flips, strict=True)])
         gt = torch.stack([to_tensor(x, f) for x, f in zip(gt_out, flips, strict=True)])
+        extra = {} if layer_flow is None else {"layer_flow": layer_flow}
         return {
+            **extra,
             "lq": lq.float(),
             "gt": gt.float(),
             "reset_mask": torch.tensor(spec.reset_steps, dtype=torch.bool),

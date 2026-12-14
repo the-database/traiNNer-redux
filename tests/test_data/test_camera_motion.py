@@ -206,3 +206,85 @@ def test_art_map_places_a_source_point(zoom: float) -> None:
     assert z == pytest.approx(zoom)
     assert z * p[0] + bx == pytest.approx((sx - 0.5) / scale, abs=0.02)
     assert z * p[1] + by == pytest.approx((sy - 0.5) / scale, abs=0.02)
+
+
+def test_dvd_layer_streams_carry_exact_dense_flow(hr_root: Path) -> None:
+    """Moving-layer streams: cam_flow is off, layer_flow maps the previous GT
+    frame onto the current one on its valid pixels (also flipped streams)."""
+    opt = DatasetOptions(
+        name="layer",
+        type="PairedVideoDataset",
+        phase="train",
+        scale=2,
+        dataroot_gt=[str(hr_root)],
+        clip_size=1,
+        temporal_window=6,
+        gt_size=96,
+        use_hflip=True,
+        use_rot=False,
+        recurrent_lq_degradation="dvd",
+        recurrent_dvd_clean_prob=1.0,
+        recurrent_camera_prob=1.0,
+        recurrent_camera_still_prob=1.0,
+        recurrent_layer_prob=1.0,
+    )
+    ds = PairedVideoDataset(opt)
+    sampler = StatefulVideoBatchSampler(
+        scenes=ds.frames,
+        batch_size=4,
+        window_len=6,
+        reset_prob=0.0,
+        cut_prob=0.0,
+        held_skip_prob=1.0,
+        long_span_prob=0.0,
+        batches_per_epoch=6,
+        seed=0,
+        held_proxy_scale=2,
+    )
+    checked = moving_layer = 0
+    for batch in sampler:
+        for spec in batch:
+            s: dict[str, Any] = dict(ds[spec])
+            assert (s["cam_flow"][:, 0] == 0).all()
+            lf = s["layer_flow"]
+            assert lf.shape == (6, 3, 48, 48)
+            for k in range(1, 6):
+                v = lf[k, 2] > 0
+                if not v.any():
+                    continue
+                # HR flow from the LR flow (LR pixel p <-> HR 2p + 0.5)
+                hr_flow = 2 * F.interpolate(
+                    lf[None, k, :2],
+                    scale_factor=2,
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                hv = (
+                    F.interpolate(
+                        v[None, None].float(), scale_factor=2, mode="nearest"
+                    )[0, 0]
+                    > 0
+                )
+                hv = hv & (F.max_pool2d((~hv)[None, None].float(), 5, 1, 2)[0, 0] == 0)
+                warped = warp_frame(s["gt"][k - 1][None], hr_flow)[0]
+                b = 8
+                inner = torch.zeros_like(hv)
+                inner[b:-b, b:-b] = True
+                m = hv & inner
+                err = (warped - s["gt"][k]).abs().mean(0)[m].mean().item()
+                none = (s["gt"][k - 1] - s["gt"][k]).abs().mean(0)[m].mean().item()
+                assert err < 0.02, (err, none)
+                if none > 0.03:
+                    assert err < none / 2, (err, none)
+                checked += 1
+                # pixels moving apart from the rest: the layer
+                f = lf[k, :2][:, v]
+                moving_layer += bool(
+                    (f - f.median(1, keepdim=True).values)
+                    .norm(dim=0)
+                    .gt(0.5)
+                    .float()
+                    .mean()
+                    > 0.03
+                )
+    assert checked >= 30 and moving_layer >= 5, (checked, moving_layer)

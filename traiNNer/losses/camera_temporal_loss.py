@@ -79,12 +79,37 @@ class CameraTemporalLoss(nn.Module):
         self.eps = eps
         self.max_lag = max_lag
 
+    def _pair_error(
+        self, y: Tensor, g: Tensor, prev: Tensor, flow: Tensor, valid: Tensor | None
+    ) -> tuple[Tensor, Tensor]:
+        """(sum of Charbonnier errors, weight) for frames ``y``/``g`` against
+        ``prev`` (output and GT stacked) warped by the HR ``flow``."""
+        c = y.shape[1]
+        warped, inside = _warp(prev, flow)
+        d = (y - warped[:, :c]) - (g - warped[:, c:])
+        m = inside if valid is None else inside * valid
+        if self.border:
+            m = m.clone()
+            m[..., : self.border, :] = 0
+            m[..., -self.border :, :] = 0
+            m[..., :, : self.border] = 0
+            m[..., :, -self.border :] = 0
+        err = torch.sqrt(d * d + self.eps) * m
+        return err.sum(), m.sum() * c
+
     def forward(
-        self, output: Tensor, gt: Tensor, cam_flow: Tensor, scale: int
+        self,
+        output: Tensor,
+        gt: Tensor,
+        cam_flow: Tensor,
+        scale: int,
+        layer_flow: Tensor | None = None,
     ) -> Tensor:
         """output, gt: (B, T, C, H, W); cam_flow: (B, T, 4) = (valid, r, tx, ty),
-        the flow from step t - 1 to step t in LR pixels."""
-        _b, t, c, h, w = output.shape
+        the flow from step t - 1 to step t in LR pixels; layer_flow: optional
+        (B, T, 3, h, w) = (fx, fy, valid) per LR pixel on moving-layer streams,
+        used for neighbouring frames."""
+        _b, t, _c, h, w = output.shape
         y, g = output.float(), gt.float()
         known = cam_flow[:, :, 0] > 0
         cam = cam_flow[:, :, 1:].float()
@@ -101,24 +126,35 @@ class CameraTemporalLoss(nn.Module):
             ok = ok & sk
             valid = ok.clone()
             valid[:, :lag] = False
-            if not bool(valid.any()):
+            num = y.new_zeros(())
+            den = y.new_zeros(())
+            if bool(valid.any()):
+                bi, ti = valid.nonzero(as_tuple=True)
+                flow = hr_camera_flow(
+                    torch.cat([r[bi, ti, None], tr[bi, ti]], 1), h, w, scale
+                )
+                prev = torch.cat([y[bi, ti - lag], g[bi, ti - lag]], dim=1)
+                e, n = self._pair_error(y[bi, ti], g[bi, ti], prev, flow, None)
+                num, den = num + e, den + n
+            if lag == 1 and layer_flow is not None:
+                lv = layer_flow[:, :, 2].flatten(2).amax(2) > 0
+                lv[:, 0] = False
+                if bool(lv.any()):
+                    bi, ti = lv.nonzero(as_tuple=True)
+                    lf = layer_flow[bi, ti].float()
+                    # LR pixel p's centre is HR scale * p + (scale - 1) / 2
+                    flow = scale * F.interpolate(
+                        lf[:, :2], size=(h, w), mode="bilinear", align_corners=False
+                    )
+                    v = F.interpolate(lf[:, 2:3], size=(h, w), mode="nearest")
+                    prev = torch.cat([y[bi, ti - 1], g[bi, ti - 1]], dim=1)
+                    e, n = self._pair_error(y[bi, ti], g[bi, ti], prev, flow, v)
+                    num, den = num + e, den + n
+            if not bool(den > 0):
+                if lag == 1:
+                    continue
                 break
-            bi, ti = valid.nonzero(as_tuple=True)
-            flow = hr_camera_flow(
-                torch.cat([r[bi, ti, None], tr[bi, ti]], 1), h, w, scale
-            )
-            prev = torch.cat([y[bi, ti - lag], g[bi, ti - lag]], dim=1)
-            warped, inside = _warp(prev, flow)
-            d = (y[bi, ti] - warped[:, :c]) - (g[bi, ti] - warped[:, c:])
-            m = inside
-            if self.border:
-                m = m.clone()
-                m[..., : self.border, :] = 0
-                m[..., -self.border :, :] = 0
-                m[..., :, : self.border] = 0
-                m[..., :, -self.border :] = 0
-            err = torch.sqrt(d * d + self.eps) * m
-            terms.append(err.sum() / (m.sum() * c).clamp_min(1.0))
+            terms.append(num / den.clamp_min(1.0))
         if not terms:
             return output.sum() * 0.0
         return torch.stack(terms).mean()
