@@ -379,6 +379,9 @@ def test_message_logger_leaves_saves_and_validation_out_of_the_window(
     for i in range(STARVED_WINDOWS):
         log(20 + 10 * i, 3.0, 30.0)
     assert "data wait: 30%" in caplog.text
+    # and the rate counts the 10 iterations over those 10 s, not the 40 s window
+    logged = [r.getMessage() for r in caplog.records if "it/s" in r.getMessage()]
+    assert all("1.000 it/s" in m for m in logged[1:]), logged[1:]
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
 
