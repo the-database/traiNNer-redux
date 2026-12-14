@@ -318,6 +318,7 @@ def _bare_model(cls: type, device: torch.device, **attrs: Any) -> Any:
         "batch_augment": None,
         "net_g_teacher": None,
         "_eco_enabled": False,
+        "is_recurrent": False,
         "lq": None,
         "gt": None,
     }
