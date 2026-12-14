@@ -133,12 +133,13 @@ class MessageLogger:
             torch.cuda.current_stream().synchronize()
             now = time.monotonic()
             window = now - self.last_time
-            rate = (current_iter - self.last_iter) / window
+            # Saves and validation since the last log, left out of the rate and of
+            # the data wait share's denominator (the loader refills its queue
+            # meanwhile), so both describe training alone.
+            paused = log_vars.pop("paused_s", 0.0)
+            rate = (current_iter - self.last_iter) / max(window - paused, 1e-9)
             samples_per_sec = rate * log_vars.pop("samples_per_update")
             data_wait = log_vars.pop("data_wait_s", None)
-            # Saves and validation since the last log: the loader refills its queue
-            # meanwhile, so they're left out of the share's denominator.
-            paused = log_vars.pop("paused_s", 0.0)
             data_share = (
                 None
                 if data_wait is None
