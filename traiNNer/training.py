@@ -550,7 +550,9 @@ def train_pipeline(root_path: str) -> None:
         ),
     )
     data_wait = DataWaitMeter()
-    paused = DataWaitMeter()  # saves and validation, left out of the data wait share
+    # Saves and validation, timed apart and left out of the logged rate
+    saving = DataWaitMeter()
+    validating = DataWaitMeter()
     train_opt = opt.datasets["train"]
     if train_opt.prefetch_mode == "cuda":
         if not train_opt.pin_memory:
@@ -702,7 +704,10 @@ def train_pipeline(root_path: str) -> None:
                         "lrs": model.get_current_learning_rate(),
                         "samples_per_update": samples_per_update,
                         "data_wait_s": data_wait.take(),
-                        "paused_s": paused.take(),
+                        "paused_s": {
+                            "save": saving.take(),
+                            "validation": validating.take(),
+                        },
                         **model.get_current_log(),
                     }
                     model.reset_current_log()
@@ -719,7 +724,7 @@ def train_pipeline(root_path: str) -> None:
                     )
                     can_recover = False
                     doing = "save"
-                    with paused:
+                    with saving:
                         save(update)
                     doing = None
                     last_saved = update
@@ -735,7 +740,7 @@ def train_pipeline(root_path: str) -> None:
                     and opt.val.val_freq
                     and update % opt.val.val_freq == 0
                 ):
-                    with paused:
+                    with validating:
                         validate(update)
                     last_validated = update
                     if last_saved == update:
@@ -743,7 +748,8 @@ def train_pipeline(root_path: str) -> None:
                         # validation started; write N.state again so it holds
                         # this validation's best.
                         doing = "save"
-                        save(update, state_only=True)
+                        with saving:
+                            save(update, state_only=True)
                         doing = None
 
         doing = "stopping" if interrupted else "finishing"
