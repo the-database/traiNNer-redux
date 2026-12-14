@@ -4,6 +4,8 @@
 	],
 	"exclude": [
 		"**/__pycache__",
+		// pip install . (without -e) copies the package to build/lib
+		"build",
 		// Vendored from github.com/Rift73/FlashRelay
 		"traiNNer/archs/flashrelay_arch.py",
 		"traiNNer/ops/flashrelay_accel.py",

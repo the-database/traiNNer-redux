@@ -24,6 +24,8 @@ class TrainingState(TypedDict):
     samples_in_epoch: NotRequired[int]
     optimizers: list[StateDict]
     schedulers: list[StateDict]
+    # Class names of the schedulers, so a resume can tell a changed type.
+    scheduler_types: NotRequired[list[str]]
     scaler_g: NotRequired[StateDict]
     scaler_d: NotRequired[StateDict]
     scaler_ae: NotRequired[StateDict]

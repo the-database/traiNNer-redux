@@ -14,10 +14,16 @@ from traiNNer.data.prefetch_dataloader import PrefetchDataLoader
 from traiNNer.models import build_model
 from traiNNer.utils import get_env_info, get_root_logger, get_time_str, make_exp_dirs
 from traiNNer.utils.config import Config
+from traiNNer.utils.options import create_config_from_args
 
 
 def test_pipeline(root_path: str) -> None:
     install()
+
+    # test.py --new creates a config and exits
+    if create_config_from_args(root_path, "test"):
+        return
+
     # parse options, set distributed setting, set ramdom seed
     opt, _ = Config.load_config_from_file(root_path, is_train=False)
     assert opt.val is not None

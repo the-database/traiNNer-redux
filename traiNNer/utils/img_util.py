@@ -2,6 +2,7 @@ import math
 import os
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -15,6 +16,13 @@ from traiNNer.utils.zip_util import (
     read_zip_member,
     split_zip_path,
 )
+
+if TYPE_CHECKING:
+    from traiNNer.utils.file_client import FileClient
+
+# Bytes of a zip member vips_image_size reads first. PNG, JPEG and WebP keep
+# their size near the start of the file, after any EXIF and ICC data.
+ZIP_HEADER_BYTES = 256 * 1024
 
 
 def img2batchedtensor(
@@ -110,6 +118,36 @@ def tensor2float32(tensor: Tensor) -> Tensor:
         tensor = tensor.to(dtype=torch.float32)
         tensor.div_(max_val)
 
+    return tensor
+
+
+def same_dtype(tensors: Sequence[Tensor]) -> list[Tensor]:
+    """``tensors`` with any uint8 ones made float32 by tensor2float32 when their
+    dtypes differ, so a stack of 8-bit and 16-bit images keeps every value in [0, 1]
+    instead of promoting the 8-bit ones to 0-255 floats."""
+    if len({t.dtype for t in tensors}) <= 1:
+        return list(tensors)
+    return [tensor2float32(t) if t.dtype == torch.uint8 else t for t in tensors]
+
+
+def batch_to_device(
+    tensor: Tensor,
+    device: torch.device,
+    memory_format: torch.memory_format = torch.preserve_format,
+) -> Tensor:
+    """Move a batch tensor to ``device`` without blocking, in ``memory_format`` when
+    it is 4-D. A uint8 image batch from the training loader becomes float32 in
+    [0, 1] there, with the same values tensor2float32 gives on the CPU."""
+    tensor = tensor.to(
+        device,
+        memory_format=memory_format if tensor.ndim == 4 else torch.preserve_format,
+        non_blocking=True,
+    )
+    if tensor.dtype == torch.uint8:
+        # A float32 tensor divisor, not the number: CUDA multiplies by the
+        # reciprocal of a Python scalar, which is 1 ulp off the CPU's division for
+        # half the values. Dividing the uint8 tensor directly gives float32.
+        tensor = tensor / torch.full((), 255.0, device=tensor.device)
     return tensor
 
 
@@ -371,6 +409,33 @@ def vipsimfrompath(path: str) -> pyvips.Image:
         return vipsimfrombuffer(read_zip_member(*split))
     img = pyvips.Image.new_from_file(path, access="sequential", fail=True)
     return _vips_to_srgb(img)
+
+
+def vips_image_size(path: str) -> tuple[int, int]:
+    """(width, height) of the image at ``path``, as ``vipsimfrompath`` reads it.
+
+    Reads only the header, no pixels. A zip member is read from its first
+    ``ZIP_HEADER_BYTES`` bytes, or whole if its header isn't in them.
+    """
+    split = split_zip_path(path)
+    if split is not None and has_cached_or_existing_zip(split[0]):
+        try:
+            img = pyvips.Image.new_from_buffer(
+                read_zip_member(*split, limit=ZIP_HEADER_BYTES), ""
+            )
+        except pyvips.Error:
+            img = pyvips.Image.new_from_buffer(read_zip_member(*split), "")
+    else:
+        img = pyvips.Image.new_from_file(path)
+    assert isinstance(img, pyvips.Image)
+    return int(img.width), int(img.height)
+
+
+def vipsimread(path: str, file_client: "FileClient | None") -> pyvips.Image:
+    """Read an image from the dataset's io_backend: LMDB, or files on disk."""
+    if file_client is not None and file_client.backend == "lmdb":
+        return vipsimfrombuffer(file_client.get(path))
+    return vipsimfrompath(path)
 
 
 def imwrite(

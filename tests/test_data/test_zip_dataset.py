@@ -3,6 +3,7 @@ import io
 import json
 import os
 import pickle
+import posixpath
 import subprocess
 import sys
 import time
@@ -14,13 +15,14 @@ import cv2
 import numpy as np
 import pytest
 import torch
+from traiNNer.data.data_util import paths_from_folder
 from traiNNer.data.paired_image_dataset import PairedImageDataset
 from traiNNer.data.paired_video_dataset import PairedVideoDataset
 from traiNNer.data.realesrgan_dataset import RealESRGANDataset
 from traiNNer.data.single_gt_dataset import SingleGtDataset
 from traiNNer.data.single_image_dataset import SingleImageDataset
 from traiNNer.data.single_video_dataset import SingleVideoDataset
-from traiNNer.utils import zip_util
+from traiNNer.utils import img_util, zip_util
 from traiNNer.utils.img_util import vipsimfrompath
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.rng import RNG
@@ -425,6 +427,8 @@ def test_video_zip_subfolders_and_wrapper_isolation(tmp_path: Path) -> None:
 
 _CHILD_SCRIPT = r"""
 import hashlib, importlib.util, json, os, sys, time
+# -I leaves out PYTHONPATH; zip_util imports traiNNer.dataset_files from its repo
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(sys.argv[1]))))
 spec = importlib.util.spec_from_file_location("zip_util_child", sys.argv[1])
 zu = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(zu)
@@ -1807,3 +1811,99 @@ def test_video_role_wrappers_are_stripped(tmp_path: Path) -> None:
     )
     assert len(ds) == 1
     assert ds.clips[0][1].endswith("hr/x_0001.png")
+
+
+def test_zip_pair_sizes_are_checked_at_build(tmp_path: Path) -> None:
+    hr_zip = _write_store_zip(
+        tmp_path / "hr.zip",
+        {"0001.png": _encode_png(64, 64, seed=1), "0002.png": _encode_png(66, 64)},
+    )
+    lr_zip = _write_store_zip(
+        tmp_path / "lr.zip",
+        {"0001.png": _encode_png(32, 32, seed=2), "0002.png": _encode_png(32, 32)},
+    )
+    opt = DatasetOptions(
+        name="ZipSizes",
+        type="PairedImageDataset",
+        dataroot_gt=[str(hr_zip)],
+        dataroot_lq=[str(lr_zip)],
+        scale=2,
+        gt_size=32,
+        phase="train",
+    )
+    with pytest.raises(ValueError) as info:
+        PairedImageDataset(opt)
+    message = str(info.value)
+    assert "1 of 2 training pairs" in message
+    assert f"HR 66x64 is not 2x LR 32x32: LR {lr_zip}/0002.png" in message
+    # the main process doesn't keep the archive open after the check
+    assert not get_zip_handle(str(hr_zip)).is_open
+
+
+@pytest.mark.parametrize("ext", [".png", ".jpg", ".webp", ".tif"])
+def test_zip_image_size_from_a_short_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext: str
+) -> None:
+    rng = np.random.default_rng(0)
+    img = rng.integers(0, 256, size=(48, 80, 3), dtype=np.uint8)
+    ok, buf = cv2.imencode(ext, img)
+    assert ok
+    zip_path = _write_store_zip(tmp_path / "hr.zip", {f"a{ext}": buf.tobytes()})
+    # Too few bytes for some headers, which then read the whole member.
+    monkeypatch.setattr(img_util, "ZIP_HEADER_BYTES", 64)
+    assert img_util.vips_image_size(make_zip_path(str(zip_path), f"a{ext}")) == (
+        80,
+        48,
+    )
+
+
+def test_paths_from_folder_zip_leaves_out_sidecar_files(tmp_path: Path) -> None:
+    zp = tmp_path / "hr.zip"
+    with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("0001.png", _encode_png(8, 8))
+        zf.writestr("0001.txt", b"a caption")
+        zf.writestr("sub/0002.png", _encode_png(8, 8, seed=1))
+        zf.writestr("sub/Thumbs.db", b"")
+    assert paths_from_folder(str(zp)) == [
+        make_zip_path(str(zp), "0001.png"),
+        make_zip_path(str(zp), "sub/0002.png"),
+    ]
+
+
+def test_dot_folders_in_zips_are_skipped_like_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    png = _encode_png(16, 16, seed=40)
+    files = {
+        "a.png": png,
+        "sub/b.png": png,
+        "._a.png": b"AppleDouble",
+        ".cache/b.png": png,
+        "sub/.thumbs/t.png": png,
+    }
+    zp = _write_store_zip(tmp_path / "imgs.zip", files)
+    folder = tmp_path / "imgs"
+    for rel, data in files.items():
+        (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+        (folder / rel).write_bytes(data)
+    on_disk = [
+        Path(p).relative_to(folder).as_posix() for p in paths_from_folder(str(folder))
+    ]
+    in_zip = [p.split("imgs.zip/", 1)[1] for p in paths_from_folder(str(zp))]
+    assert in_zip == on_disk == ["a.png", "sub/b.png"]
+
+    # an index cached by an earlier version, which kept dot folders, is rebuilt
+    close_zip_handles()
+    for index in Path(zip_index_cache_dir()).glob("*.bin"):
+        index.unlink()
+    magic, is_hidden = zip_util._INDEX_MAGIC, zip_util.is_hidden  # noqa: SLF001
+    monkeypatch.setattr(zip_util, "_INDEX_MAGIC", b"TRZIDX01")
+    monkeypatch.setattr(
+        zip_util, "is_hidden", lambda name: posixpath.basename(name).startswith(".")
+    )
+    old = list_zip_members(str(zp))
+    assert old == [".cache/b.png", "a.png", "sub/.thumbs/t.png", "sub/b.png"]
+    close_zip_handles()
+    monkeypatch.setattr(zip_util, "_INDEX_MAGIC", magic)
+    monkeypatch.setattr(zip_util, "is_hidden", is_hidden)
+    assert list_zip_members(str(zp)) == ["a.png", "sub/b.png"]

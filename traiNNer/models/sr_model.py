@@ -1,8 +1,8 @@
 import math
 import os
-import shutil
 import warnings
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from os import path as osp
 from typing import Any, cast
@@ -55,10 +55,16 @@ from traiNNer.utils.color_util import pixelformat2rgb_pt, rgb2pixelformat_pt
 from traiNNer.utils.cuda_graph import AutoTrial, CudaGraphStep, supports_cuda_graph
 from traiNNer.utils.eco import compute_alpha, eco_synthesize
 from traiNNer.utils.grad_sync import GradSync
+from traiNNer.utils.img_util import batch_to_device
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import loss_type_to_label
 from traiNNer.utils.redux_options import ReduxOptions
 from traiNNer.utils.types import DataFeed
+
+# The discriminator counts as at chance while l_d_real is within D_CHANCE_TOL of
+# ln 2; with R1/R2 on, SRModel warns once when that lasts D_CHANCE_ITERS iterations.
+D_CHANCE_TOL = 1e-3
+D_CHANCE_ITERS = 3000
 
 # Losses that compile_losses compiles: fixed losses where compiling fuses enough
 # elementwise work to matter (perceptual 43 -> 19 ms, HSLuv 11 -> 3 ms on the SPAN
@@ -66,11 +72,6 @@ from traiNNer.utils.types import DataFeed
 # The ResNet, ConvNeXt and Oklab losses of the VGG-free stack gain as much
 # (ResNet 32 -> 17 ms and 1.15 -> 0.57 GB, ConvNeXt 46 -> 28 ms and 2.75 -> 1.54 GB,
 # Oklab 2.7 -> 1.2 ms and 1.06 -> 0.19 GB at batch 8, 256 px, fp16).
-# The discriminator counts as at chance while l_d_real is within D_CHANCE_TOL of
-# ln 2; with R1/R2 on, SRModel warns once when that lasts D_CHANCE_ITERS iterations.
-D_CHANCE_TOL = 1e-3
-D_CHANCE_ITERS = 3000
-
 COMPILED_BY_DEFAULT = (
     PerceptualLoss,
     HSLuvLoss,
@@ -98,6 +99,85 @@ UPDATE_LOG_KEYS = frozenset({"grad_norm_g", "scale_g", "grad_norm_d", "scale_d"}
 
 # (loss_dict, l_g_finite, output) of one training step
 TrainStepOutputs = tuple[dict[str, Tensor | float], Tensor | None, Tensor]
+
+
+def tile_starts(size: int, tile_size: int, tile_overlap: int) -> list[int]:
+    """Offsets of the tiles that cover ``size`` pixels along one side.
+
+    Tiles start every ``tile_size - tile_overlap`` pixels, and the last one is
+    moved back to end at the border, so every tile is ``tile_size`` long and
+    lies inside the image. A side that fits in one tile gets one tile.
+    """
+    if not 0 <= tile_overlap < tile_size:
+        raise ValueError(
+            f"tile_overlap ({tile_overlap}) must be at least 0 and less than "
+            f"tile_size ({tile_size})"
+        )
+    if size <= tile_size:
+        return [0]
+    starts = list(range(0, size - tile_size, tile_size - tile_overlap))
+    starts.append(size - tile_size)
+    return starts
+
+
+def infer_tiled(
+    net: Callable[[Tensor], Tensor],
+    lq: Tensor,
+    tile_size: int,
+    tile_overlap: int,
+    scale: int,
+) -> Tensor:
+    """Run ``net`` on overlapping ``tile_size`` tiles of ``lq`` and blend them.
+
+    Tiles overlap by at least ``tile_overlap`` LR pixels (the last tile on each
+    side by more, see ``tile_starts``) and are blended with a linear weight that
+    falls off towards each tile's edges. Every tile lies inside the image, so no
+    tile sees padding. A side shorter than ``tile_size`` is one tile as long as
+    that side, and an image that fits in one tile goes through ``net`` whole.
+    Call it inside the autocast context the network should run in; the blending
+    itself is done in float32.
+    """
+    b, c, h, w = lq.shape
+    assert b == 1, "Only batch size 1 is supported for tiled inference"
+
+    if h <= tile_size and w <= tile_size:
+        return net(lq)
+
+    tile_h = min(tile_size, h)
+    tile_w = min(tile_size, w)
+
+    output = torch.zeros((1, c, h * scale, w * scale), device=lq.device)
+    weight_map = torch.zeros_like(output)
+
+    def ramp(n: int) -> Tensor:
+        # Linear ramp sampled at pixel centers, highest in the middle of the
+        # tile. It never reaches 0: a pixel covered by only one tile (the
+        # image border, or every seam with tile_overlap 0) must keep that
+        # tile's output.
+        r = (torch.arange(n, device=lq.device) + 0.5) / n
+        return 1 - torch.abs(r - 0.5) * 2
+
+    weight = torch.outer(ramp(tile_h * scale), ramp(tile_w * scale))[None, None]
+
+    for y0 in tile_starts(h, tile_size, tile_overlap):
+        for x0 in tile_starts(w, tile_size, tile_overlap):
+            out_patch = net(lq[:, :, y0 : y0 + tile_h, x0 : x0 + tile_w])
+            # in case the network pads the tile and leaves the padding in its output
+            out_patch = out_patch[:, :, : tile_h * scale, : tile_w * scale]
+            oy, ox = y0 * scale, x0 * scale
+            region = (
+                slice(None),
+                slice(None),
+                slice(oy, oy + tile_h * scale),
+                slice(ox, ox + tile_w * scale),
+            )
+            output[region] += out_patch * weight
+            weight_map[region] += weight
+
+    # Every output pixel is covered by at least one tile, with a weight of
+    # at least 1 / (hr_tile_h * hr_tile_w), so no clamp is needed (a clamp at
+    # a fixed floor would darken tile corners once hr_tile reaches 1024).
+    return output / weight_map
 
 
 class SRModel(BaseModel):
@@ -655,9 +735,6 @@ class SRModel(BaseModel):
                         "use_cuda_graph to train with DistributedDataParallel."
                     )
 
-        # logging features
-        # self._setup_feature_hooks()
-
     def setup_aux_crop(self) -> None:
         """Log what aux_crop_size crops, turn it off where it would do nothing, and
         check that the discriminator accepts the window."""
@@ -811,65 +888,6 @@ class SRModel(BaseModel):
                 return reason
         return None
 
-    def _setup_feature_hooks(self) -> None:
-        self._feature_entropy = None  # pyright: ignore[reportUninitializedInstanceVariable]
-
-        def entropy_hook(module: nn.Module, input: Tensor, output: Tensor) -> None:
-            with torch.no_grad():
-                # Handle SPAB output which is a tuple (out, out1, sim_att)
-                if isinstance(output, tuple):
-                    x = output[0]
-                else:
-                    x = output
-
-                if x.dim() == 3:  # (B, L, C)
-                    x_avg = x.abs().mean(dim=(0, 1))
-                else:  # (B, C, H, W)
-                    x_avg = x.abs().mean(dim=(0, 2, 3))
-                p = torch.softmax(x_avg, dim=0)
-                self._feature_entropy = -(p * torch.log(p + 1e-8)).sum().item()
-
-        # Try HAT/DAT style first
-        for name, module in self.net_g.named_modules():
-            if "layers.5" in name and name.endswith(
-                ("blocks.5", "blocks.4", "blocks.3")
-            ):
-                module.register_forward_hook(entropy_hook)  # pyright: ignore[reportArgumentType]
-                print(f"Entropy hook registered on: {name}")
-                return
-
-        # Try SPAN style (block_6, block_5, etc.)
-        for block_name in ("block_6", "block_5", "block_4"):
-            if hasattr(self.net_g, block_name):
-                module = getattr(self.net_g, block_name)
-                module.register_forward_hook(entropy_hook)
-                print(f"Entropy hook registered on: {block_name}")
-                return
-
-        # Try RealPLKSR style - feats is a Sequential with PLKBlocks
-        if hasattr(self.net_g, "feats") and isinstance(self.net_g.feats, nn.Sequential):
-            for i in range(len(self.net_g.feats) - 1, -1, -1):
-                if self.net_g.feats[i].__class__.__name__ == "PLKBlock":
-                    self.net_g.feats[i].register_forward_hook(entropy_hook)  # pyright: ignore[reportArgumentType, reportAttributeAccessIssue]
-                    print(f"Entropy hook registered on: feats[{i}] (PLKBlock)")
-                    return
-
-        # Try FDAT style - groups is a Sequential of SimplifiedResidualGroup
-        if hasattr(self.net_g, "groups") and isinstance(
-            self.net_g.groups, nn.Sequential
-        ):
-            # Get the last group's last block
-            last_group = self.net_g.groups[-1]
-            if hasattr(last_group, "blocks") and len(last_group.blocks) > 0:  # pyright: ignore[reportArgumentType]
-                last_block = last_group.blocks[-1]  # pyright: ignore[reportIndexIssue]
-                last_block.register_forward_hook(entropy_hook)  # pyright: ignore[reportAttributeAccessIssue]
-                print(
-                    "Entropy hook registered on: groups[-1].blocks[-1] (SimplifiedDATBlock)"
-                )
-                return
-
-        print("WARNING: Could not find layer to register entropy hook")
-
     def setup_optimizers(self) -> None:
         train_opt = self.opt.train
         assert train_opt is not None
@@ -915,11 +933,7 @@ class SRModel(BaseModel):
                 "either supply LQ images or set `lq_resize_mode` on a GT-only dataset "
                 "such as `SingleGtDataset`."
             )
-            gt = data["gt"].to(
-                self.device,
-                memory_format=self.memory_format,
-                non_blocking=True,
-            )
+            gt = batch_to_device(data["gt"], self.device, self.memory_format)
             h, w = gt.shape[-2:]
             assert h % self.opt.scale == 0 and w % self.opt.scale == 0, (
                 f"gt size ({h}x{w}) must be divisible by scale ({self.opt.scale})"
@@ -933,14 +947,7 @@ class SRModel(BaseModel):
                 mode=mode,
             ).to(memory_format=self.memory_format)
         else:
-            lq_raw = data["lq"]
-            self.lq = lq_raw.to(
-                self.device,
-                memory_format=self.memory_format
-                if lq_raw.ndim == 4
-                else torch.preserve_format,
-                non_blocking=True,
-            )
+            self.lq = batch_to_device(data["lq"], self.device, self.memory_format)
             if (
                 self.net_g_teacher is not None
                 and not self._eco_enabled
@@ -954,14 +961,7 @@ class SRModel(BaseModel):
                 # update overwrites.
                 self.gt = teacher_out.clone(memory_format=self.memory_format)
             elif "gt" in data:
-                gt_raw = data["gt"]
-                self.gt = gt_raw.to(
-                    self.device,
-                    memory_format=self.memory_format
-                    if gt_raw.ndim == 4
-                    else torch.preserve_format,
-                    non_blocking=True,
-                )
+                self.gt = batch_to_device(data["gt"], self.device, self.memory_format)
 
         # Optional recurrent metadata (per-step reset/skip/cut masks, stream slot, scene key)
         if self.is_recurrent:
@@ -1188,12 +1188,6 @@ class SRModel(BaseModel):
         else:
             loss_dict, l_g_finite, self.output = step(inputs)
 
-        # Log entropy if hook captured it
-        if hasattr(self, "_feature_entropy") and self._feature_entropy is not None:
-            loss_dict = {
-                **loss_dict,
-                "entropy": torch.full((), self._feature_entropy, device=self.device),
-            }
         if self._eco_enabled:
             loss_dict = {
                 **loss_dict,
@@ -1987,78 +1981,6 @@ class SRModel(BaseModel):
         }
         return loss_dict, l_g_finite, output.detach()
 
-    def infer_tiled(self, net: nn.Module, lq: torch.Tensor) -> torch.Tensor:
-        assert self.opt.val is not None
-        tile_size = self.opt.val.tile_size
-        tile_overlap = self.opt.val.tile_overlap
-        scale = self.opt.scale
-
-        b, c, h, w = lq.shape
-        assert b == 1, "Only batch size 1 is supported for tiled inference"
-
-        if h <= tile_size and w <= tile_size:
-            with torch.autocast(
-                device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp
-            ):
-                return net(lq)
-
-        pad_h = (tile_size - (h % tile_size)) % tile_size if h > tile_size else 0
-        pad_w = (tile_size - (w % tile_size)) % tile_size if w > tile_size else 0
-
-        lq = torch.nn.functional.pad(lq, (0, pad_w, 0, pad_h), mode="reflect")
-        _, _, h_pad, w_pad = lq.shape
-
-        output = torch.zeros((1, c, h_pad * scale, w_pad * scale), device=lq.device)
-        weight_map = torch.zeros_like(output)
-
-        hr_tile = tile_size * scale
-        wy = torch.linspace(0, 1, hr_tile, device=lq.device)
-        wx = torch.linspace(0, 1, hr_tile, device=lq.device)
-        wy = 1 - torch.abs(wy - 0.5) * 2
-        wx = 1 - torch.abs(wx - 0.5) * 2
-        weight = torch.outer(wy, wx).unsqueeze(0).unsqueeze(0)
-
-        stride = tile_size - tile_overlap
-        tiles_y = max(1, (h_pad - tile_overlap + stride - 1) // stride)
-        tiles_x = max(1, (w_pad - tile_overlap + stride - 1) // stride)
-
-        for y in range(tiles_y):
-            for x in range(tiles_x):
-                in_y0 = y * stride
-                in_x0 = x * stride
-                in_y1 = min(in_y0 + tile_size, h_pad)
-                in_x1 = min(in_x0 + tile_size, w_pad)
-
-                lq_patch = lq[:, :, in_y0:in_y1, in_x0:in_x1]
-
-                ph, pw = lq_patch.shape[-2:]
-                pad_bottom = max(tile_size - ph, 0) if ph < tile_size else 0
-                pad_right = max(tile_size - pw, 0) if pw < tile_size else 0
-
-                if pad_bottom > 0 or pad_right > 0:
-                    pad_bottom = min(pad_bottom, ph - 1)
-                    pad_right = min(pad_right, pw - 1)
-                    lq_patch = torch.nn.functional.pad(
-                        lq_patch,
-                        (0, pad_right, 0, pad_bottom),
-                        mode="reflect",
-                    )
-
-                out_patch = net(lq_patch)
-                out_patch = out_patch[:, :, : ph * scale, : pw * scale]
-                w_patch = weight[:, :, : ph * scale, : pw * scale]
-
-                out_y0 = in_y0 * scale
-                out_x0 = in_x0 * scale
-                out_y1 = out_y0 + ph * scale
-                out_x1 = out_x0 + pw * scale
-
-                output[:, :, out_y0:out_y1, out_x0:out_x1] += out_patch * w_patch
-                weight_map[:, :, out_y0:out_y1, out_x0:out_x1] += w_patch
-
-        out_final = output / weight_map.clamp(min=1e-6)
-        return out_final[:, :, : h * scale, : w * scale]
-
     def _inference_net(self) -> nn.Module:
         """The network test() runs: the EMA model if there is one, without a
         DDP or DataParallel wrapper."""
@@ -2124,7 +2046,13 @@ class SRModel(BaseModel):
                     )
                     tmp_out = y_seq[:, -1]
                 elif self.opt.val.tile_size > 0:
-                    tmp_out = self.infer_tiled(net, lq)
+                    tmp_out = infer_tiled(
+                        net,
+                        lq,
+                        self.opt.val.tile_size,
+                        self.opt.val.tile_overlap,
+                        self.opt.scale,
+                    )
                 else:
                     tmp_out = net(lq)
                 self.output = pixelformat2rgb_pt(
@@ -2221,7 +2149,9 @@ class SRModel(BaseModel):
         run_metrics = self.with_metrics
 
         for val_data in dataloader:
-            img_name = osp.splitext(osp.basename(val_data["lq_path"][0]))[0]
+            img_name = osp.basename(
+                dataloader.dataset.strip_extension(val_data["lq_path"][0])
+            )
             self.feed_data(val_data)
             self.test()
 
@@ -2278,7 +2208,7 @@ class SRModel(BaseModel):
                         save_img_dir = osp.join(
                             self.opt.path.visualization,
                             osp.relpath(
-                                osp.splitext(lq_path)[0],
+                                dataloader.dataset.strip_extension(lq_path),
                                 matching_root,
                             ),
                         )
@@ -2306,7 +2236,9 @@ class SRModel(BaseModel):
                     assert save_img_dir is not None
                     lr_img_target_path = osp.join(save_img_dir, f"{img_name}_lr.png")
                     if not os.path.exists(lr_img_target_path):
-                        shutil.copy(val_data["lq_path"][0], lr_img_target_path)
+                        dataloader.dataset.save_source_image(
+                            val_data["lq_path"][0], lr_img_target_path
+                        )
 
             if run_metrics:
                 # calculate metrics
@@ -2357,10 +2289,9 @@ class SRModel(BaseModel):
 
     def get_current_visuals(self) -> dict[str, Tensor]:
         assert self.output is not None
-        assert self.lq is not None
 
+        # No lq: nothing reads it, and validation saves the source file as _lr.png.
         out_dict = OrderedDict()
-        out_dict["lq"] = self.lq.detach().cpu()
         out_dict["result"] = self.output.detach().cpu()
 
         if self.gt is not None:

@@ -191,7 +191,7 @@ def hr_size_hint(paths: Sequence[str], crop: int | tuple[int, int]) -> str | Non
         f"The training images are about {width:.0f}x{height:.0f} for a "
         f"{crop_w}x{crop_h} crop, so each sample decodes about {ratio:.0f}x the "
         "pixels it uses. Cutting them into tiles first "
-        "(scripts/data_preparation/extract_subimages.py) makes each sample much "
+        "(scripts/data_preparation/tile_dataset.py) makes each sample much "
         "cheaper to load."
     )
 

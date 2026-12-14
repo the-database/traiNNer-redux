@@ -24,7 +24,7 @@ jobs:
               with:
                   python-version: '3.14'
                   cache: 'pip'
-            - run: pip install .[dev]
+            - run: pip install -e .[dev]
             - run: ruff format --check
 
     lint:
@@ -35,7 +35,7 @@ jobs:
               with:
                   python-version: '3.14'
                   cache: 'pip'
-            - run: pip install .[dev]
+            - run: pip install -e .[dev]
             - run: ruff check
 
     pyright:
@@ -46,7 +46,7 @@ jobs:
               with:
                   python-version: '3.14'
                   cache: 'pip'
-            - run: pip install .[dev,onnx,scripts]
+            - run: pip install -e .[dev,lmdb,onnx,scripts,segmentation]
             - run: pyright
 
     generated-files:
@@ -57,7 +57,7 @@ jobs:
               with:
                   python-version: '3.14'
                   cache: 'pip'
-            - run: pip install -e .[dev,onnx]
+            - run: pip install -e .[dev,lmdb,onnx,scripts,segmentation]
             - run: python scripts/options/generate_all.py
             - name: Check generated files are up to date
               run: |

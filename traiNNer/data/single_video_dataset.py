@@ -5,8 +5,8 @@ import posixpath
 import torch
 
 from traiNNer.data.base_dataset import BaseDataset
-from traiNNer.utils.file_client import FileClient
-from traiNNer.utils.img_util import img2rgb, img2tensor, vipsimfrompath
+from traiNNer.dataset_files import VIDEO_FRAME_EXTS, is_hidden
+from traiNNer.utils.img_util import img2rgb, same_dtype, vipsimfrompath
 from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
@@ -17,13 +17,16 @@ from traiNNer.utils.zip_util import (
     make_zip_path,
 )
 
-_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".v")
-
 
 @DATASET_REGISTRY.register()
 class SingleVideoDataset(BaseDataset):
     def __init__(self, opt: DatasetOptions) -> None:
         super().__init__(opt)
+        if self.io_backend_opt["type"] != "disk":
+            raise ValueError(
+                f"Dataset {opt.name}: video datasets read frames from disk, so "
+                f"io_backend type must be disk, not {self.io_backend_opt['type']}."
+            )
 
         assert opt.dataroot_lq is not None
         assert opt.clip_size is not None
@@ -32,8 +35,6 @@ class SingleVideoDataset(BaseDataset):
             f"dataroot_lq must be defined for dataset {opt.name}"
         )
 
-        self.file_client = None
-        self.io_backend_opt = opt.io_backend
         self.dataroot_lq = opt.dataroot_lq
         self.clip_size = opt.clip_size
         self.frames: dict[str, list[str]] = {}
@@ -42,7 +43,7 @@ class SingleVideoDataset(BaseDataset):
 
         for _i, lq_path in enumerate(self.dataroot_lq):
             if is_zip_archive(lq_path):
-                files = list_zip_members(lq_path, suffix=_VIDEO_IMAGE_EXTS)
+                files = list_zip_members(lq_path, suffix=VIDEO_FRAME_EXTS)
                 for f in files:
                     # scene keys are per dataroot, so a wrapper folder shared by
                     # every member does not change the grouping
@@ -59,7 +60,8 @@ class SingleVideoDataset(BaseDataset):
                 files = sorted(
                     f
                     for f in os.listdir(lq_path)
-                    if f.lower().endswith(_VIDEO_IMAGE_EXTS)
+                    # dot files such as macOS "._" twins aren't frames
+                    if f.lower().endswith(VIDEO_FRAME_EXTS) and not is_hidden(f)
                 )
                 for f in files:
                     show_prefix = os.path.basename(f).split("_")[0]
@@ -89,11 +91,6 @@ class SingleVideoDataset(BaseDataset):
         scale = self.opt.scale
         assert scale is not None
 
-        if self.file_client is None:
-            self.file_client = FileClient(
-                self.io_backend_opt.pop("type"), **self.io_backend_opt
-            )
-
         scene, start_idx = self.index_mapping[idx]
         clips = self.frames[scene][start_idx : start_idx + self.clip_size]
 
@@ -103,15 +100,10 @@ class SingleVideoDataset(BaseDataset):
             lq_path = clips[i]
             vips_img_lq = vipsimfrompath(lq_path)
             img_lq = img2rgb(vips_img_lq.numpy())
-            img_lq = img2tensor(
-                img_lq,
-                from_bgr=False,
-                float32=True,
-            )
-            lr_clip.append(img_lq)
+            lr_clip.append(self.to_tensor(img_lq))
 
         return {
-            "lq": torch.stack(lr_clip),
+            "lq": torch.stack(same_dtype(lr_clip)),
             "lq_path": clips[self.clip_size // 2],
         }
 

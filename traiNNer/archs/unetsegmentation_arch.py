@@ -17,7 +17,7 @@ def _ensure_smp() -> ModuleType:
     except ImportError as e:
         raise ImportError(
             "The `unetsegmentation` architecture requires segmentation-models-pytorch. "
-            "You can install it with:\n\n    pip install .[segmentation]"
+            "You can install it with:\n\n    pip install -e .[segmentation]"
         ) from e
 
 

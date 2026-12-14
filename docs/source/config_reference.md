@@ -264,7 +264,11 @@
 
   Type: str
 
+### io_backend
 
+  Where the dataset's images are read from. `{type: disk}` reads image files, folders and .zip archives. `{type: lmdb}` reads LMDBs made by `scripts/data_preparation/create_lmdb.py`: set `dataroot_gt`/`dataroot_lq` to the .lmdb folders. LMDB needs `pip install -e .[lmdb]` and works with PairedImageDataset, SingleImageDataset, SingleGtDataset and RealESRGANDataset.
+
+  Type: dict
 ### decoded_cache_mib
 
   MiB per data-loader worker for decoded PairedImageDataset images. Random crops and augmentation run on every visit. Zero disables the cache. libvips .v files are never cached, since they are memory-mapped and a crop reads only its own pixels.
@@ -320,6 +324,11 @@
   Scales grain size and pattern line period, which are set for 3840x2160 HR. Use about 0.5 for 1080p-sized HR of the same content.
 
   Type: float
+### check_image_sizes
+
+  Check at startup that every training pair can be cropped: each HR image exactly scale times its LR image, and each LR image at least lq_size. Reads every image header, which adds roughly 0.3 ms per pair on each start and resume. Turn it off for very large datasets you have already checked.
+
+  Type: bool
 
 
 
@@ -448,12 +457,12 @@
   Type: float
 ### dataroot_gt
 
-  Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.)
+  Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.) Files and folders whose name starts with a dot, such as .DS_Store, are skipped, and so are sidecar files such as Thumbs.db, readme.txt or a caption next to each image.
 
   Type: str, list
 ### dataroot_lq
 
-  Path to the LR (low res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.)
+  Path to the LR (low res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.) Files and folders whose name starts with a dot, such as .DS_Store, are skipped, and so are sidecar files such as Thumbs.db, readme.txt or a caption next to each image.
 
   Type: str, list
 ### lq_resize_mode
@@ -461,7 +470,11 @@
   If set, synthesize LQ from GT on the GPU each batch using this resize mode. Intended for GT-only datasets such as `SingleGtDataset`. Skips all other degradations, so it runs faster and is simpler to configure than the full on-the-fly (`high_order_degradation`) pipeline when you only need a plain downsample.
 
   Options: bilinear, bicubic, nearest-exact, lanczos, area
+### meta_info
 
+  Path to a text file listing the images to use instead of every image in the dataroot folders. Each line is an image path relative to each folder (`dataroot_gt` for paired datasets, whose LQ names follow `filename_tmpl`), optionally followed by ` (h,w,c)` and a compression level as in the `meta_info.txt` that `create_lmdb.py` writes. Blank lines are skipped.
+
+  Type: str
 ### manifest
 
   Path to a manifest file listing the training pairs of `PairedImageDataset`, used instead of `dataroot_gt` and `dataroot_lq`. Each line is `count<TAB>lq_path<TAB>gt_path`, with an optional fourth `group` column; the pair is used `count` times per epoch, so the counts set each category's share without a folder of symlinks. Relative paths are resolved against the manifest's folder, and lines starting with `#` are skipped. Training only, with the default `disk` io_backend. `scripts/data_preparation/symlinks_to_manifest.py` converts an existing symlink dataset.
@@ -601,7 +614,7 @@
   Type: int
 ### restart_scheduler
 
-  When resuming, if restart_scheduler is true then the scheduler is recreated using the schedule in the training config. If restart_scheduler is false then scheduler is read from saved state and training config schedule is ignored.
+  Deprecated and ignored; delete it from the config. A resume always continues the scheduler from its saved progress with the settings in the training config (such as milestones, T_max and the optimizer lr), logs the changed settings as warnings, and recomputes the learning rate for the resumed iteration. WarmupStableDecayLR changes are only reported when they change the learning rate at the resumed iteration, and a change to warmup_iter alone is not detected.
 
   Type: bool
 ### scheduler
@@ -687,7 +700,7 @@
   Type: int
 ### tile_overlap
 
-  Tile overlap to use during validation, larger is slower but reduces tile seams.
+  Tile overlap to use during validation, larger is slower but reduces tile seams. Must be 0 or more, and smaller than tile_size when tiling is on.
 
   Type: int
 ### val_freq

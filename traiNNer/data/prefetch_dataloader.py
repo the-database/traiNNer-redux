@@ -8,6 +8,7 @@ from typing import Any
 import torch
 from torch.utils.data import DataLoader as TorchDataLoader
 
+from traiNNer.utils.img_util import batch_to_device
 from traiNNer.utils.redux_options import ReduxOptions
 
 # Read by the libraries in each worker process when they load. The workers already
@@ -95,19 +96,9 @@ class PrefetchDataLoader(DataLoader):
 class CPUPrefetcher:
     def __init__(self, loader: TorchDataLoader) -> None:
         self.ori_loader = loader
-        self.loader: Iterator | None = None
 
     def __iter__(self) -> Iterator:
         return iter(self.ori_loader)
-
-    def next(self) -> Any:
-        if self.loader is None:
-            self.reset()
-        assert self.loader is not None
-        return next(self.loader, None)
-
-    def reset(self) -> None:
-        self.loader = iter(self)
 
 
 class CUDAPrefetcher(CPUPrefetcher):
@@ -127,12 +118,8 @@ class CUDAPrefetcher(CPUPrefetcher):
             with torch.cuda.stream(self.stream):
                 for key, value in batch.items():
                     if isinstance(value, torch.Tensor):
-                        batch[key] = value.to(
-                            device=self.stream.device,
-                            memory_format=self.memory_format
-                            if value.ndim == 4
-                            else torch.preserve_format,
-                            non_blocking=True,
+                        batch[key] = batch_to_device(
+                            value, self.stream.device, self.memory_format
                         )
             consumer = torch.cuda.current_stream(self.stream.device)
             consumer.wait_stream(self.stream)

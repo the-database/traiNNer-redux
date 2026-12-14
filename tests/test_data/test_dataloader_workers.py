@@ -80,7 +80,7 @@ def test_workers_get_one_thread_and_all_batches(
         batch_size=4,
         num_workers=4,
         multiprocessing_context=parallel_spawn_context(),
-        worker_init_fn=partial(worker_init_fn, num_workers=4, rank=0, seed=None),
+        worker_init_fn=partial(worker_init_fn, rank=0, seed=None),
     )
     batches = list(loader)
     assert torch.cat([b["i"] for b in batches]).tolist() == list(range(64))
@@ -102,3 +102,35 @@ def test_parallel_spawn_only_on_windows() -> None:
 
 def test_disable_power_throttling() -> None:
     assert disable_power_throttling() == (sys.platform == "win32")
+
+
+def test_ranks_and_workers_draw_different_numbers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import random
+
+    import traiNNer.data
+    from traiNNer.utils.rng import RNG
+
+    # run worker_init_fn here without changing this process's signals, threads
+    # or global seeds
+    monkeypatch.setattr(traiNNer.data.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(traiNNer.data, "limit_worker_threads", lambda: None)
+    monkeypatch.setattr(traiNNer.data.np.random, "seed", lambda _: None)
+    monkeypatch.setattr(random, "seed", lambda _: None)
+
+    def draws(seed: list[int]) -> list[float]:
+        monkeypatch.setattr(RNG, "_rng", None)
+        RNG.init_rng(seed)
+        return RNG.get_rng().random(3).tolist()
+
+    def worker_draws(rank: int, worker_id: int) -> list[float]:
+        # a forked worker inherits the parent's generator
+        worker_init_fn(worker_id, rank=rank, seed=1234)
+        return RNG.get_rng().random(3).tolist()
+
+    streams = [draws([1234, 0]), draws([1234, 1])]
+    streams += [worker_draws(rank, w) for rank in (0, 1) for w in (0, 1)]
+    assert len({tuple(s) for s in streams}) == len(streams)
+    # and the same seed repeats
+    assert worker_draws(1, 1) == streams[-1]

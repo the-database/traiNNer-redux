@@ -1,13 +1,14 @@
 import posixpath
+import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from os import path as osp
 
 import numpy as np
 
+from traiNNer.dataset_files import is_image_name, is_sidecar
 from traiNNer.utils import get_root_logger, scandir
 from traiNNer.utils.zip_util import (
-    is_image_name,
     is_zip_archive,
     list_zip_members,
     make_zip_path,
@@ -165,32 +166,6 @@ def _stray_root_images_hint(
     return "".join(notes)
 
 
-# Files that sit next to images but are never images. They are left out before
-# pairing. Everything else is kept: the loader reads images by their content,
-# not their extension, so a file isn't dropped just for an unfamiliar extension.
-_SIDECAR_NAMES = ("thumbs.db", "desktop.ini", "license", "readme", "copying")
-_SIDECAR_EXTS = (
-    ".txt",
-    ".md",
-    ".json",
-    ".csv",
-    ".yml",
-    ".yaml",
-    ".xml",
-    ".ini",
-    ".db",
-    ".log",
-)
-
-
-def _is_sidecar(name: str) -> bool:
-    # folder scans on Windows use backslashes
-    base = posixpath.basename(name.replace("\\", "/")).lower()
-    return (
-        base in _SIDECAR_NAMES or base.startswith(".") or base.endswith(_SIDECAR_EXTS)
-    )
-
-
 def _templated_stem(stem: str, filename_tmpl: str) -> str:
     stem_dir = posixpath.dirname(stem)
     templated = filename_tmpl.format(posixpath.basename(stem))
@@ -270,67 +245,148 @@ def generate_frame_indices(
     return indices
 
 
+# " (h,w,c)" and an optional compression level after an image name
+_META_INFO_SHAPE = re.compile(r" \((\d+),(\d+),\d+\)(?: \S+)?$")
+
+
+def read_meta_info_sizes(path: str) -> list[tuple[str, tuple[int, int] | None]]:
+    """The image names in a meta_info file, each with its (width, height) if
+    the line gives one.
+
+    A line is a name relative to the dataroot folder, optionally followed by
+    `` (h,w,c)`` and a compression level, as ``create_lmdb.py`` writes them.
+    Names may contain spaces and subfolders; blank lines are skipped.
+    """
+    entries: list[tuple[str, tuple[int, int] | None]] = []
+    try:
+        with open(path, encoding="utf-8-sig") as fin:
+            lines = fin.read().splitlines()
+    except UnicodeDecodeError as err:
+        raise ValueError(f"{path} isn't UTF-8 text. Save it as UTF-8.") from err
+    for raw_line in lines:
+        line = raw_line.rstrip()
+        if not line:
+            continue
+        match = _META_INFO_SHAPE.search(line)
+        if match is None:
+            entries.append((line, None))
+        else:
+            h, w = int(match.group(1)), int(match.group(2))
+            entries.append((line[: match.start()], (w, h)))
+    return entries
+
+
+def read_meta_info(path: str) -> list[str]:
+    """The image names in a meta_info file; see ``read_meta_info_sizes``."""
+    return [name for name, _ in read_meta_info_sizes(path)]
+
+
+def lmdb_image_sizes(folders: list[str]) -> dict[str, tuple[int, int]]:
+    """(width, height) of every image in these LMDB folders, by image path,
+    from each folder's ``meta_info.txt``."""
+    sizes = {}
+    for folder in folders:
+        for name, size in read_meta_info_sizes(osp.join(folder, "meta_info.txt")):
+            if size is not None:
+                sizes[lmdb_image_path(folder, osp.splitext(name)[0])] = size
+    return sizes
+
+
+def lmdb_keys(folder: str) -> list[str]:
+    """Return the image keys of an LMDB made by ``create_lmdb.py``.
+
+    The keys come from the ``meta_info.txt`` next to ``data.mdb``: each key is
+    the image name there without its extension.
+    """
+    if not folder.rstrip("/\\").lower().endswith(".lmdb"):
+        raise ValueError(f"LMDB folder {folder} should end with '.lmdb'.")
+    return [
+        osp.splitext(name)[0]
+        for name in read_meta_info(osp.join(folder, "meta_info.txt"))
+    ]
+
+
+def lmdb_image_path(folder: str, key: str) -> str:
+    """Path of one LMDB image: the LMDB folder and the key, joined by ``/``.
+
+    ``LmdbBackend`` splits it back into database and key, so images from several
+    LMDB folders can share one path list.
+    """
+    return f"{folder}/{key}"
+
+
+def _warn_stem_clashes(names: list[str], folder: str) -> None:
+    """Warn about images that differ only in extension, such as 0001.png and
+    0001.jpg: only one of each pairs."""
+    seen: dict[str, str] = {}
+    clashes: list[tuple[str, str]] = []
+    for name in names:
+        if not is_image_name(name):
+            continue
+        stem = osp.splitext(name)[0]
+        if stem in seen:
+            clashes.append((seen[stem], name))
+        else:
+            seen[stem] = name
+    if clashes:
+        first, second = clashes[0]
+        get_root_logger().warning(
+            "Images in %s that differ only in extension: only one of each is "
+            "used (%d clashes, such as %s and %s). Rename or remove one of each.",
+            folder,
+            len(clashes),
+            first,
+            second,
+        )
+
+
+def check_folder_pairs(input_folders: list[str], gt_folders: list[str]) -> None:
+    """Paired dataroots pair up by position, so both lists need one entry each."""
+    if len(input_folders) != len(gt_folders):
+        raise ValueError(
+            f"dataroot_lq has {len(input_folders)} folders and dataroot_gt "
+            f"{len(gt_folders)}; list them in matching pairs."
+        )
+
+
 def paired_paths_from_lmdb(
     folders: tuple[list[str], list[str]], keys: tuple[str, str]
 ) -> list[dict[str, str]]:
-    """Generate paired paths from LMDB files for multiple folder pairs, optimized for large datasets.
+    """Generate paired paths from LMDB folders, one input/GT folder pair at a time.
 
     Args:
-        folders (tuple[list[str], list[str]]): Two lists of folder paths.
-            The first list is for input folders, and the second is for GT folders.
-        keys (tuple[list[str], list[str]]): Two lists of keys identifying folders.
-            The first list corresponds to input folders, and the second to GT folders.
-            Note that these keys are different from LMDB keys.
+        folders (tuple[list[str], list[str]]): Input folders and GT folders,
+            paired by position.
+        keys (tuple[str, str]): Names of the input and GT roles, such as
+            ``("lq", "gt")``. They name the dict entries (``lq_path``,
+            ``gt_path``) and are different from LMDB keys.
 
     Returns:
-        list[dict[str, str]]: A list of dictionaries containing paired LMDB paths.
+        list[dict[str, str]]: One dict per pair, holding paths built by
+        ``lmdb_image_path``.
     """
     input_folders, gt_folders = folders
     input_key, gt_key = keys
+
+    check_folder_pairs(input_folders, gt_folders)
+
     paired_paths = []
-
-    assert len(input_folders) == len(gt_folders), (
-        "The lengths of input_folders and gt_folders must be the same."
-    )
-
-    def process_folder_pair(
-        input_folder: str, gt_folder: str, input_key: str, gt_key: str
-    ) -> list[dict[str, str]]:
-        if not (input_folder.endswith(".lmdb") and gt_folder.endswith(".lmdb")):
+    for input_folder, gt_folder in zip(input_folders, gt_folders, strict=True):
+        input_lmdb_keys = lmdb_keys(input_folder)
+        gt_lmdb_keys = set(lmdb_keys(gt_folder))
+        if set(input_lmdb_keys) != gt_lmdb_keys:
             raise ValueError(
-                f"{input_key} folder and {gt_key} folder should both be in LMDB formats. "
-                f"Received {input_key}: {input_folder}; {gt_key}: {gt_folder}"
+                f"Keys in {input_key} LMDB {input_folder} and {gt_key} LMDB "
+                f"{gt_folder} are different. LMDB pairs need the same file names "
+                "(filename_tmpl doesn't apply)."
             )
-
-        input_meta_file = osp.join(input_folder, "meta_info.txt")
-        gt_meta_file = osp.join(gt_folder, "meta_info.txt")
-
-        with open(input_meta_file) as fin_input, open(gt_meta_file) as fin_gt:
-            input_lmdb_keys = {line.split(".")[0] for line in fin_input}
-            gt_lmdb_keys = {line.split(".")[0] for line in fin_gt}
-
-        if input_lmdb_keys != gt_lmdb_keys:
-            raise ValueError(
-                f"Keys in {input_key}_folder and {gt_key}_folder are different."
-            )
-
-        return [
-            {f"{input_key}_path": lmdb_key, f"{gt_key}_path": lmdb_key}
+        paired_paths.extend(
+            {
+                f"{input_key}_path": lmdb_image_path(input_folder, lmdb_key),
+                f"{gt_key}_path": lmdb_image_path(gt_folder, lmdb_key),
+            }
             for lmdb_key in sorted(input_lmdb_keys)
-        ]
-
-    with ThreadPoolExecutor() as executor:
-        future_paths = executor.map(
-            process_folder_pair,
-            input_folders,
-            gt_folders,
-            input_key,
-            gt_key,
         )
-
-        for paths in future_paths:
-            paired_paths.extend(paths)
-
     return paired_paths
 
 
@@ -354,8 +410,8 @@ def paired_paths_from_meta_info_file(
     Args:
         folders (tuple[list[str], list[str]]): Two lists of folder paths.
             The first list is for input folders, and the second is for GT folders.
-        keys (tuple[list[str], list[str]]): Two lists of keys identifying folders.
-            The first list corresponds to input folders, and the second to GT folders.
+        keys (tuple[str, str]): The input key and the GT key, such as
+            ``("lq", "gt")``. They name the path entries in the returned dicts.
         meta_info_file (str): Path to the meta information file.
         filename_tmpl (str): Template for each filename. Note that the
             template excludes the file extension. Usually the filename_tmpl is
@@ -368,29 +424,25 @@ def paired_paths_from_meta_info_file(
     input_key, gt_key = keys
     paired_paths = []
 
-    assert len(input_folders) == len(gt_folders), (
-        "The lengths of input_folders and gt_folders must be the same."
-    )
+    check_folder_pairs(input_folders, gt_folders)
 
-    with open(meta_info_file) as fin:
-        gt_names = [line.strip().split(" ")[0] for line in fin]
+    gt_names = read_meta_info(meta_info_file)
 
-    def process_paths(
-        input_folder: str, gt_folder: str, input_key: str, gt_key: str
-    ) -> list[dict[str, str]]:
+    def process_paths(input_folder: str, gt_folder: str) -> list[dict[str, str]]:
         paths = []
         for gt_name in gt_names:
-            basename, ext = osp.splitext(osp.basename(gt_name))
-            input_name = f"{filename_tmpl.format(basename)}{ext}"
+            subfolder, name = posixpath.split(gt_name.replace("\\", "/"))
+            basename, ext = osp.splitext(name)
+            input_name = posixpath.join(
+                subfolder, f"{filename_tmpl.format(basename)}{ext}"
+            )
             input_path = osp.join(input_folder, input_name)
             gt_path = osp.join(gt_folder, gt_name)
             paths.append({f"{input_key}_path": input_path, f"{gt_key}_path": gt_path})
         return paths
 
     with ThreadPoolExecutor() as executor:
-        results = executor.map(
-            process_paths, input_folders, gt_folders, input_key, gt_key
-        )
+        results = executor.map(process_paths, input_folders, gt_folders)
 
     for res in results:
         paired_paths.extend(res)
@@ -408,8 +460,8 @@ def paired_paths_from_folder(
     Args:
         folders (tuple[list[str], list[str]]): Two lists of folder paths.
             The first list is for input folders, and the second is for GT folders.
-        keys (tuple[list[str], list[str]]): Two lists of keys identifying folders.
-            The first list corresponds to input folders, and the second to GT folders.
+        keys (tuple[str, str]): The input key and the GT key, such as
+            ``("lq", "gt")``. They name the path entries in the returned dicts.
         filename_tmpl (str): Template for each filename. Note that the template
             excludes the file extension. Usually, the filename_tmpl is for files
             in the input folders.
@@ -420,6 +472,7 @@ def paired_paths_from_folder(
     input_folders, gt_folders = folders
     input_key, gt_key = keys
     paired_paths = []
+    check_folder_pairs(input_folders, gt_folders)
 
     input_is_zip = [is_zip_archive(f) for f in input_folders]
     gt_is_zip = [is_zip_archive(f) for f in gt_folders]
@@ -463,7 +516,7 @@ def paired_paths_from_folder(
         gt_is_zip,
         input_scans,
         gt_scans,
-        strict=False,
+        strict=True,
     ):
         if input_folder == gt_folder:
             logger = get_root_logger()
@@ -478,8 +531,8 @@ def paired_paths_from_folder(
         # pair. Leave them out on both sides: with "{}" a sidecar on one side would
         # count as a missing file, and with a template one could take an image's
         # stem (0001x4.txt next to 0001x4.png).
-        gt_names = [name for name in gt_scan if not _is_sidecar(name)]
-        input_names = [name for name in input_scan if not _is_sidecar(name)]
+        gt_names = [name for name in gt_scan if not is_sidecar(name)]
+        input_names = [name for name in input_scan if not is_sidecar(name)]
         for names, folder in ((gt_names, gt_folder), (input_names, input_folder)):
             if names and not any(is_image_name(name) for name in names):
                 get_root_logger().warning(
@@ -490,6 +543,7 @@ def paired_paths_from_folder(
                     folder,
                     ", ".join(sorted(names)[:3]) + (", ..." if len(names) > 3 else ""),
                 )
+            _warn_stem_clashes(names, folder)
 
         # Scoring tries many wrapper combinations, and each side has only a few
         # wrappers, so build each side's map once per wrapper. On a 200k-file zip
@@ -647,6 +701,9 @@ def paired_paths_from_folder(
 def paths_from_folder(folder: str) -> list[str]:
     """Generate paths from a folder or uncompressed (Store) ZIP archive.
 
+    Sidecar files such as Thumbs.db or a caption next to each image are left
+    out, the same as for paired folders.
+
     Args:
         folder (str): Folder path or ``.zip`` archive path.
 
@@ -654,38 +711,27 @@ def paths_from_folder(folder: str) -> list[str]:
         list[str]: Sorted list of file paths (or virtual ZIP paths).
     """
     if is_zip_archive(folder):
-        return [make_zip_path(folder, rel) for rel in list_zip_members(folder)]
+        return [
+            make_zip_path(folder, rel)
+            for rel in list_zip_members(folder)
+            if not is_sidecar(rel)
+        ]
     paths = sorted(scandir(folder, recursive=True))
-    paths = [osp.join(folder, path) for path in paths]
-    return paths
+    return [osp.join(folder, path) for path in paths if not is_sidecar(path)]
 
 
 def paths_from_lmdb(folders: list[str]) -> list[str]:
-    """Generate flattened list of paths from multiple LMDB folders.
+    """Generate the image paths of one or more LMDB folders.
 
     Args:
-        folders (list[str]): List of LMDB folder paths.
+        folders (list[str]): LMDB folder paths.
 
     Returns:
-        list[str]: Flattened list of paths from all LMDB folders.
+        list[str]: Paths built by ``lmdb_image_path``, folder by folder.
     """
-
-    def process_folder(folder: str) -> list[str]:
-        if not folder.endswith(".lmdb"):
-            raise ValueError(f"Folder {folder} should be in LMDB format.")
-
-        meta_info_file = osp.join(folder, "meta_info.txt")
-        with open(meta_info_file) as fin:
-            return [line.split(".")[0] for line in fin]
-
-    with ThreadPoolExecutor() as executor:
-        paths = [
-            path
-            for folder_paths in executor.map(process_folder, folders)
-            for path in folder_paths
-        ]
-
-    return paths
+    return [
+        lmdb_image_path(folder, key) for folder in folders for key in lmdb_keys(folder)
+    ]
 
 
 def generate_gaussian_kernel(kernel_size: int = 13, sigma: float = 1.6) -> np.ndarray:

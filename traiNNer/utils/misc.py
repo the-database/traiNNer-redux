@@ -11,6 +11,7 @@ from typing import Any
 import torch
 from rich import print
 
+from traiNNer.dataset_files import is_hidden
 from traiNNer.utils.dist_util import master_only
 from traiNNer.utils.options import struct2dict
 from traiNNer.utils.redux_options import ReduxOptions
@@ -65,7 +66,7 @@ def make_exp_dirs(opt: ReduxOptions, is_resume: bool = False) -> None:
             ("strict_load" in key)
             or ("pretrain_network" in key)
             or ("resume_state" in key)
-            or ("ignore_reusme_networks" in key)
+            or ("ignore_resume_networks" in key)
             or ("param_key" in key)
         ):
             continue
@@ -80,6 +81,9 @@ def scandir(
     full_path: bool = False,
 ) -> Generator[str]:
     """Scan a directory to find the interested files.
+
+    Entries whose name starts with a dot (``.DS_Store``, ``._x.png``, ``.git``)
+    are skipped, files and folders alike.
 
     Args:
         dir_path (str): Path of the directory.
@@ -99,7 +103,10 @@ def scandir(
         dir_path: str, suffix: str | tuple[str] | None, recursive: bool
     ) -> Generator[str]:
         for entry in os.scandir(dir_path):
-            if not entry.name.startswith(".") and entry.is_file():
+            # dot entries (.DS_Store, ._x.png, .git) are metadata, never data
+            if is_hidden(entry.name):
+                continue
+            if entry.is_file():
                 if full_path:
                     return_path = entry.path
                 else:
@@ -109,10 +116,8 @@ def scandir(
 
                 if suffix is None or return_path.endswith(suffix):
                     yield return_path
-            elif recursive:
+            elif recursive and entry.is_dir():
                 yield from _scandir(entry.path, suffix=suffix, recursive=recursive)
-            else:
-                continue
 
     return _scandir(dir_path, suffix=suffix, recursive=recursive)
 

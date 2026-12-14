@@ -33,6 +33,11 @@ class RealESRGANPairedDataset(BaseDataset):
         self.otf_dataset = RealESRGANDataset(deepcopy(opt))
         self.paired_dataset = PairedImageDataset(deepcopy(opt))
 
+    def keep_uint8(self) -> None:
+        super().keep_uint8()
+        self.otf_dataset.keep_uint8()
+        self.paired_dataset.keep_uint8()
+
     def __getitem__(self, index: int) -> DataFeed:
         paired = self.paired_dataset[index]
         otf = self.otf_dataset[index]
@@ -42,7 +47,8 @@ class RealESRGANPairedDataset(BaseDataset):
         return paired | otf  # type: ignore
 
     def __len__(self) -> int:
-        return len(self.otf_dataset)
+        # The paired side drops GT images without an LQ, so it can be shorter.
+        return min(len(self.otf_dataset), len(self.paired_dataset))
 
     @property
     def label(self) -> str:

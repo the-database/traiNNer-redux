@@ -36,7 +36,6 @@ datasets:
       datasets/train/dataset1/lr,
       datasets/train/dataset1/lr2
     ]
-    # meta_info: data/meta_info/dataset1.txt
 
     %otf2%
 

@@ -1,5 +1,4 @@
 import os
-import shutil
 import warnings
 from collections import OrderedDict
 from os import path as osp
@@ -22,6 +21,7 @@ from traiNNer.losses import build_loss
 from traiNNer.models.base_model import BaseModel
 from traiNNer.utils import get_root_logger, imwrite, tensor2img
 from traiNNer.utils.amp_util import make_grad_scaler, update_grad_scaler
+from traiNNer.utils.img_util import batch_to_device
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import loss_type_to_label
 from traiNNer.utils.redux_options import ReduxOptions
@@ -46,6 +46,12 @@ class AEModel(BaseModel):
         )
         self.amp_dtype = torch.bfloat16 if self.opt.amp_bf16 else torch.float16
         self.use_compile = self.opt.use_compile
+        # these compile modes record the network as CUDA graphs (see SRModel)
+        self._compile_uses_cudagraphs = self.use_compile and self.opt.compile_mode in (
+            "reduce-overhead",
+            "max-autotune",
+        )
+        self._cudagraph_new_update = self._compile_uses_cudagraphs
 
         # define network
         assert opt.network_ae is not None
@@ -269,17 +275,9 @@ class AEModel(BaseModel):
 
     def feed_data(self, data: DataFeed) -> None:
         assert "lq" in data
-        self.lq = data["lq"].to(
-            self.device,
-            memory_format=self.memory_format,
-            non_blocking=True,
-        )
+        self.lq = batch_to_device(data["lq"], self.device, self.memory_format)
         if "gt" in data:
-            self.gt = data["gt"].to(
-                self.device,
-                memory_format=self.memory_format,
-                non_blocking=True,
-            )
+            self.gt = batch_to_device(data["gt"], self.device, self.memory_format)
 
     def optimize_parameters(
         self,
@@ -293,6 +291,14 @@ class AEModel(BaseModel):
         assert self.net_ae is not None
 
         n_samples = self.gt.shape[0]
+
+        if self._cudagraph_new_update:
+            # A new optimizer update begins: torch.compile's CUDA graphs may now
+            # reuse the memory of the last update's outputs. Marked once per
+            # update, not per microbatch, because the gradients accumulated over
+            # the update's microbatches live in that memory too.
+            torch.compiler.cudagraph_mark_step_begin()
+        self._cudagraph_new_update = apply_gradient and self._compile_uses_cudagraphs
 
         with torch.autocast(
             device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp
@@ -405,7 +411,9 @@ class AEModel(BaseModel):
         gt_key = "img2"
 
         for val_data in dataloader:
-            img_name = osp.splitext(osp.basename(val_data["gt_path"][0]))[0]
+            img_name = osp.basename(
+                dataloader.dataset.strip_extension(val_data["gt_path"][0])
+            )
             self.feed_data(val_data)
             self.test()
 
@@ -455,7 +463,7 @@ class AEModel(BaseModel):
                         save_img_dir = osp.join(
                             self.opt.path.visualization,
                             osp.relpath(
-                                osp.splitext(gt_path)[0],
+                                dataloader.dataset.strip_extension(gt_path),
                                 matching_root,
                             ),
                         )
@@ -483,7 +491,9 @@ class AEModel(BaseModel):
                     assert save_img_dir is not None
                     gt_img_target_path = osp.join(save_img_dir, f"{img_name}_gt.png")
                     if not os.path.exists(gt_img_target_path):
-                        shutil.copy(val_data["gt_path"][0], gt_img_target_path)
+                        dataloader.dataset.save_source_image(
+                            val_data["gt_path"][0], gt_img_target_path
+                        )
 
             if pbar is not None:
                 pbar.update(1)

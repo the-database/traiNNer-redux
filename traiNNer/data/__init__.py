@@ -3,10 +3,12 @@ import random
 import signal
 from functools import partial
 from os import path as osp
+from typing import Any
 
 import numpy as np
 import torch
 import torch.utils.data
+from torch.utils.data import default_collate
 from torch.utils.data.dataset import Dataset
 
 from traiNNer.data.base_dataset import BaseDataset
@@ -15,6 +17,7 @@ from traiNNer.data.parallel_spawn import parallel_spawn_context
 from traiNNer.data.prefetch_dataloader import DataLoader, PrefetchDataLoader
 from traiNNer.utils import get_root_logger, scandir
 from traiNNer.utils.dist_util import get_dist_info
+from traiNNer.utils.img_util import same_dtype
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.rng import RNG
@@ -98,6 +101,7 @@ def build_dataloader(
             multiplier = 1 if num_gpu == 0 else num_gpu
             batch_size = dataset_opt.batch_size_per_gpu * multiplier
             num_workers = dataset_opt.num_worker_per_gpu * multiplier
+        dataloader_args: DataLoaderArgs
         if batch_sampler is not None:
             dataloader_args = {
                 "dataset": dataset,
@@ -115,9 +119,12 @@ def build_dataloader(
             }
             if sampler is None:
                 dataloader_args["shuffle"] = True
+        if isinstance(dataset, BaseDataset):
+            # Before the workers start: spawned ones get a pickled copy.
+            dataset.keep_uint8()
+            dataloader_args["collate_fn"] = collate_images
         dataloader_args["worker_init_fn"] = partial(
             worker_init_fn,
-            num_workers=num_workers,
             rank=rank,
             seed=seed,
         )
@@ -159,6 +166,18 @@ def build_dataloader(
         return DataLoader(**dataloader_args)
 
 
+def collate_images(batch: list[Any]) -> Any:
+    """default_collate, after making the uint8 images of a key float32 when other
+    samples in the batch have 16-bit or float ones (see same_dtype)."""
+    if isinstance(batch[0], dict):
+        for key, value in batch[0].items():
+            if isinstance(value, torch.Tensor):
+                values = same_dtype([sample[key] for sample in batch])
+                for sample, v in zip(batch, values, strict=True):
+                    sample[key] = v
+    return default_collate(batch)
+
+
 def limit_worker_threads() -> None:
     """Run one thread per library in a DataLoader worker.
 
@@ -177,7 +196,6 @@ def limit_worker_threads() -> None:
 
 def worker_init_fn(
     worker_id: int,
-    num_workers: int,
     rank: int,
     seed: int | None,
 ) -> None:
@@ -186,8 +204,9 @@ def worker_init_fn(
     limit_worker_threads()
     if seed is None:
         return
-    # Set the worker seed to num_workers * rank + worker_id + seed
-    worker_seed = num_workers * rank + worker_id + seed
-    np.random.seed(worker_seed)  # noqa: NPY002
-    random.seed(worker_seed)
-    RNG.init_rng(worker_seed)
+    # Distinct from every other worker's and from the ranks' own [seed, rank].
+    worker_seed = [seed, rank, worker_id + 1]
+    legacy_seed = int(np.random.SeedSequence(worker_seed).generate_state(1)[0])
+    np.random.seed(legacy_seed)  # noqa: NPY002
+    random.seed(legacy_seed)
+    RNG.reseed(worker_seed)

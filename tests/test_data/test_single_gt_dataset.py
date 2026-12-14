@@ -1,4 +1,5 @@
 from os import path as osp
+from pathlib import Path
 
 import msgspec
 from traiNNer.data.single_gt_dataset import SingleGtDataset
@@ -77,3 +78,32 @@ phase: train
         assert "divisible by scale" in str(e)
     else:
         raise AssertionError("expected AssertionError for gt_size=127 with scale=4")
+
+
+def test_single_gt_dataset_leaves_out_sidecar_files(tmp_path: Path) -> None:
+    hr = tmp_path / "hr"
+    (hr / "sub").mkdir(parents=True)
+    for name in ("0001.png", "sub/0002.webp"):
+        (hr / name).write_bytes(b"")
+    # sidecars next to the images, left out like in paired datasets
+    for name in ("0001.txt", "sub/0002.json", "Thumbs.db", "readme", "meta.yml"):
+        (hr / name).write_bytes(b"")
+    opt = msgspec.yaml.decode(
+        f"""
+name: Sidecars
+type: SingleGtDataset
+dataroot_gt: [{hr.as_posix()}]
+io_backend:
+    type: disk
+scale: 4
+gt_size: 128
+phase: train
+""",
+        type=DatasetOptions,
+        strict=True,
+    )
+    dataset = SingleGtDataset(opt)
+    assert sorted(Path(p).relative_to(hr).as_posix() for p in dataset.paths) == [
+        "0001.png",
+        "sub/0002.webp",
+    ]

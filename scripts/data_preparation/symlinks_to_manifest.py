@@ -15,9 +15,10 @@ symlink folders did.
         --gt datasets/train/mix/hr --lq datasets/train/mix/lr -o datasets/train/mix.tsv
 
 Files are paired by their path below ``--gt`` and ``--lq`` without the extension,
-the same way folder datasets pair them. Links are followed to their final target,
-and pairs that resolve to the same two files are counted together. Regular files
-count once. The group column is the folder the HR target sits in (``--group gt``, the
+the same way folder datasets pair them, and files and folders whose name starts
+with a dot are skipped, as there. Links are followed to their final target, and
+pairs that resolve to the same two files are counted together. Regular files count
+once. The group column is the folder the HR target sits in (``--group gt``, the
 default), the LR target's folder (``--group lq``), or left out (``--group none``),
 written relative to the folder all those targets share. The dataset only uses it to
 log each group's share of an epoch.
@@ -32,20 +33,22 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-IMAGE_EXTS = {
-    ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".avif", ".jxl", ".v",
-}  # fmt: skip
+# Use the traiNNer next to this script, not an older installed copy.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from traiNNer.dataset_files import is_image_name, walk
 
 
 def scan(root: str) -> dict[str, str]:
-    """Image files below ``root``, keyed by relative path without extension."""
+    """Image files below ``root``, keyed by relative path without extension. Files
+    and folders whose name starts with a dot are left out, as training leaves them
+    out."""
     out: dict[str, str] = {}
-    for dirpath, _, filenames in os.walk(root, followlinks=True):
+    for dirpath, filenames in walk(root, followlinks=True):
         rel_dir = os.path.relpath(dirpath, root)
         for name in filenames:
-            stem, ext = os.path.splitext(name)
-            if ext.lower() not in IMAGE_EXTS:
+            if not is_image_name(name):
                 continue
+            stem = os.path.splitext(name)[0]
             key = stem if rel_dir == "." else f"{rel_dir}/{stem}".replace(os.sep, "/")
             path = os.path.join(dirpath, name)
             if key in out:
@@ -134,7 +137,17 @@ def write(
     base = str(out.resolve().parent)
 
     def fmt(p: str) -> str:
-        return os.path.relpath(p, base) if relative else p
+        if not relative:
+            return p
+        try:
+            return os.path.relpath(p, base)
+        except ValueError:
+            # Windows: no relative path leads to another drive.
+            sys.exit(
+                f"Error: --relative can't write {p} relative to {base}, because "
+                "they're on different drives. Save the manifest on the same drive "
+                "as the images, or leave out --relative."
+            )
 
     lines = [
         "# count\tlq_path\tgt_path" + ("\tgroup" if group != "none" else ""),
@@ -171,7 +184,8 @@ def main() -> None:
     parser.add_argument(
         "--relative",
         action="store_true",
-        help="write paths relative to the manifest's folder instead of absolute",
+        help="write paths relative to the manifest's folder instead of absolute "
+        "(on Windows, the images must be on the same drive as the manifest)",
     )
     parser.add_argument(
         "--overwrite", action="store_true", help="replace an existing manifest"

@@ -17,7 +17,6 @@ extensions = ["myst_parser", "sphinx_toolbox.sidebar_links", "sphinx_toolbox.git
 
 github_username = author
 github_repository = project
-templates_path = ["_templates"]
 exclude_patterns = []
 
 

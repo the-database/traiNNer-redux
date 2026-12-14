@@ -22,7 +22,12 @@ class DatasetOptions(StrictStruct):
         ),
     ]
     type: str
-    io_backend: dict[str, Any] = field(default_factory=lambda: {"type": "disk"})
+    io_backend: Annotated[
+        dict[str, Any],
+        Meta(
+            description="Where the dataset's images are read from. `{type: disk}` reads image files, folders and .zip archives. `{type: lmdb}` reads LMDBs made by `scripts/data_preparation/create_lmdb.py`: set `dataroot_gt`/`dataroot_lq` to the .lmdb folders. LMDB needs `pip install -e .[lmdb]` and works with PairedImageDataset, SingleImageDataset, SingleGtDataset and RealESRGANDataset."
+        ),
+    ] = field(default_factory=lambda: {"type": "disk"})
     decoded_cache_mib: Annotated[
         int,
         Meta(
@@ -93,6 +98,12 @@ class DatasetOptions(StrictStruct):
             description="Scales grain size and pattern line period, which are set for 3840x2160 HR. Use about 0.5 for 1080p-sized HR of the same content.",
         ),
     ] = 1.0
+    check_image_sizes: Annotated[
+        bool,
+        Meta(
+            description="Check at startup that every training pair can be cropped: each HR image exactly scale times its LR image, and each LR image at least lq_size. Reads every image header, which adds roughly 0.3 ms per pair on each start and resume. Turn it off for very large datasets you have already checked."
+        ),
+    ] = True
     mean: list[float] | None = None
     std: list[float] | None = None
     gt_size: int | tuple[int, int] | None = None
@@ -273,13 +284,13 @@ class DatasetOptions(StrictStruct):
     dataroot_gt: Annotated[
         str | list[str] | None,
         Meta(
-            description="Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.)"
+            description="Path to the HR (high res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.) Files and folders whose name starts with a dot, such as .DS_Store, are skipped, and so are sidecar files such as Thumbs.db, readme.txt or a caption next to each image."
         ),
     ] = None
     dataroot_lq: Annotated[
         str | list[str] | None,
         Meta(
-            description="Path to the LR (low res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.)"
+            description="Path to the LR (low res) images in your training dataset. Specify one or multiple folders or uncompressed (Store / level 0) .zip archives (works with default io_backend type 'disk'; if the HR and LR files only pair without their wrapper folders, wrappers in zips are stripped when they name the same content and differ only in their HR/LR role, such as hr/ vs lr/, ds/hr/ vs ds/lr/, train_HR/ vs train_LR/, frames/ vs frames_lr/, HR/ vs LR/x4/, or DIV2K_train_HR/ vs DIV2K_train_LR_bicubic/X4/ (the DIV2K and Flickr2K unknown, mild, difficult and wild tracks too). Other layouts, such as REDS train_sharp/ vs train_sharp_bicubic/X4/ or BasicSR's _sub folders, are not stripped: re-create those archives without the wrapper folder.) Files and folders whose name starts with a dot, such as .DS_Store, are skipped, and so are sidecar files such as Thumbs.db, readme.txt or a caption next to each image."
         ),
     ] = None
     lq_resize_mode: Annotated[
@@ -288,7 +299,12 @@ class DatasetOptions(StrictStruct):
             description="If set, synthesize LQ from GT on the GPU each batch using this resize mode. Intended for GT-only datasets such as `SingleGtDataset`. Skips all other degradations, so it runs faster and is simpler to configure than the full on-the-fly (`high_order_degradation`) pipeline when you only need a plain downsample."
         ),
     ] = None
-    meta_info: str | None = None
+    meta_info: Annotated[
+        str | None,
+        Meta(
+            description="Path to a text file listing the images to use instead of every image in the dataroot folders. Each line is an image path relative to each folder (`dataroot_gt` for paired datasets, whose LQ names follow `filename_tmpl`), optionally followed by ` (h,w,c)` and a compression level as in the `meta_info.txt` that `create_lmdb.py` writes. Blank lines are skipped."
+        ),
+    ] = None
     manifest: Annotated[
         str | None,
         Meta(
@@ -502,11 +518,11 @@ class TrainOptions(StrictStruct):
         ),
     ] = -1
     restart_scheduler: Annotated[
-        bool,
+        bool | None,
         Meta(
-            description="When resuming, if restart_scheduler is true then the scheduler is recreated using the schedule in the training config. If restart_scheduler is false then scheduler is read from saved state and training config schedule is ignored."
+            description="Deprecated and ignored; delete it from the config. A resume always continues the scheduler from its saved progress with the settings in the training config (such as milestones, T_max and the optimizer lr), logs the changed settings as warnings, and recomputes the learning rate for the resumed iteration. WarmupStableDecayLR changes are only reported when they change the learning rate at the resumed iteration, and a change to warmup_iter alone is not detected."
         ),
-    ] = False
+    ] = None
     scheduler: Annotated[
         dict[str, Any] | None,
         Meta(
@@ -604,7 +620,8 @@ class ValOptions(StrictStruct):
     tile_overlap: Annotated[
         int,
         Meta(
-            description="Tile overlap to use during validation, larger is slower but reduces tile seams."
+            ge=0,
+            description="Tile overlap to use during validation, larger is slower but reduces tile seams. Must be 0 or more, and smaller than tile_size when tiling is on.",
         ),
     ] = 0
     val_freq: Annotated[
@@ -624,6 +641,15 @@ class ValOptions(StrictStruct):
         ),
     ] = None
     pbar: bool = True
+
+    def __post_init__(self) -> None:
+        # Tiles advance by tile_size - tile_overlap, so the stride must be positive.
+        if self.tile_size > 0 and self.tile_overlap >= self.tile_size:
+            raise ValueError(
+                f"tile_overlap ({self.tile_overlap}) must be smaller than tile_size "
+                f"({self.tile_size}). Lower tile_overlap, raise tile_size, or set "
+                f"tile_size to 0 to turn tiling off."
+            )
 
 
 class LogOptions(StrictStruct):
@@ -937,3 +963,23 @@ class ReduxOptions(StrictStruct):
 
     find_unused_parameters: bool = False
     contents: str | None = None
+
+
+# ReduxOptions fields that the code fills in from the command line (--auto_resume,
+# --watch, --start-iter, --launcher) and the run; yaml_load rejects them in a config,
+# and the schema leaves them out.
+INTERNAL_FIELDS = frozenset(
+    {
+        "auto_resume",
+        "watch",
+        "start_iter",
+        "launcher",
+        "dist",
+        "rank",
+        "world_size",
+        "is_train",
+        "root_path",
+        "switch_iter_per_epoch",
+        "contents",
+    }
+)

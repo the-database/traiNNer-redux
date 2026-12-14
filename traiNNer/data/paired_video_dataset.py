@@ -53,8 +53,8 @@ from traiNNer.data.video_degradations import (
     DVDDegrader,
     sample_dvd_params,
 )
-from traiNNer.utils.file_client import FileClient
-from traiNNer.utils.img_util import img2rgb, img2tensor, vipsimfrompath
+from traiNNer.dataset_files import VIDEO_FRAME_EXTS, is_hidden
+from traiNNer.utils.img_util import img2rgb, img2tensor, same_dtype, vipsimfrompath
 from traiNNer.utils.logger import get_root_logger
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
@@ -65,13 +65,16 @@ from traiNNer.utils.zip_util import (
     make_zip_path,
 )
 
-_VIDEO_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".v")
-
 
 def _list_video_files(root: str, is_zip: bool) -> list[str]:
     if is_zip:
-        return list_zip_members(root, suffix=_VIDEO_IMAGE_EXTS)
-    return sorted(f for f in os.listdir(root) if f.lower().endswith(_VIDEO_IMAGE_EXTS))
+        return list_zip_members(root, suffix=VIDEO_FRAME_EXTS)
+    # dot files such as macOS "._" twins aren't frames
+    return sorted(
+        f
+        for f in os.listdir(root)
+        if f.lower().endswith(VIDEO_FRAME_EXTS) and not is_hidden(f)
+    )
 
 
 def _join_video_path(root: str, member: str, is_zip: bool) -> str:
@@ -93,6 +96,11 @@ def _video_pair_score(
 class PairedVideoDataset(BaseDataset):
     def __init__(self, opt: DatasetOptions) -> None:
         super().__init__(opt)
+        if self.io_backend_opt["type"] != "disk":
+            raise ValueError(
+                f"Dataset {opt.name}: video datasets read frames from disk, so "
+                f"io_backend type must be disk, not {self.io_backend_opt['type']}."
+            )
 
         self.otf_dvd = opt.recurrent_lq_degradation == "dvd"
         self.content_probs = ContentAugProbs.from_opt(opt)
@@ -128,8 +136,6 @@ class PairedVideoDataset(BaseDataset):
             f"dataroot_gt must be defined for dataset {opt.name}"
         )
 
-        self.file_client = None
-        self.io_backend_opt = opt.io_backend
         self.dataroot_lq = opt.dataroot_lq
         self.dataroot_gt = opt.dataroot_gt
         self.clip_size = opt.clip_size
@@ -845,11 +851,6 @@ class PairedVideoDataset(BaseDataset):
         assert scale is not None
         assert self.clip_size > 0
 
-        if self.file_client is None:
-            self.file_client = FileClient(
-                self.io_backend_opt.pop("type"), **self.io_backend_opt
-            )
-
         lr_paths, _ = self.clips[idx]
         hr_paths = self.clip_hr_paths[idx]
         half_clip = self.clip_size // 2
@@ -943,13 +944,7 @@ class PairedVideoDataset(BaseDataset):
                             self.content_probs.size_scale,
                         )
                         assert img_lq is not None
-                    hr_clip.append(
-                        img2tensor(
-                            img_gt,
-                            from_bgr=False,
-                            float32=True,
-                        )
-                    )
+                    hr_clip.append(self.to_tensor(img_gt))
                 else:
                     assert force_hflip is not None
                     assert force_vflip is not None
@@ -978,28 +973,21 @@ class PairedVideoDataset(BaseDataset):
                 if has_hr:
                     vips_img_gt = vipsimfrompath(hr_paths[hr_offset])
                     img_gt = img2rgb(vips_img_gt.numpy())
-                    hr_clip.append(
-                        img2tensor(
-                            img_gt,
-                            from_bgr=False,
-                            float32=True,
-                        )
-                    )
+                    hr_clip.append(self.to_tensor(img_gt))
 
-            img_lq = img2tensor(
-                img_lq,
-                from_bgr=False,
-                float32=True,
-            )
-            lr_clip.append(img_lq)
+            lr_clip.append(self.to_tensor(img_lq))
 
-        gt_tensor = hr_clip[0] if self.temporal_window == 1 else torch.stack(hr_clip)
+        gt_tensor = (
+            hr_clip[0]
+            if self.temporal_window == 1
+            else torch.stack(same_dtype(hr_clip))
+        )
         center_hr_idx = self.temporal_window // 2
         center_lr_idx = half_clip + center_hr_idx
 
         scene_key = self.index_mapping[idx][0]
         return {
-            "lq": torch.stack(lr_clip),
+            "lq": torch.stack(same_dtype(lr_clip)),
             "gt": gt_tensor,
             "scene_key": scene_key,
             "gt_path": hr_paths[center_hr_idx],

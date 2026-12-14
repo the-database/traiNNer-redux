@@ -5,6 +5,7 @@ import torch
 
 from traiNNer.models.realesrgan_model import RealESRGANModel
 from traiNNer.utils import RNG
+from traiNNer.utils.img_util import batch_to_device
 from traiNNer.utils.redux_options import ReduxOptions
 from traiNNer.utils.registry import MODEL_REGISTRY
 from traiNNer.utils.types import DataFeed
@@ -41,16 +42,16 @@ class RealESRGANPairedModel(RealESRGANModel):
             }
 
             assert "lq" in new_data
-            self.lq = new_data["lq"].to(  # pyright: ignore[reportAttributeAccessIssue]
+            self.lq = batch_to_device(
+                new_data["lq"],  # pyright: ignore[reportArgumentType]
                 self.device,
-                memory_format=self.memory_format,
-                non_blocking=True,
+                self.memory_format,
             )
             if "gt" in new_data:
-                self.gt = new_data["gt"].to(  # pyright: ignore[reportAttributeAccessIssue]
+                self.gt = batch_to_device(
+                    new_data["gt"],  # pyright: ignore[reportArgumentType]
                     self.device,
-                    memory_format=self.memory_format,
-                    non_blocking=True,
+                    self.memory_format,
                 )
 
             # moa

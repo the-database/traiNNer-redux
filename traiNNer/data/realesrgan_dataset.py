@@ -1,6 +1,5 @@
 import math
 import os
-import os.path as osp
 import random
 
 import numpy as np
@@ -14,15 +13,11 @@ from traiNNer.data.content_augment import (
     sample_content_aug,
     to_unit_float,
 )
-from traiNNer.data.data_util import paths_from_folder
+from traiNNer.data.data_util import paths_from_folder, paths_from_lmdb, read_meta_info
 from traiNNer.data.degradations import circular_lowpass_kernel, random_mixed_kernels
 from traiNNer.data.transforms import augment_np, single_random_crop_vips
-from traiNNer.utils import (
-    RNG,
-    FileClient,
-    img2tensor,
-)
-from traiNNer.utils.img_util import img2rgb, vipsimfrompath
+from traiNNer.utils import RNG
+from traiNNer.utils.img_util import img2rgb, vipsimread
 from traiNNer.utils.redux_options import DatasetOptions
 from traiNNer.utils.registry import DATASET_REGISTRY
 from traiNNer.utils.types import DataFeed
@@ -49,8 +44,6 @@ class RealESRGANDataset(BaseDataset):
 
     def __init__(self, opt: DatasetOptions) -> None:
         super().__init__(opt)
-        self.file_client = None
-        self.io_backend_opt = opt.io_backend
         self.gt_folders = opt.dataroot_gt
 
         assert isinstance(self.gt_folders, list), (
@@ -59,25 +52,16 @@ class RealESRGANDataset(BaseDataset):
 
         if self.io_backend_opt["type"] == "lmdb":
             self.io_backend_opt["db_paths"] = self.gt_folders
-            self.io_backend_opt["client_keys"] = ["gt"] * len(self.gt_folders)
-
-            for folder in self.gt_folders:
-                if not folder.endswith(".lmdb"):
-                    raise ValueError(
-                        f"Each 'dataroot_gt' should end with '.lmdb', but received {folder}"
-                    )
-
-            self.paths = []
-            for folder in self.gt_folders:
-                with open(osp.join(folder, "meta_info.txt")) as fin:
-                    self.paths.extend([line.split(".")[0] for line in fin])
+            self.io_backend_opt["client_keys"] = self.gt_folders
+            self.paths = paths_from_lmdb(self.gt_folders)
 
         elif self.opt.meta_info is not None:
-            self.paths = []
-            for folder in self.gt_folders:
-                with open(self.opt.meta_info) as fin:
-                    paths = [line.strip().split(" ")[0] for line in fin]
-                    self.paths.extend([os.path.join(folder, v) for v in paths])
+            names = read_meta_info(self.opt.meta_info)
+            self.paths = [
+                os.path.join(folder, name)
+                for folder in self.gt_folders
+                for name in names
+            ]
         else:
             self.paths = []
             for folder in self.gt_folders:
@@ -119,11 +103,6 @@ class RealESRGANDataset(BaseDataset):
         self.pulse_tensor[10, 10] = 1
 
     def __getitem__(self, index: int) -> DataFeed:
-        if self.file_client is None:
-            self.file_client = FileClient(
-                self.io_backend_opt.pop("type"), **self.io_backend_opt
-            )
-
         # -------------------------------- Load gt images -------------------------------- #
         # Shape: (h, w, c); channel order: BGR; image range: [0, 1], float32.
         gt_path = self.paths[index]
@@ -131,7 +110,7 @@ class RealESRGANDataset(BaseDataset):
         assert self.opt.use_hflip is not None
         assert self.opt.use_rot is not None
 
-        vips_img_gt = vipsimfrompath(gt_path)
+        vips_img_gt = vipsimread(gt_path, self.get_file_client())
 
         h: int = vips_img_gt.height  # type: ignore
         w: int = vips_img_gt.width  # type: ignore
@@ -226,7 +205,7 @@ class RealESRGANDataset(BaseDataset):
             sinc_kernel = self.pulse_tensor
 
         # BGR to RGB, HWC to CHW, numpy to tensor
-        img_gt = img2tensor(img_gt, from_bgr=False, float32=True)
+        img_gt = self.to_tensor(img_gt)
         kernel = torch.tensor(kernel, dtype=torch.float32)
         kernel2 = torch.tensor(kernel2, dtype=torch.float32)
 

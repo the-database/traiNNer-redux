@@ -1,24 +1,17 @@
 # Modified from https://github.com/open-mmlab/mmcv/blob/master/mmcv/fileio/file_client.py
+import os
 from abc import ABCMeta, abstractmethod
 from collections.abc import Sequence
 from types import MappingProxyType
-from typing import Never
+from typing import Any
 
 
 class BaseStorageBackend(metaclass=ABCMeta):
-    """Abstract class of storage backends.
-
-    All backends need to implement two apis: ``get()`` and ``get_text()``.
-    ``get()`` reads the file as a byte stream and ``get_text()`` reads the file
-    as texts.
-    """
+    """Abstract class of storage backends, which implement ``get()``: read a file
+    as bytes."""
 
     @abstractmethod
     def get(self, filepath: str) -> bytes:
-        pass
-
-    @abstractmethod
-    def get_text(self, filepath: str) -> str:
         pass
 
 
@@ -31,11 +24,21 @@ class HardDiskBackend(BaseStorageBackend):
             value_buf = f.read()
         return value_buf
 
-    def get_text(self, filepath: str) -> str:
-        filepath = str(filepath)
-        with open(filepath) as f:
-            value_buf = f.read()
-        return value_buf
+
+# lmdb refuses to open one environment twice in a process, and datasets in the
+# same process (train and val, or a folder listed twice) can share an LMDB.
+# Keyed by process id too: an environment must not be used across a fork.
+_LMDB_ENVS: dict[tuple[int, str], Any] = {}
+
+
+def _open_lmdb(path: str, **kwargs: Any) -> Any:
+    import lmdb  # type: ignore
+
+    key = (os.getpid(), os.path.normcase(os.path.realpath(path)))
+    env = _LMDB_ENVS.get(key)
+    if env is None:
+        env = _LMDB_ENVS[key] = lmdb.open(path, **kwargs)
+    return env
 
 
 class LmdbBackend(BaseStorageBackend):
@@ -68,9 +71,11 @@ class LmdbBackend(BaseStorageBackend):
         **kwargs,
     ) -> None:
         try:
-            import lmdb  # type: ignore
+            import lmdb  # type: ignore  # noqa: F401
         except ImportError as err:
-            raise ImportError("Please install lmdb to enable LmdbBackend.") from err
+            raise ImportError(
+                "io_backend type lmdb needs the lmdb package: pip install -e .[lmdb]"
+            ) from err
 
         if isinstance(client_keys, str):
             client_keys = [client_keys]
@@ -85,37 +90,53 @@ class LmdbBackend(BaseStorageBackend):
         )
 
         self._client = {}
-        for client, path in zip(client_keys, self.db_paths, strict=False):
-            self._client[client] = lmdb.open(
-                path, readonly=readonly, lock=lock, readahead=readahead, **kwargs
-            )
+        for client, path in zip(client_keys, self.db_paths, strict=True):
+            if client not in self._client:
+                self._client[client] = _open_lmdb(
+                    path, readonly=readonly, lock=lock, readahead=readahead, **kwargs
+                )
+
+    def _resolve(self, filepath: str) -> tuple[str, str]:
+        """Split ``<lmdb folder>/<key>`` into client key and LMDB key."""
+        # longest first, so a folder inside another LMDB folder wins
+        for client in sorted(self._client, key=len, reverse=True):
+            prefix = f"{client}/"
+            if filepath.startswith(prefix):
+                return client, filepath[len(prefix) :]
+        if "default" in self._client:
+            return "default", filepath
+        raise KeyError(
+            f"{filepath} is not inside any of the LMDB folders {self.db_paths}."
+        )
 
     def get(self, filepath: str, client_key: str | None = None) -> bytes:
         """Get values according to the filepath from one lmdb named client_key.
 
         Args:
-            filepath (str | obj:`Path`): Here, filepath is the lmdb key.
-            client_key (str): Used for distinguishing different lmdb envs.
+            filepath (str | obj:`Path`): The lmdb key, or ``<lmdb folder>/<key>``
+                when client_key is None.
+            client_key (str | None): Used for distinguishing different lmdb envs.
+                None finds the env from the folder at the start of filepath.
         """
         filepath = str(filepath)
+        if client_key is None:
+            client_key, filepath = self._resolve(filepath)
         assert client_key in self._client, (
             f"client_key {client_key} is not in lmdb clients."
         )
         client = self._client[client_key]
         with client.begin(write=False) as txn:
-            value_buf = txn.get(filepath.encode("ascii"))
+            value_buf = txn.get(filepath.encode("utf-8"))
+        if value_buf is None:
+            raise KeyError(f"Key {filepath} is not in LMDB {client_key}.")
         return value_buf
-
-    def get_text(self, filepath: str) -> Never:
-        raise NotImplementedError
 
 
 class FileClient:
     """A general file client to access files in different backend.
 
-    The client loads a file or text in a specified backend from its path
-    and return it as a binary file. it can also register other backend
-    accessor with a given name and backend class.
+    The client loads a file in a specified backend from its path and returns
+    its bytes.
 
     Attributes:
         backend (str): The storage backend type. Options are "disk", and "lmdb".
@@ -138,13 +159,11 @@ class FileClient:
         self.backend = backend
         self.client = self._backends[backend](**kwargs)
 
-    def get(self, filepath: str, client_key: str = "default") -> bytes:
+    def get(self, filepath: str, client_key: str | None = None) -> bytes:
         # client_key is used only for lmdb, where different fileclients have
-        # different lmdb environments.
+        # different lmdb environments. None finds the environment from the
+        # LMDB folder at the start of filepath.
         if self.backend == "lmdb":
             return self.client.get(filepath, client_key)  # type: ignore
         else:
             return self.client.get(filepath)
-
-    def get_text(self, filepath: str) -> str:
-        return self.client.get_text(filepath)

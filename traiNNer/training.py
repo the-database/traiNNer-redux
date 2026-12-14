@@ -49,6 +49,7 @@ from traiNNer.utils.dist_util import any_rank
 from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import (
     free_space_gb_str,
+    loss_type_to_label,
     set_random_seed,
 )
 from traiNNer.utils.options import (
@@ -59,6 +60,7 @@ from traiNNer.utils.options import (
     format_patch_size,
 )
 from traiNNer.utils.redux_options import ReduxOptions
+from traiNNer.utils.rng import RNG
 from traiNNer.utils.types import DataFeed, TrainingState
 from traiNNer.utils.win_qos import disable_power_throttling
 
@@ -275,10 +277,100 @@ def training_batches(
         samples_in_epoch = 0
 
 
+def out_of_memory_message(
+    opt: ReduxOptions, device: torch.device, completed: int, doing: str | None
+) -> str:
+    """What ran out of GPU memory, how much PyTorch had allocated, and the options
+    that lower it. completed is the last completed update and doing what ran
+    outside an update, as in train_pipeline. GB is 1024**3 bytes, as in the log
+    line's peak VRAM."""
+    if doing is None:
+        where = f"in update {completed + 1}"
+    elif doing in ("validation", "final validation"):
+        where = f"during the {doing} at update {completed}"
+    else:
+        where = (
+            f"while {'saving' if doing == 'save' else doing} after update {completed}"
+        )
+    if opt.dist:
+        where += f" on rank {opt.rank}"
+    message = f"Out of GPU memory {where}."
+    if device.type == "cuda":
+        index = torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(index)
+        peak = torch.cuda.max_memory_allocated(index) / 1024**3
+        message += (
+            f" PyTorch had allocated up to {peak:.2f} GB on GPU {index}, "
+            f"{props.name} ({props.total_memory / 1024**3:.2f} GB in total, shared "
+            "with any other program using it), when the next allocation failed."
+        )
+    if doing is None:
+        train = opt.datasets["train"]
+        lower = [
+            (
+                f"lower batch_size_per_gpu (now {train.batch_size_per_gpu}) and raise "
+                f"accum_iter (now {train.accum_iter}) to keep the same effective batch "
+                "(batch_size_per_gpu x accum_iter)"
+            ),
+            f"lower lq_size (now {format_patch_size(train.lq_size)})",
+        ]
+        if not opt.use_amp:
+            lower.append("turn on use_amp")
+        if opt.use_cuda_graph is not False:
+            lower.append(f"set use_cuda_graph to false (now {opt.use_cuda_graph})")
+        lower.extend(_lighter_losses_hint(opt))
+        message += f" To fit: {'; '.join(lower)}."
+    elif doing in ("validation", "final validation"):
+        assert opt.val is not None
+        tiles = (
+            f"Lower tile_size under val (now {opt.val.tile_size})"
+            if opt.val.tile_size > 0
+            else "Set tile_size under val"
+        )
+        message += (
+            f" {tiles} to validate in tiles (SR models only), or use smaller "
+            "validation images."
+        )
+    return message
+
+
+def _lighter_losses_hint(opt: ReduxOptions) -> list[str]:
+    """The discriminator and feature losses to lighten, and aux_crop_size where it
+    would crop them: on an SR model that has a GAN or feature loss and doesn't
+    crop yet (setup_aux_crop turns it off otherwise, and the autoencoder model
+    rejects it)."""
+    from traiNNer.models.sr_model import AUX_CROP_LOSSES
+
+    feature_types = {cls.__name__.lower() for cls in AUX_CROP_LOSSES}
+    losses = [
+        loss
+        for loss in (opt.train.losses if opt.train is not None else None) or []
+        if float(loss.get("loss_weight", 0)) != 0
+    ]
+    gan = opt.network_d is not None and any(
+        loss_type_to_label(loss["type"]) == "l_g_gan" for loss in losses
+    )
+    feature = any(loss["type"].lower() in feature_types for loss in losses)
+    if not gan and not feature:
+        return []
+    if gan and feature:
+        hint = "use a lighter discriminator or feature losses"
+    elif gan:
+        hint = "use a lighter discriminator"
+    else:
+        hint = "use lighter feature losses"
+    is_sr = opt.network_g is not None
+    if is_sr and opt.train is not None and opt.train.aux_crop_size == 0:
+        hint += ", or set aux_crop_size under train"
+    return [hint]
+
+
 def load_resume_state(opt: ReduxOptions) -> Any | None:
     resume_state_path = None
     if opt.auto_resume:
-        state_path = osp.join("experiments", opt.name, "training_states")
+        # the same folder the run saves its states in, not one relative to the cwd
+        state_path = opt.path.training_states
+        assert state_path is not None
         if osp.isdir(state_path):
             states = list(
                 scandir(state_path, suffix="state", recursive=False, full_path=False)
@@ -351,6 +443,8 @@ def train_pipeline(root_path: str) -> None:
         torch.backends.cudnn.benchmark = True
     assert opt.manual_seed is not None
     set_random_seed(opt.manual_seed + opt.rank)
+    # each rank draws its own on-the-fly degradations
+    RNG.reseed([opt.manual_seed, opt.rank])
 
     # load resume states if necessary
     resume_state = load_resume_state(opt)
@@ -495,7 +589,8 @@ def train_pipeline(root_path: str) -> None:
     stop_requested = False
     interrupted = False
 
-    # what runs outside an optimizer update, for the Ctrl+C message: "save" or
+    # what runs outside an optimizer update, for the Ctrl+C message and the
+    # out-of-memory message (left set when that step raises): "save" or
     # "validation" during training; after it, "stopping" once a Ctrl+C ended the
     # loop, otherwise "finishing" or "final validation"
     doing: str | None = None
@@ -546,21 +641,21 @@ def train_pipeline(root_path: str) -> None:
     def validate(step: int, what: str = "validation") -> None:
         nonlocal doing
         if opt.val is not None:
+            # not restored when the validation raises: the failure handler
+            # below reads it
             before, doing = doing, what
-            try:
-                # one metric network build per validation pass, shared by all val
-                # datasets
-                with metric_net_cache():
-                    for val_loader in val_loaders:
-                        model.validation(
-                            val_loader,
-                            step,
-                            tb_logger,
-                            opt.val.save_img,
-                            len(val_loaders) > 1,
-                        )
-            finally:
-                doing = before
+            # one metric network build per validation pass, shared by all val
+            # datasets
+            with metric_net_cache():
+                for val_loader in val_loaders:
+                    model.validation(
+                        val_loader,
+                        step,
+                        tb_logger,
+                        opt.val.save_img,
+                        len(val_loaders) > 1,
+                    )
+            doing = before
 
     previous_handler = signal.signal(signal.SIGINT, request_stop)
     logger.info("Start training from epoch: %d, iter: %d.", epoch, current_iter)
@@ -624,11 +719,9 @@ def train_pipeline(root_path: str) -> None:
                     )
                     can_recover = False
                     doing = "save"
-                    try:
-                        with paused:
-                            save(update)
-                    finally:
-                        doing = None
+                    with paused:
+                        save(update)
+                    doing = None
                     last_saved = update
                 if interrupted or (stop_requested and not opt.dist):
                     # a Ctrl+C that came after this update, during its log line
@@ -650,10 +743,8 @@ def train_pipeline(root_path: str) -> None:
                         # validation started; write N.state again so it holds
                         # this validation's best.
                         doing = "save"
-                        try:
-                            save(update, state_only=True)
-                        finally:
-                            doing = None
+                        save(update, state_only=True)
+                        doing = None
 
         doing = "stopping" if interrupted else "finishing"
         if current_iter != last_saved:
@@ -676,7 +767,7 @@ def train_pipeline(root_path: str) -> None:
                         current_iter,
                         exc_info=True,
                     )
-    except Exception:
+    except Exception as e:
         if can_recover and not opt.dist:
             try:
                 model.save(epoch, current_iter)
@@ -686,6 +777,13 @@ def train_pipeline(root_path: str) -> None:
                     "Recovery checkpoint for update %d failed.", current_iter
                 )
         logger.exception("Training failed after completed update %d.", current_iter)
+        if isinstance(e, torch.OutOfMemoryError):
+            # after the traceback, so it's the last line logged; every rank that
+            # ran out logs its own, and none waits on another for it
+            logger.error(
+                out_of_memory_message(opt, model.device, current_iter, doing),
+                extra={"markup": False},
+            )
         raise
     finally:
         signal.signal(signal.SIGINT, previous_handler)

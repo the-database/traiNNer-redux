@@ -16,10 +16,9 @@ datasets:
   val:
     name: Val Dataset
     type: singleimagedataset
-    # Path of the LR (low res) images to run the model on.
+    # Paths of the folders of LR (low res) images to run the model on.
     dataroot_lq: [
-      datasets/val/dataset1/lr,
-      datasets/val/dataset1/lr2
+      datasets/val/dataset1/lr
     ]
     io_backend:
       type: disk
@@ -46,7 +45,7 @@ val:
   save_img: true  # Whether to save the validation images during validation, in the results/<name>/visualization folder.
   tile_size: 0  # Tile size of input, reduce VRAM usage but slower inference. 0 to disable.
   tile_overlap: 8  # Number of pixels to overlap tiles by, larger is slower but reduces tile seams.
-  suffix: ~  # Add suffix to saved images, if None, use exp name.
+  suffix: ~  # Saved images are named <image>_<suffix>.png, or <image>.png if unset.
 
   metrics_enabled: false  # Whether to run metrics calculations during validation.
   metrics:
