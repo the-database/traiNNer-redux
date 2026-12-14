@@ -73,3 +73,63 @@ def test_loss_penalises_flicker_not_steady_error() -> None:
     z = loss(out, gt, cf0, 2)
     assert z.item() == 0.0
     z.backward()
+
+
+def _hr_clip(
+    n: int, vx: float, vy: float, vlz: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """n HR frames (1, n, C, H, W) and their per-step camera flow (1, n, 4)."""
+    src = _smooth_image(640, 480)
+    scale, m, out = 2, 8, (160, 128)
+    cam = CameraPath(
+        640, 480, *out, True, 0, 300.0, 250.0, vx, vy, 0.2, vlz, math.log(1.3)
+    )
+    hr = [
+        torch.from_numpy(cam.render(src, i)).permute(2, 0, 1)[
+            :, 2 * m : -2 * m, 2 * m : -2 * m
+        ]
+        for i in range(10, 10 + n)
+    ]
+    cf = torch.zeros(1, n, 4)
+    for s in range(1, n):
+        cf[0, s] = torch.tensor([1.0, *cam.backward_flow(10 + s, 9 + s, scale, m)])
+    return torch.stack(hr)[None], cf
+
+
+def test_max_lag_chains_camera_motion() -> None:
+    torch.manual_seed(0)
+    gt, cf = _hr_clip(5, 1.9, -0.7, 0.006)
+    noise = 0.05 * torch.randn_like(gt)
+    for lag in (1, 2, 4):
+        loss = CameraTemporalLoss(1.0, eps=1e-8, max_lag=lag)
+        # with the chained flow right, an error moving with the content stays almost free
+        steady = loss(gt * 0.9, gt, cf, 2).item()
+        flicker = loss(gt + noise, gt, cf, 2).item()
+        assert flicker > 10 * steady, (lag, flicker, steady)
+    # max_lag 1 is the neighbouring-frame loss
+    base = CameraTemporalLoss(1.0, eps=1e-8)
+    assert torch.isclose(
+        base(gt + noise, gt, cf, 2),
+        CameraTemporalLoss(1.0, eps=1e-8, max_lag=1)(gt + noise, gt, cf, 2),
+    )
+
+
+def test_max_lag_sees_slow_drift() -> None:
+    gt, cf = _hr_clip(5, 1.2, 0.4, 0.0)
+    drift = gt + 0.004 * torch.arange(5).view(1, 5, 1, 1, 1)
+    one = CameraTemporalLoss(1.0, eps=1e-10, max_lag=1)(drift, gt, cf, 2).item()
+    four = CameraTemporalLoss(1.0, eps=1e-10, max_lag=4)(drift, gt, cf, 2).item()
+    assert four > 2 * one, (one, four)
+
+
+def test_max_lag_needs_every_step_known() -> None:
+    gt, cf = _hr_clip(4, 1.5, 0.0, 0.0)
+    cf[0, 2, 0] = 0  # step 1 -> 2 unknown: no lag may span it
+    torch.manual_seed(1)
+    noise = 0.05 * torch.randn_like(gt)
+    out = gt + noise
+    # pairs 0-2, 1-3 and 0-3 all span the unknown step: only the neighbouring pairs count
+    assert torch.isclose(
+        CameraTemporalLoss(1.0, eps=1e-8, max_lag=3)(out, gt, cf, 2),
+        CameraTemporalLoss(1.0, eps=1e-8, max_lag=1)(out, gt, cf, 2),
+    )

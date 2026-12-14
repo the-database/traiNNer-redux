@@ -50,6 +50,7 @@ loss_weight: 1.0
 type: cameratemporalloss
 border: 8
 eps: 1e-06
+max_lag: 1
 loss_weight: 1.0
 ```
 ## charbonnierloss

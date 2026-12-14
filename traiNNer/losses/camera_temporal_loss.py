@@ -53,42 +53,72 @@ class CameraTemporalLoss(nn.Module):
     terms share) cancels. Charbonnier, averaged over the in-frame pixels of the
     supervised steps; zero when no step has a known flow.
 
+    With ``max_lag`` > 1 the same comparison is also made between frames up to
+    ``max_lag`` steps apart, along the camera motion chained over the steps in
+    between (all of which must be known). Jitter or slow drift that is small
+    from one frame to the next but builds up over several frames is penalised
+    too. The lags are weighted equally.
+
     Args:
         loss_weight: Weight of the loss.
         border: HR pixels ignored at each edge.
         eps: Charbonnier constant.
+        max_lag: Largest frame distance compared (1: neighbouring frames only).
     """
 
     needs_cam_flow: bool = True
 
-    def __init__(self, loss_weight: float, border: int = 8, eps: float = 1e-6) -> None:
+    def __init__(
+        self, loss_weight: float, border: int = 8, eps: float = 1e-6, max_lag: int = 1
+    ) -> None:
         super().__init__()
+        if max_lag < 1:
+            raise ValueError(f"max_lag must be >= 1, got {max_lag}")
         self.loss_weight = loss_weight
         self.border = border
         self.eps = eps
+        self.max_lag = max_lag
 
     def forward(
         self, output: Tensor, gt: Tensor, cam_flow: Tensor, scale: int
     ) -> Tensor:
         """output, gt: (B, T, C, H, W); cam_flow: (B, T, 4) = (valid, r, tx, ty),
         the flow from step t - 1 to step t in LR pixels."""
-        _b, _t, c, h, w = output.shape
-        valid = cam_flow[:, 1:, 0] > 0
-        if not bool(valid.any()):
-            return output.sum() * 0.0
-        bi, ti = valid.nonzero(as_tuple=True)
-        ti = ti + 1
+        _b, t, c, h, w = output.shape
         y, g = output.float(), gt.float()
-        flow = hr_camera_flow(cam_flow[bi, ti, 1:].float(), h, w, scale)
-        prev = torch.cat([y[bi, ti - 1], g[bi, ti - 1]], dim=1)
-        warped, inside = _warp(prev, flow)
-        d = (y[bi, ti] - warped[:, :c]) - (g[bi, ti] - warped[:, c:])
-        m = inside
-        if self.border:
-            m = m.clone()
-            m[..., : self.border, :] = 0
-            m[..., -self.border :, :] = 0
-            m[..., :, : self.border] = 0
-            m[..., :, -self.border :] = 0
-        err = torch.sqrt(d * d + self.eps) * m
-        return err.sum() / (m.sum() * c).clamp_min(1.0)
+        known = cam_flow[:, :, 0] > 0
+        cam = cam_flow[:, :, 1:].float()
+        # chained[:, s] maps frame s to frame s - lag: p_{s-lag} = r * p_s + (tx, ty)
+        r = torch.ones_like(cam[:, :, 0])
+        tr = torch.zeros_like(cam[:, :, 1:])
+        ok = torch.ones_like(known)
+        terms = []
+        for lag in range(1, min(self.max_lag, t - 1) + 1):
+            step = torch.roll(cam, lag - 1, dims=1)  # step s - lag + 1 at index s
+            sk = torch.roll(known, lag - 1, dims=1)
+            tr = step[..., :1] * tr + step[..., 1:]
+            r = step[..., 0] * r
+            ok = ok & sk
+            valid = ok.clone()
+            valid[:, :lag] = False
+            if not bool(valid.any()):
+                break
+            bi, ti = valid.nonzero(as_tuple=True)
+            flow = hr_camera_flow(
+                torch.cat([r[bi, ti, None], tr[bi, ti]], 1), h, w, scale
+            )
+            prev = torch.cat([y[bi, ti - lag], g[bi, ti - lag]], dim=1)
+            warped, inside = _warp(prev, flow)
+            d = (y[bi, ti] - warped[:, :c]) - (g[bi, ti] - warped[:, c:])
+            m = inside
+            if self.border:
+                m = m.clone()
+                m[..., : self.border, :] = 0
+                m[..., -self.border :, :] = 0
+                m[..., :, : self.border] = 0
+                m[..., :, -self.border :] = 0
+            err = torch.sqrt(d * d + self.eps) * m
+            terms.append(err.sum() / (m.sum() * c).clamp_min(1.0))
+        if not terms:
+            return output.sum() * 0.0
+        return torch.stack(terms).mean()
