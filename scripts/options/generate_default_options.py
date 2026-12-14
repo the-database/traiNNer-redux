@@ -28,6 +28,8 @@ def final_template(
     mssim_only: bool = False,
 ) -> str:
     default_scale = 4
+    if default_scale not in arch["scales"]:
+        default_scale = arch["scales"][0]
 
     if arch["scales"] == [1]:
         default_scale = 1

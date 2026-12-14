@@ -835,6 +835,14 @@ drop_path_rate: 0.1
 upsampler_type: transpose+conv
 img_range: 1.0
 ```
+### FlashRelay
+#### flashrelay
+
+
+```yaml
+type: flashrelay
+use_check: false
+```
 ### FlexNet
 #### flexnet
 

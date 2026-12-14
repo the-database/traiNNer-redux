@@ -1,0 +1,1011 @@
+"""PyTorch custom_op / fake / autograd bindings for FlashRelay's 5-SM CUDA training kernels.
+
+Follows traiNNer's layout:
+    traiNNer/ops/flashrelay_ops.py
+    traiNNer/csrc/flashrelay/{common.cuh, norm_ffn_kernels.cu, attn_pack_kernels.cu, binding.cpp, build.py}
+
+Loads a prebuilt `flashrelay_train_ext.{so,pyd}` from `traiNNer/csrc/flashrelay/` (built via
+`python traiNNer/csrc/flashrelay/build.py`), or JIT-compiles on demand via
+`torch.utils.cpp_extension.load` when CUDA training starts. Falls back seamlessly to pure
+PyTorch if compilation is unavailable or `FLASHRELAY_DISABLE_CUDA_KERNELS=1` is set.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import logging
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+import torch
+from torch import Tensor
+
+logger = logging.getLogger(__name__)
+
+_CSRC_DIR = Path(__file__).resolve().parent.parent / "csrc" / "flashrelay"
+_C: Any = None
+_PREBUILT_CHECKED = False
+_JIT_ATTEMPTED = False
+
+
+def _find_prebuilt_path() -> Path | None:
+    env_path = os.environ.get("FLASHRELAY_TRAIN_EXT_SO")
+    if env_path:
+        p = Path(env_path)
+        if p.is_file():
+            return p
+    suffix = ".pyd" if sys.platform == "win32" else ".so"
+    for candidate in (
+        _CSRC_DIR / f"flashrelay_train_ext{suffix}",
+        _CSRC_DIR / "_build" / f"flashrelay_train_ext{suffix}",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _load_prebuilt() -> Any:
+    global _C, _PREBUILT_CHECKED
+    if _C is not None or _PREBUILT_CHECKED:
+        return _C
+    _PREBUILT_CHECKED = True
+    if os.environ.get("FLASHRELAY_DISABLE_CUDA_KERNELS", "0") == "1":
+        return None
+    ext_path = _find_prebuilt_path()
+    if ext_path is None:
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("flashrelay_train_ext", str(ext_path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["flashrelay_train_ext"] = mod
+        spec.loader.exec_module(mod)
+        _C = mod
+    except Exception as exc:
+        logger.warning("Prebuilt FlashRelay CUDA training extension failed to load (%s).", exc)
+        _C = None
+    return _C
+
+
+def ensure_loaded(*, allow_jit: bool = True) -> bool:
+    """Ensure the CUDA extension is loaded (checking prebuilt first, then optional JIT)."""
+    global _C, _JIT_ATTEMPTED
+    if os.environ.get("FLASHRELAY_DISABLE_CUDA_KERNELS", "0") == "1":
+        return False
+    if _load_prebuilt() is not None:
+        return True
+    if not allow_jit or _JIT_ATTEMPTED or not torch.cuda.is_available():
+        return False
+    _JIT_ATTEMPTED = True
+    sources = [
+        _CSRC_DIR / "binding.cpp",
+        _CSRC_DIR / "norm_ffn_kernels.cu",
+        _CSRC_DIR / "attn_pack_kernels.cu",
+    ]
+    if not all(src.is_file() for src in sources):
+        return False
+    try:
+        from torch.utils.cpp_extension import load
+
+        is_win = sys.platform == "win32"
+        extra_cflags = ["/O2"] if is_win else ["-O3"]
+        extra_cuda_cflags = ["-O3", "--use_fast_math", "-lineinfo", "--threads", "0"]
+        if is_win:
+            # CUDA 13.5+ CCCL headers reject MSVC's traditional preprocessor.
+            extra_cuda_cflags.extend(["-Xcompiler", "/O2", "-Xcompiler", "/Zc:preprocessor"])
+        _C = load(
+            name="flashrelay_train_ext",
+            sources=[str(s) for s in sources],
+            extra_cflags=extra_cflags,
+            extra_cuda_cflags=extra_cuda_cflags,
+            verbose=False,
+        )
+        return True
+    except Exception as exc:
+        logger.warning("FlashRelay CUDA training kernels unavailable (%s); falling back to PyTorch.", exc)
+        _C = None
+        return False
+
+
+def is_available() -> bool:
+    """Return True if the CUDA extension is already loaded (or prebuilt on disk)."""
+    return _load_prebuilt() is not None
+
+
+def _require_ext() -> Any:
+    if _C is None and not ensure_loaded(allow_jit=True):
+        raise RuntimeError("FlashRelay CUDA training extension is unavailable.")
+    return _C
+
+
+def _win_pad(size: int, ws: int, shift: int) -> tuple[int, int]:
+    if shift == 0:
+        return 0, (-size) % ws
+    total = ((size + shift + ws - 1) // ws) * ws
+    return shift, total - size - shift
+
+
+# ---------------------------------------------------------------------------
+# 1. SlowGain LayerNorm32 (C=128)
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::ln128_gain_fwd", mutates_args=())
+def _ln128_gain_fwd(x: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float) -> tuple[Tensor, Tensor, Tensor]:
+    return _require_ext().ln128_gain_fwd(x, w_raw, b, w_gain, eps)
+
+
+@_ln128_gain_fwd.register_fake
+def _(x: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float) -> tuple[Tensor, Tensor, Tensor]:
+    m = x.numel() // 128
+    return (
+        torch.empty(x.shape, device=x.device, dtype=x.dtype),
+        torch.empty((m,), device=x.device, dtype=torch.float32),
+        torch.empty((m,), device=x.device, dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("flashrelay_train::ln128_gain_bwd", mutates_args=())
+def _ln128_gain_bwd(
+    dy: Tensor, x: Tensor, mean: Tensor, rstd: Tensor, w_raw: Tensor, w_gain: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _require_ext().ln128_gain_bwd(dy, x, mean, rstd, w_raw, w_gain)
+
+
+@_ln128_gain_bwd.register_fake
+def _(dy: Tensor, x: Tensor, mean: Tensor, rstd: Tensor, w_raw: Tensor, w_gain: float) -> tuple[Tensor, Tensor, Tensor]:
+    return (
+        torch.empty(x.shape, device=x.device, dtype=x.dtype),
+        torch.empty_like(w_raw),
+        torch.empty_like(w_raw),
+    )
+
+
+def _ln128_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    x, w_raw, _b, w_gain, _eps = inputs
+    _y, mean, rstd = output
+    ctx.save_for_backward(x, mean, rstd, w_raw)
+    ctx.w_gain = w_gain
+
+
+def _ln128_backward(ctx: Any, dy: Tensor | None, _dm: Any, _dr: Any) -> tuple[Any, ...]:
+    x, mean, rstd, w_raw = ctx.saved_tensors
+    if dy is None:
+        return None, None, None, None, None
+    dx, dw, db = _ln128_gain_bwd(dy, x, mean, rstd, w_raw, ctx.w_gain)
+    return dx, dw, db, None, None
+
+
+_ln128_gain_fwd.register_autograd(_ln128_backward, setup_context=_ln128_setup)
+
+
+def ln128_gain(x: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float = 1e-5) -> Tensor:
+    return _ln128_gain_fwd(x, w_raw, b, w_gain, eps)[0]
+
+
+# ---------------------------------------------------------------------------
+# 2. Fused Residual Add + SlowGain LayerNorm32 (C=128)
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::res_ln128_gain_fwd", mutates_args=())
+def _res_ln128_gain_fwd(
+    x: Tensor, delta: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    return _require_ext().res_ln128_gain_fwd(x, delta, w_raw, b, w_gain, eps)
+
+
+@_res_ln128_gain_fwd.register_fake
+def _(
+    x: Tensor, delta: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    m = x.numel() // 128
+    return (
+        torch.empty(x.shape, device=x.device, dtype=x.dtype),
+        torch.empty(x.shape, device=x.device, dtype=x.dtype),
+        torch.empty((m,), device=x.device, dtype=torch.float32),
+        torch.empty((m,), device=x.device, dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("flashrelay_train::res_ln128_gain_bwd", mutates_args=())
+def _res_ln128_gain_bwd(
+    dz_skip: Tensor, dy: Tensor, z_saved: Tensor, mean: Tensor, rstd: Tensor, w_raw: Tensor, w_gain: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _require_ext().res_ln128_gain_bwd(dz_skip, dy, z_saved, mean, rstd, w_raw, w_gain)
+
+
+@_res_ln128_gain_bwd.register_fake
+def _(
+    dz_skip: Tensor, dy: Tensor, z_saved: Tensor, mean: Tensor, rstd: Tensor, w_raw: Tensor, w_gain: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    return torch.empty_like(z_saved), torch.empty_like(w_raw), torch.empty_like(w_raw)
+
+
+def _res_ln128_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    _x, _delta, w_raw, _b, w_gain, _eps = inputs
+    z, _y, mean, rstd = output
+    ctx.save_for_backward(z, mean, rstd, w_raw)
+    ctx.w_gain = w_gain
+
+
+def _res_ln128_backward(ctx: Any, dz_skip: Tensor | None, dy: Tensor | None, _dm: Any, _dr: Any) -> tuple[Any, ...]:
+    z, mean, rstd, w_raw = ctx.saved_tensors
+    if dz_skip is None and dy is None:
+        return None, None, None, None, None, None
+    if dz_skip is None:
+        dz_skip = torch.zeros_like(z)
+    if dy is None:
+        dy = torch.zeros_like(z)
+    dz_tot, dw, db = _res_ln128_gain_bwd(dz_skip, dy, z, mean, rstd, w_raw, ctx.w_gain)
+    return dz_tot, dz_tot, dw, db, None, None
+
+
+_res_ln128_gain_fwd.register_autograd(_res_ln128_backward, setup_context=_res_ln128_setup)
+
+
+def res_ln128_gain(
+    x: Tensor, delta: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float = 1e-5
+) -> tuple[Tensor, Tensor]:
+    z, y, _, _ = _res_ln128_gain_fwd(x, delta, w_raw, b, w_gain, eps)
+    return z, y
+
+
+# ---------------------------------------------------------------------------
+# 3. Fused GELU + Split + SlowGain LayerNorm32 (FFN)
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::gelu_split_ln128_fwd", mutates_args=())
+def _gelu_split_ln128_fwd(
+    fc1: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    return _require_ext().gelu_split_ln128_fwd(fc1, w_raw, b, w_gain, eps)
+
+
+@_gelu_split_ln128_fwd.register_fake
+def _(
+    fc1: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    out_shape = (*fc1.shape[:-1], 128)
+    m = fc1.numel() // 256
+    return (
+        torch.empty(out_shape, device=fc1.device, dtype=fc1.dtype),
+        torch.empty(out_shape, device=fc1.device, dtype=fc1.dtype),
+        torch.empty((m,), device=fc1.device, dtype=torch.float32),
+        torch.empty((m,), device=fc1.device, dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("flashrelay_train::gelu_split_ln128_bwd", mutates_args=())
+def _gelu_split_ln128_bwd(
+    da: Tensor, dgn: Tensor, fc1: Tensor, mean: Tensor, rstd: Tensor, w_raw: Tensor, w_gain: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _require_ext().gelu_split_ln128_bwd(da, dgn, fc1, mean, rstd, w_raw, w_gain)
+
+
+@_gelu_split_ln128_bwd.register_fake
+def _(
+    da: Tensor, dgn: Tensor, fc1: Tensor, mean: Tensor, rstd: Tensor, w_raw: Tensor, w_gain: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    return torch.empty_like(fc1), torch.empty_like(w_raw), torch.empty_like(w_raw)
+
+
+def _gelu_split_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    fc1, w_raw, _b, w_gain, _eps = inputs
+    _a, _gn, mean, rstd = output
+    ctx.save_for_backward(fc1, mean, rstd, w_raw)
+    ctx.w_gain = w_gain
+
+
+def _gelu_split_backward(ctx: Any, da: Tensor | None, dgn: Tensor | None, _dm: Any, _dr: Any) -> tuple[Any, ...]:
+    fc1, mean, rstd, w_raw = ctx.saved_tensors
+    if da is None and dgn is None:
+        return None, None, None, None, None
+    out_shape = (*fc1.shape[:-1], 128)
+    if da is None:
+        da = torch.zeros(out_shape, device=fc1.device, dtype=fc1.dtype)
+    if dgn is None:
+        dgn = torch.zeros(out_shape, device=fc1.device, dtype=fc1.dtype)
+    dfc1, dw, db = _gelu_split_ln128_bwd(da, dgn, fc1, mean, rstd, w_raw, ctx.w_gain)
+    return dfc1, dw, db, None, None
+
+
+_gelu_split_ln128_fwd.register_autograd(_gelu_split_backward, setup_context=_gelu_split_setup)
+
+
+def gelu_split_ln128(fc1: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float = 1e-5) -> tuple[Tensor, Tensor]:
+    a, gn, _, _ = _gelu_split_ln128_fwd(fc1, w_raw, b, w_gain, eps)
+    return a, gn
+
+
+# ---------------------------------------------------------------------------
+# 4. Direct-NHWC GainDW3x3(gn) * a
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::dw3x3_mul_nhwc_fwd", mutates_args=())
+def dw3x3_mul_nhwc(gn: Tensor, a: Tensor, weight: Tensor, bias: Tensor, dw_gain: float) -> Tensor:
+    return _require_ext().dw3x3_mul_nhwc_fwd(gn, a, weight, bias, dw_gain)
+
+
+@dw3x3_mul_nhwc.register_fake
+def _(gn: Tensor, a: Tensor, weight: Tensor, bias: Tensor, dw_gain: float) -> Tensor:
+    return torch.empty_like(gn)
+
+
+@torch.library.custom_op("flashrelay_train::dw3x3_mul_nhwc_bwd", mutates_args=())
+def _dw3x3_mul_nhwc_bwd(
+    dout: Tensor, gn: Tensor, a: Tensor, weight: Tensor, bias: Tensor, dw_gain: float
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    return _require_ext().dw3x3_mul_nhwc_bwd(dout, gn, a, weight, bias, dw_gain)
+
+
+@_dw3x3_mul_nhwc_bwd.register_fake
+def _(
+    dout: Tensor, gn: Tensor, a: Tensor, weight: Tensor, bias: Tensor, dw_gain: float
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    return (
+        torch.empty_like(gn),
+        torch.empty_like(a),
+        torch.empty((128, 1, 3, 3), device=weight.device, dtype=torch.float32),
+        torch.empty((128,), device=bias.device, dtype=torch.float32),
+    )
+
+
+def _dw3x3_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    gn, a, weight, bias, dw_gain = inputs
+    ctx.save_for_backward(gn, a, weight, bias)
+    ctx.dw_gain = dw_gain
+
+
+def _dw3x3_backward(ctx: Any, dout: Tensor | None) -> tuple[Any, ...]:
+    gn, a, weight, bias = ctx.saved_tensors
+    if dout is None:
+        return None, None, None, None, None
+    dgn, da, dw, db = _dw3x3_mul_nhwc_bwd(dout, gn, a, weight, bias, ctx.dw_gain)
+    return dgn, da, dw, db, None
+
+
+dw3x3_mul_nhwc.register_autograd(_dw3x3_backward, setup_context=_dw3x3_setup)
+
+
+# ---------------------------------------------------------------------------
+# 5. QKVG Per-Row Weight Normalization & Coalesced Bias Sum
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::qkvg_wn_fwd", mutates_args=())
+def qkvg_wn(w_raw: Tensor, wn_gain: Tensor, wn_scale: float, out_dtype_code: int) -> Tensor:
+    return _require_ext().qkvg_wn_fwd(w_raw, wn_gain, wn_scale, out_dtype_code)
+
+
+@qkvg_wn.register_fake
+def _(w_raw: Tensor, wn_gain: Tensor, wn_scale: float, out_dtype_code: int) -> Tensor:
+    dt = torch.bfloat16 if out_dtype_code == 0 else torch.float16
+    return torch.empty((448, 128), device=w_raw.device, dtype=dt)
+
+
+@torch.library.custom_op("flashrelay_train::qkvg_wn_bwd", mutates_args=())
+def _qkvg_wn_bwd(dw_eff: Tensor, w_raw: Tensor, wn_gain: Tensor, wn_scale: float) -> tuple[Tensor, Tensor]:
+    return _require_ext().qkvg_wn_bwd(dw_eff, w_raw, wn_gain, wn_scale)
+
+
+@_qkvg_wn_bwd.register_fake
+def _(dw_eff: Tensor, w_raw: Tensor, wn_gain: Tensor, wn_scale: float) -> tuple[Tensor, Tensor]:
+    return torch.empty_like(w_raw), torch.empty_like(wn_gain)
+
+
+def _qkvg_wn_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    w_raw, wn_gain, wn_scale, _code = inputs
+    ctx.save_for_backward(w_raw, wn_gain)
+    ctx.wn_scale = wn_scale
+
+
+def _qkvg_wn_backward(ctx: Any, dw_eff: Tensor | None) -> tuple[Any, ...]:
+    w_raw, wn_gain = ctx.saved_tensors
+    if dw_eff is None:
+        return None, None, None, None
+    dw_raw, dwn_gain = _qkvg_wn_bwd(dw_eff, w_raw, wn_gain, ctx.wn_scale)
+    return dw_raw, dwn_gain, None, None
+
+
+qkvg_wn.register_autograd(_qkvg_wn_backward, setup_context=_qkvg_wn_setup)
+
+
+def bias_sum_bwd(dy: Tensor) -> Tensor:
+    return _require_ext().bias_sum_bwd(dy)
+
+
+# ---------------------------------------------------------------------------
+# 6. Bifocal Standard Window Pack / Unpack+Gate
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::bifocal_pack_std_fwd", mutates_args=())
+def bifocal_pack_std(
+    qkvg: Tensor,
+    pq_n: Tensor,
+    pk_n: Tensor,
+    pq_f: Tensor,
+    pk_f: Tensor,
+    n_near: int,
+    near_shift: int,
+    far_shift: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    return _require_ext().bifocal_pack_std_fwd(qkvg, pq_n, pk_n, pq_f, pk_f, n_near, near_shift, far_shift)
+
+
+@bifocal_pack_std.register_fake
+def _(
+    qkvg: Tensor,
+    pq_n: Tensor,
+    pk_n: Tensor,
+    pq_f: Tensor,
+    pk_f: Tensor,
+    n_near: int,
+    near_shift: int,
+    far_shift: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    B, H, W, _ = qkvg.shape
+    nf = 4 - n_near
+    ptn, pbn = _win_pad(H, 8, near_shift)
+    pln, prn = _win_pad(W, 8, near_shift)
+    nwn = B * ((H + ptn + pbn) // 8) * ((W + pln + prn) // 8)
+    dev, dt = qkvg.device, qkvg.dtype
+    q_n = torch.empty((nwn, n_near, 64, 32), device=dev, dtype=dt)
+    k_n = torch.empty((nwn, n_near, 64, 32), device=dev, dtype=dt)
+    v_n = torch.empty((nwn, n_near, 64, 32), device=dev, dtype=dt)
+    if nf > 0:
+        ptf, pbf = _win_pad(H, 32, far_shift)
+        plf, prf = _win_pad(W, 32, far_shift)
+        nwf = B * ((H + ptf + pbf) // 32) * ((W + plf + prf) // 32)
+        q_f = torch.empty((nwf, nf, 1024, 32), device=dev, dtype=dt)
+        k_f = torch.empty((nwf, nf, 1024, 32), device=dev, dtype=dt)
+        v_f = torch.empty((nwf, nf, 1024, 32), device=dev, dtype=dt)
+    else:
+        q_f = torch.empty((0, 0, 1024, 32), device=dev, dtype=dt)
+        k_f = torch.empty((0, 0, 1024, 32), device=dev, dtype=dt)
+        v_f = torch.empty((0, 0, 1024, 32), device=dev, dtype=dt)
+    gate = torch.empty((B, H, W, 128), device=dev, dtype=dt)
+    return q_n, k_n, v_n, q_f, k_f, v_f, gate
+
+
+@torch.library.custom_op("flashrelay_train::bifocal_pack_std_bwd", mutates_args=())
+def _bifocal_pack_std_bwd(
+    dq_n: Tensor,
+    dk_n: Tensor,
+    dv_n: Tensor,
+    dq_f: Tensor,
+    dk_f: Tensor,
+    dv_f: Tensor,
+    dgate: Tensor,
+    B: int,
+    H: int,
+    W: int,
+    n_near: int,
+    near_shift: int,
+    far_shift: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    return _require_ext().bifocal_pack_std_bwd(
+        dq_n, dk_n, dv_n, dq_f, dk_f, dv_f, dgate, B, H, W, n_near, near_shift, far_shift
+    )
+
+
+@_bifocal_pack_std_bwd.register_fake
+def _(
+    dq_n: Tensor,
+    dk_n: Tensor,
+    dv_n: Tensor,
+    dq_f: Tensor,
+    dk_f: Tensor,
+    dv_f: Tensor,
+    dgate: Tensor,
+    B: int,
+    H: int,
+    W: int,
+    n_near: int,
+    near_shift: int,
+    far_shift: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    nf = 4 - n_near
+    dev, dt = dgate.device, dgate.dtype
+    return (
+        torch.empty((B, H, W, 448), device=dev, dtype=dt),
+        torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
+        torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
+        torch.empty((nf, 1024, 8), device=dev, dtype=torch.float32),
+        torch.empty((nf, 1024, 8), device=dev, dtype=torch.float32),
+    )
+
+
+def _bp_std_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    qkvg, _pqn, _pkn, _pqf, _pkf, n_near, near_shift, far_shift = inputs
+    ctx.shape = (qkvg.shape[0], qkvg.shape[1], qkvg.shape[2])
+    ctx.meta = (n_near, near_shift, far_shift)
+    ctx.dev = qkvg.device
+    ctx.dt = qkvg.dtype
+
+
+def _bp_std_backward(
+    ctx: Any, dq_n: Tensor | None, dk_n: Tensor | None, dv_n: Tensor | None,
+    dq_f: Tensor | None, dk_f: Tensor | None, dv_f: Tensor | None, dgate: Tensor | None
+) -> tuple[Any, ...]:
+    B, H, W = ctx.shape
+    n_near, near_shift, far_shift = ctx.meta
+    nf = 4 - n_near
+    dev, dt = ctx.dev, ctx.dt
+    ptn, pbn = _win_pad(H, 8, near_shift)
+    pln, prn = _win_pad(W, 8, near_shift)
+    nwn = B * ((H + ptn + pbn) // 8) * ((W + pln + prn) // 8)
+    if dq_n is None: dq_n = torch.zeros((nwn, n_near, 64, 32), device=dev, dtype=dt)
+    if dk_n is None: dk_n = torch.zeros((nwn, n_near, 64, 32), device=dev, dtype=dt)
+    if dv_n is None: dv_n = torch.zeros((nwn, n_near, 64, 32), device=dev, dtype=dt)
+    if nf > 0:
+        ptf, pbf = _win_pad(H, 32, far_shift)
+        plf, prf = _win_pad(W, 32, far_shift)
+        nwf = B * ((H + ptf + pbf) // 32) * ((W + plf + prf) // 32)
+        if dq_f is None: dq_f = torch.zeros((nwf, nf, 1024, 32), device=dev, dtype=dt)
+        if dk_f is None: dk_f = torch.zeros((nwf, nf, 1024, 32), device=dev, dtype=dt)
+        if dv_f is None: dv_f = torch.zeros((nwf, nf, 1024, 32), device=dev, dtype=dt)
+    else:
+        z = torch.empty((0, 0, 1024, 32), device=dev, dtype=dt)
+        dq_f = dk_f = dv_f = z
+    if dgate is None:
+        dgate = torch.zeros((B, H, W, 128), device=dev, dtype=dt)
+    dqkvg, dpq_n, dpk_n, dpq_f, dpk_f = _bifocal_pack_std_bwd(
+        dq_n, dk_n, dv_n, dq_f, dk_f, dv_f, dgate, B, H, W, n_near, near_shift, far_shift
+    )
+    return dqkvg, dpq_n, dpk_n, (dpq_f if nf > 0 else None), (dpk_f if nf > 0 else None), None, None, None
+
+
+bifocal_pack_std.register_autograd(_bp_std_backward, setup_context=_bp_std_setup)
+
+
+@torch.library.custom_op("flashrelay_train::bifocal_unpack_gate_std_fwd", mutates_args=())
+def bifocal_unpack_gate_std(
+    o_near: Tensor, o_far: Tensor, gate: Tensor, n_near: int, near_shift: int, far_shift: int
+) -> Tensor:
+    return _require_ext().bifocal_unpack_gate_std_fwd(o_near, o_far, gate, n_near, near_shift, far_shift)
+
+
+@bifocal_unpack_gate_std.register_fake
+def _(o_near: Tensor, o_far: Tensor, gate: Tensor, n_near: int, near_shift: int, far_shift: int) -> Tensor:
+    return torch.empty_like(gate)
+
+
+@torch.library.custom_op("flashrelay_train::bifocal_unpack_gate_std_bwd", mutates_args=())
+def _bifocal_unpack_gate_std_bwd(
+    dgated: Tensor, o_near: Tensor, o_far: Tensor, gate: Tensor, n_near: int, near_shift: int, far_shift: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _require_ext().bifocal_unpack_gate_std_bwd(dgated, o_near, o_far, gate, n_near, near_shift, far_shift)
+
+
+@_bifocal_unpack_gate_std_bwd.register_fake
+def _(
+    dgated: Tensor, o_near: Tensor, o_far: Tensor, gate: Tensor, n_near: int, near_shift: int, far_shift: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    return torch.empty_like(o_near), torch.empty_like(o_far), torch.empty_like(gate)
+
+
+def _bug_std_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    o_near, o_far, gate, n_near, near_shift, far_shift = inputs
+    ctx.save_for_backward(o_near, o_far, gate)
+    ctx.meta = (n_near, near_shift, far_shift)
+
+
+def _bug_std_backward(ctx: Any, dgated: Tensor | None) -> tuple[Any, ...]:
+    o_near, o_far, gate = ctx.saved_tensors
+    n_near, near_shift, far_shift = ctx.meta
+    if dgated is None:
+        return None, None, None, None, None, None
+    do_near, do_far, dgate = _bifocal_unpack_gate_std_bwd(dgated, o_near, o_far, gate, n_near, near_shift, far_shift)
+    return do_near, (do_far if n_near < 4 else None), dgate, None, None, None
+
+
+bifocal_unpack_gate_std.register_autograd(_bug_std_backward, setup_context=_bug_std_setup)
+
+
+# ---------------------------------------------------------------------------
+# 7. Compact Shifted W32 Bifocal Pack / Unpack+Gate
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::bifocal_pack_w32compact_fwd", mutates_args=())
+def bifocal_pack_w32compact(
+    qkvg: Tensor,
+    pq_n: Tensor,
+    pk_n: Tensor,
+    pq_f: Tensor,
+    pk_f: Tensor,
+    n_near: int,
+    near_shift: int,
+) -> list[Tensor]:
+    return _require_ext().bifocal_pack_w32compact_fwd(qkvg, pq_n, pk_n, pq_f, pk_f, n_near, near_shift)
+
+
+@bifocal_pack_w32compact.register_fake
+def _(
+    qkvg: Tensor, pq_n: Tensor, pk_n: Tensor, pq_f: Tensor, pk_f: Tensor, n_near: int, near_shift: int
+) -> list[Tensor]:
+    B, H, W, _ = qkvg.shape
+    nf = 4 - n_near
+    ptn, pbn = _win_pad(H, 8, near_shift)
+    pln, prn = _win_pad(W, 8, near_shift)
+    nwn = B * ((H + ptn + pbn) // 8) * ((W + pln + prn) // 8)
+    nhf, nwf = H // 32 + 1, W // 32 + 1
+    n_c = B * 4
+    n_e = B * (2 * (nhf - 2) + 2 * (nwf - 2))
+    n_i = B * ((nhf - 2) * (nwf - 2))
+    dev, dt = qkvg.device, qkvg.dtype
+    return [
+        torch.empty((nwn, n_near, 64, 32), device=dev, dtype=dt),
+        torch.empty((nwn, n_near, 64, 32), device=dev, dtype=dt),
+        torch.empty((nwn, n_near, 64, 32), device=dev, dtype=dt),
+        torch.empty((n_c, nf, 256, 32), device=dev, dtype=dt),
+        torch.empty((n_c, nf, 1024, 32), device=dev, dtype=dt),
+        torch.empty((n_c, nf, 1024, 32), device=dev, dtype=dt),
+        torch.empty((n_e, nf, 512, 32), device=dev, dtype=dt),
+        torch.empty((n_e, nf, 1024, 32), device=dev, dtype=dt),
+        torch.empty((n_e, nf, 1024, 32), device=dev, dtype=dt),
+        torch.empty((n_i, nf, 1024, 32), device=dev, dtype=dt),
+        torch.empty((n_i, nf, 1024, 32), device=dev, dtype=dt),
+        torch.empty((n_i, nf, 1024, 32), device=dev, dtype=dt),
+        torch.empty((B, H, W, 128), device=dev, dtype=dt),
+    ]
+
+
+@torch.library.custom_op("flashrelay_train::bifocal_pack_w32compact_bwd", mutates_args=())
+def _bifocal_pack_w32compact_bwd(
+    dq_n: Tensor, dk_n: Tensor, dv_n: Tensor,
+    dq_c: Tensor, dk_c: Tensor, dv_c: Tensor,
+    dq_e: Tensor, dk_e: Tensor, dv_e: Tensor,
+    dq_i: Tensor, dk_i: Tensor, dv_i: Tensor,
+    dgate: Tensor,
+    B: int, H: int, W: int, n_near: int, near_shift: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    return _require_ext().bifocal_pack_w32compact_bwd(
+        dq_n, dk_n, dv_n, dq_c, dk_c, dv_c, dq_e, dk_e, dv_e, dq_i, dk_i, dv_i, dgate,
+        B, H, W, n_near, near_shift,
+    )
+
+
+@_bifocal_pack_w32compact_bwd.register_fake
+def _(
+    dq_n: Tensor, dk_n: Tensor, dv_n: Tensor,
+    dq_c: Tensor, dk_c: Tensor, dv_c: Tensor,
+    dq_e: Tensor, dk_e: Tensor, dv_e: Tensor,
+    dq_i: Tensor, dk_i: Tensor, dv_i: Tensor,
+    dgate: Tensor,
+    B: int, H: int, W: int, n_near: int, near_shift: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    nf = 4 - n_near
+    dev, dt = dgate.device, dgate.dtype
+    return (
+        torch.empty((B, H, W, 448), device=dev, dtype=dt),
+        torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
+        torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
+        torch.empty((nf, 1024, 8), device=dev, dtype=torch.float32),
+        torch.empty((nf, 1024, 8), device=dev, dtype=torch.float32),
+    )
+
+
+def _bp_comp_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    qkvg, _pqn, _pkn, _pqf, _pkf, n_near, near_shift = inputs
+    ctx.shape = (qkvg.shape[0], qkvg.shape[1], qkvg.shape[2])
+    ctx.meta = (n_near, near_shift)
+    ctx.dev = qkvg.device
+    ctx.dt = qkvg.dtype
+
+
+def _bp_comp_backward(ctx: Any, grads: list[Tensor | None]) -> tuple[Any, ...]:
+    B, H, W = ctx.shape
+    n_near, near_shift = ctx.meta
+    nf = 4 - n_near
+    dev, dt = ctx.dev, ctx.dt
+    ptn, pbn = _win_pad(H, 8, near_shift)
+    pln, prn = _win_pad(W, 8, near_shift)
+    nwn = B * ((H + ptn + pbn) // 8) * ((W + pln + prn) // 8)
+    nhf, nwf = H // 32 + 1, W // 32 + 1
+    n_c = B * 4
+    n_e = B * (2 * (nhf - 2) + 2 * (nwf - 2))
+    n_i = B * ((nhf - 2) * (nwf - 2))
+    shapes = [
+        (nwn, n_near, 64, 32), (nwn, n_near, 64, 32), (nwn, n_near, 64, 32),
+        (n_c, nf, 256, 32), (n_c, nf, 1024, 32), (n_c, nf, 1024, 32),
+        (n_e, nf, 512, 32), (n_e, nf, 1024, 32), (n_e, nf, 1024, 32),
+        (n_i, nf, 1024, 32), (n_i, nf, 1024, 32), (n_i, nf, 1024, 32),
+        (B, H, W, 128),
+    ]
+    g = [t if t is not None else torch.zeros(sh, device=dev, dtype=dt) for t, sh in zip(grads, shapes)]
+    dqkvg, dpq_n, dpk_n, dpq_f, dpk_f = _bifocal_pack_w32compact_bwd(
+        g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12],
+        B, H, W, n_near, near_shift,
+    )
+    return dqkvg, dpq_n, dpk_n, dpq_f, dpk_f, None, None
+
+
+bifocal_pack_w32compact.register_autograd(_bp_comp_backward, setup_context=_bp_comp_setup)
+
+
+@torch.library.custom_op("flashrelay_train::bifocal_unpack_gate_w32compact_fwd", mutates_args=())
+def bifocal_unpack_gate_w32compact(
+    o_near: Tensor, o_c: Tensor, o_e: Tensor, o_i: Tensor, gate: Tensor, n_near: int, near_shift: int
+) -> Tensor:
+    return _require_ext().bifocal_unpack_gate_w32compact_fwd(o_near, o_c, o_e, o_i, gate, n_near, near_shift)
+
+
+@bifocal_unpack_gate_w32compact.register_fake
+def _(o_near: Tensor, o_c: Tensor, o_e: Tensor, o_i: Tensor, gate: Tensor, n_near: int, near_shift: int) -> Tensor:
+    return torch.empty_like(gate)
+
+
+@torch.library.custom_op("flashrelay_train::bifocal_unpack_gate_w32compact_bwd", mutates_args=())
+def _bifocal_unpack_gate_w32compact_bwd(
+    dgated: Tensor, o_near: Tensor, o_c: Tensor, o_e: Tensor, o_i: Tensor, gate: Tensor, n_near: int, near_shift: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    return _require_ext().bifocal_unpack_gate_w32compact_bwd(dgated, o_near, o_c, o_e, o_i, gate, n_near, near_shift)
+
+
+@_bifocal_unpack_gate_w32compact_bwd.register_fake
+def _(
+    dgated: Tensor, o_near: Tensor, o_c: Tensor, o_e: Tensor, o_i: Tensor, gate: Tensor, n_near: int, near_shift: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    return (
+        torch.empty_like(o_near),
+        torch.empty_like(o_c),
+        torch.empty_like(o_e),
+        torch.empty_like(o_i),
+        torch.empty_like(gate),
+    )
+
+
+def _bug_comp_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    o_near, o_c, o_e, o_i, gate, n_near, near_shift = inputs
+    ctx.save_for_backward(o_near, o_c, o_e, o_i, gate)
+    ctx.meta = (n_near, near_shift)
+
+
+def _bug_comp_backward(ctx: Any, dgated: Tensor | None) -> tuple[Any, ...]:
+    o_near, o_c, o_e, o_i, gate = ctx.saved_tensors
+    n_near, near_shift = ctx.meta
+    if dgated is None:
+        return None, None, None, None, None, None, None
+    do_n, do_c, do_e, do_i, dgate = _bifocal_unpack_gate_w32compact_bwd(
+        dgated, o_near, o_c, o_e, o_i, gate, n_near, near_shift
+    )
+    return do_n, do_c, do_e, do_i, dgate, None, None
+
+
+bifocal_unpack_gate_w32compact.register_autograd(_bug_comp_backward, setup_context=_bug_comp_setup)
+
+
+# ---------------------------------------------------------------------------
+# 8. Flash-IET Rotated Pack / Unpack+Gate + Seed Mass + Fourier Factors
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::iet_pack_rot_fwd", mutates_args=())
+def iet_pack_rot(
+    qkvg: Tensor,
+    tile_ids: Tensor,
+    pq_n: Tensor,
+    pk_n: Tensor,
+    pq_loc: Tensor,
+    pk_loc: Tensor,
+    cy: Tensor,
+    sy: Tensor,
+    cx: Tensor,
+    sx: Tensor,
+    n_near: int,
+    near_shift: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    return _require_ext().iet_pack_rot_fwd(
+        qkvg, tile_ids, pq_n, pk_n, pq_loc, pk_loc, cy, sy, cx, sx, n_near, near_shift
+    )
+
+
+@iet_pack_rot.register_fake
+def _(
+    qkvg: Tensor, tile_ids: Tensor, pq_n: Tensor, pk_n: Tensor, pq_loc: Tensor, pk_loc: Tensor,
+    cy: Tensor, sy: Tensor, cx: Tensor, sx: Tensor, n_near: int, near_shift: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    B, H, W, _ = qkvg.shape
+    nf = 4 - n_near
+    ptn, pbn = _win_pad(H, 8, near_shift)
+    pln, prn = _win_pad(W, 8, near_shift)
+    nwn = B * ((H + ptn + pbn) // 8) * ((W + pln + prn) // 8)
+    th = (H + (16 - H % 16) % 16) // 16
+    tw = (W + (16 - W % 16) % 16) // 16
+    nt = th * tw
+    dev, dt = qkvg.device, qkvg.dtype
+    return (
+        torch.empty((nwn, n_near, 64, 32), device=dev, dtype=dt),
+        torch.empty((nwn, n_near, 64, 32), device=dev, dtype=dt),
+        torch.empty((nwn, n_near, 64, 32), device=dev, dtype=dt),
+        torch.empty((B * nf * nt, 1, 256, 32), device=dev, dtype=dt),
+        torch.empty((B * nf * nt, 1, 1024, 32), device=dev, dtype=dt),
+        torch.empty((B * nf * nt, 1, 1024, 32), device=dev, dtype=dt),
+        torch.empty((B, H, W, 128), device=dev, dtype=dt),
+    )
+
+
+@torch.library.custom_op("flashrelay_train::iet_pack_rot_bwd", mutates_args=())
+def _iet_pack_rot_bwd(
+    dq_n: Tensor, dk_n: Tensor, dv_n: Tensor,
+    dq_iet: Tensor, dk_iet: Tensor, dv_iet: Tensor,
+    dgate: Tensor, tile_ids: Tensor, pk_loc: Tensor,
+    cy: Tensor, sy: Tensor, cx: Tensor, sx: Tensor,
+    B: int, H: int, W: int, n_near: int, near_shift: int,
+) -> list[Tensor]:
+    return _require_ext().iet_pack_rot_bwd(
+        dq_n, dk_n, dv_n, dq_iet, dk_iet, dv_iet, dgate, tile_ids, pk_loc,
+        cy, sy, cx, sx, B, H, W, n_near, near_shift,
+    )
+
+
+@_iet_pack_rot_bwd.register_fake
+def _(
+    dq_n: Tensor, dk_n: Tensor, dv_n: Tensor,
+    dq_iet: Tensor, dk_iet: Tensor, dv_iet: Tensor,
+    dgate: Tensor, tile_ids: Tensor, pk_loc: Tensor,
+    cy: Tensor, sy: Tensor, cx: Tensor, sx: Tensor,
+    B: int, H: int, W: int, n_near: int, near_shift: int,
+) -> list[Tensor]:
+    nf = 4 - n_near
+    dev, dt = dgate.device, dgate.dtype
+    return [
+        torch.empty((B, H, W, 448), device=dev, dtype=dt),
+        torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
+        torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
+        torch.empty((nf, 256, 8), device=dev, dtype=torch.float32),
+        torch.empty((nf, 256, 8), device=dev, dtype=torch.float32),
+        torch.empty_like(cy),
+        torch.empty_like(sy),
+        torch.empty_like(cx),
+        torch.empty_like(sx),
+    ]
+
+
+def _iet_pack_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    qkvg, tile_ids, _pqn, _pkn, _pql, pk_loc, cy, sy, cx, sx, n_near, near_shift = inputs
+    ctx.save_for_backward(tile_ids, pk_loc, cy, sy, cx, sx)
+    ctx.shape = (qkvg.shape[0], qkvg.shape[1], qkvg.shape[2])
+    ctx.meta = (n_near, near_shift)
+    ctx.dev = qkvg.device
+    ctx.dt = qkvg.dtype
+
+
+def _iet_pack_backward(
+    ctx: Any, dq_n: Tensor | None, dk_n: Tensor | None, dv_n: Tensor | None,
+    dq_iet: Tensor | None, dk_iet: Tensor | None, dv_iet: Tensor | None, dgate: Tensor | None
+) -> tuple[Any, ...]:
+    tile_ids, pk_loc, cy, sy, cx, sx = ctx.saved_tensors
+    B, H, W = ctx.shape
+    n_near, near_shift = ctx.meta
+    nf = 4 - n_near
+    dev, dt = ctx.dev, ctx.dt
+    ptn, pbn = _win_pad(H, 8, near_shift)
+    pln, prn = _win_pad(W, 8, near_shift)
+    nwn = B * ((H + ptn + pbn) // 8) * ((W + pln + prn) // 8)
+    th = (H + (16 - H % 16) % 16) // 16
+    tw = (W + (16 - W % 16) % 16) // 16
+    nt = th * tw
+    if dq_n is None: dq_n = torch.zeros((nwn, n_near, 64, 32), device=dev, dtype=dt)
+    if dk_n is None: dk_n = torch.zeros((nwn, n_near, 64, 32), device=dev, dtype=dt)
+    if dv_n is None: dv_n = torch.zeros((nwn, n_near, 64, 32), device=dev, dtype=dt)
+    if dq_iet is None: dq_iet = torch.zeros((B * nf * nt, 1, 256, 32), device=dev, dtype=dt)
+    if dk_iet is None: dk_iet = torch.zeros((B * nf * nt, 1, 1024, 32), device=dev, dtype=dt)
+    if dv_iet is None: dv_iet = torch.zeros((B * nf * nt, 1, 1024, 32), device=dev, dtype=dt)
+    if dgate is None: dgate = torch.zeros((B, H, W, 128), device=dev, dtype=dt)
+    dqkvg, dpq_n, dpk_n, dpq_loc, dpk_loc, dcy, dsy, dcx, dsx = _iet_pack_rot_bwd(
+        dq_n, dk_n, dv_n, dq_iet, dk_iet, dv_iet, dgate, tile_ids, pk_loc, cy, sy, cx, sx,
+        B, H, W, n_near, near_shift,
+    )
+    return dqkvg, None, dpq_n, dpk_n, dpq_loc, dpk_loc, dcy, dsy, dcx, dsx, None, None
+
+
+iet_pack_rot.register_autograd(_iet_pack_backward, setup_context=_iet_pack_setup)
+
+
+@torch.library.custom_op("flashrelay_train::iet_unpack_gate_fwd", mutates_args=())
+def iet_unpack_gate(o_near: Tensor, o_iet: Tensor, gate: Tensor, n_near: int, near_shift: int) -> Tensor:
+    return _require_ext().iet_unpack_gate_fwd(o_near, o_iet, gate, n_near, near_shift)
+
+
+@iet_unpack_gate.register_fake
+def _(o_near: Tensor, o_iet: Tensor, gate: Tensor, n_near: int, near_shift: int) -> Tensor:
+    return torch.empty_like(gate)
+
+
+@torch.library.custom_op("flashrelay_train::iet_unpack_gate_bwd", mutates_args=())
+def _iet_unpack_gate_bwd(
+    dgated: Tensor, o_near: Tensor, o_iet: Tensor, gate: Tensor, n_near: int, near_shift: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _require_ext().iet_unpack_gate_bwd(dgated, o_near, o_iet, gate, n_near, near_shift)
+
+
+@_iet_unpack_gate_bwd.register_fake
+def _(
+    dgated: Tensor, o_near: Tensor, o_iet: Tensor, gate: Tensor, n_near: int, near_shift: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    return torch.empty_like(o_near), torch.empty_like(o_iet), torch.empty_like(gate)
+
+
+def _iet_ug_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    o_near, o_iet, gate, n_near, near_shift = inputs
+    ctx.save_for_backward(o_near, o_iet, gate)
+    ctx.meta = (n_near, near_shift)
+
+
+def _iet_ug_backward(ctx: Any, dgated: Tensor | None) -> tuple[Any, ...]:
+    o_near, o_iet, gate = ctx.saved_tensors
+    n_near, near_shift = ctx.meta
+    if dgated is None:
+        return None, None, None, None, None
+    do_near, do_iet, dgate = _iet_unpack_gate_bwd(dgated, o_near, o_iet, gate, n_near, near_shift)
+    return do_near, do_iet, dgate, None, None
+
+
+iet_unpack_gate.register_autograd(_iet_ug_backward, setup_context=_iet_ug_setup)
+
+
+@torch.library.custom_op("flashrelay_train::iet_scores_to_masses", mutates_args=())
+def iet_scores_to_masses(scores: Tensor) -> Tensor:
+    return _require_ext().iet_scores_to_masses(scores)
+
+
+@iet_scores_to_masses.register_fake
+def _(scores: Tensor) -> Tensor:
+    return torch.empty((scores.shape[0], 4), device=scores.device, dtype=torch.float32)
+
+
+@torch.library.custom_op("flashrelay_train::fourier_factors_rect_fwd", mutates_args=())
+def fourier_factors_rect(
+    coords: Tensor, freq: Tensor, a_raw: Tensor, b_raw: Tensor,
+    amp_gain: float, content: float, amp_bound: float,
+) -> tuple[Tensor, Tensor]:
+    return _require_ext().fourier_factors_rect_fwd(coords, freq, a_raw, b_raw, amp_gain, content, amp_bound)
+
+
+@fourier_factors_rect.register_fake
+def _(
+    coords: Tensor, freq: Tensor, a_raw: Tensor, b_raw: Tensor,
+    amp_gain: float, content: float, amp_bound: float,
+) -> tuple[Tensor, Tensor]:
+    return (
+        torch.empty((freq.shape[0], coords.shape[0], 8), device=freq.device, dtype=torch.float32),
+        torch.empty((freq.shape[0], coords.shape[0], 8), device=freq.device, dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("flashrelay_train::fourier_factors_rect_bwd", mutates_args=())
+def _fourier_factors_rect_bwd(
+    dpq: Tensor, dpk: Tensor, coords: Tensor, freq: Tensor, a_raw: Tensor, b_raw: Tensor,
+    amp_gain: float, content: float, amp_bound: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _require_ext().fourier_factors_rect_bwd(dpq, dpk, coords, freq, a_raw, b_raw, amp_gain, content, amp_bound)
+
+
+@_fourier_factors_rect_bwd.register_fake
+def _(
+    dpq: Tensor, dpk: Tensor, coords: Tensor, freq: Tensor, a_raw: Tensor, b_raw: Tensor,
+    amp_gain: float, content: float, amp_bound: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    return (
+        torch.empty_like(freq, dtype=torch.float32),
+        torch.empty_like(a_raw, dtype=torch.float32),
+        torch.empty_like(b_raw, dtype=torch.float32),
+    )
+
+
+def _fourier_rect_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    coords, freq, a_raw, b_raw, amp_gain, content, amp_bound = inputs
+    ctx.save_for_backward(coords, freq, a_raw, b_raw)
+    ctx.meta = (amp_gain, content, amp_bound)
+
+
+def _fourier_rect_backward(ctx: Any, dpq: Tensor | None, dpk: Tensor | None) -> tuple[Any, ...]:
+    coords, freq, a_raw, b_raw = ctx.saved_tensors
+    amp_gain, content, amp_bound = ctx.meta
+    if dpq is None and dpk is None:
+        return None, None, None, None, None, None, None
+    h, length = freq.shape[0], coords.shape[0]
+    if dpq is None:
+        dpq = torch.zeros((h, length, 8), device=freq.device, dtype=torch.float32)
+    if dpk is None:
+        dpk = torch.zeros((h, length, 8), device=freq.device, dtype=torch.float32)
+    dfreq, da_raw, db_raw = _fourier_factors_rect_bwd(
+        dpq, dpk, coords, freq, a_raw, b_raw, amp_gain, content, amp_bound
+    )
+    return None, dfreq, da_raw, db_raw, None, None, None
+
+
+fourier_factors_rect.register_autograd(_fourier_rect_backward, setup_context=_fourier_rect_setup)

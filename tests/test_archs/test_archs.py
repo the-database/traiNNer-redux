@@ -118,6 +118,11 @@ EXCLUDE_ARCH_SCALES = {
     "fdat_large": [{"scale": 1, "extra_arch_params": {}}],
     "fdat_xl": [{"scale": 1, "extra_arch_params": {}}],
     "fdat": [{"scale": 1, "extra_arch_params": {}}],
+    "flashrelay": [
+        {"scale": 1, "extra_arch_params": {}},
+        {"scale": 3, "extra_arch_params": {}},
+        {"scale": 4, "extra_arch_params": {}},
+    ],
     "docres_base": [
         {"scale": 2, "extra_arch_params": {}},
         {"scale": 3, "extra_arch_params": {}},
