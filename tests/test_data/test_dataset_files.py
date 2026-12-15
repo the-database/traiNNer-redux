@@ -131,6 +131,13 @@ def test_no_module_keeps_its_own_extension_list() -> None:
     assert set(VIPS_EXTS) <= set(IMAGE_EXTS)
 
 
+def test_video_datasets_read_tiff_frames(tmp_path: Path) -> None:
+    for name in ("f000.tiff", "f001.tif", "f002.png", "notes.txt"):
+        (tmp_path / name).write_bytes(b"")
+    files = paired_video_dataset._list_video_files(str(tmp_path), False)  # noqa: SLF001
+    assert files == ["f000.tiff", "f001.tif", "f002.png"]
+
+
 def test_is_hidden() -> None:
     assert is_hidden(".DS_Store")
     assert is_hidden("._a b.png")

@@ -26,7 +26,7 @@ IMAGE_EXTS = (
 VIPS_EXTS = (".v", ".vips")
 
 # the frames video datasets read
-VIDEO_FRAME_EXTS = (".png", ".jpg", ".jpeg", ".v")
+VIDEO_FRAME_EXTS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".v")
 
 # Files that sit next to images but are never images. Folder datasets leave them
 # out before pairing and keep everything else, since a file isn't dropped just for
