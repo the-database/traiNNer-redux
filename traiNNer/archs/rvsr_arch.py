@@ -164,13 +164,13 @@ class FlowPyramidNet(nn.Module):
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
                 nn.init.kaiming_normal_(m.weight, a=0.2, nonlinearity="leaky_relu")
-                nn.init.zeros_(m.bias)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
         self.zero_init_flow_heads()
 
     def zero_init_flow_heads(self) -> None:
         for dec in (self.dec1, self.dec2, self.dec3):
-            nn.init.zeros_(dec[-1].weight)
-            nn.init.zeros_(dec[-1].bias)
+            _zero_conv(dec[-1])
 
     def encode(self, frame: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         f1 = self.enc1(frame)
@@ -204,6 +204,186 @@ class FlowPyramidNet(nn.Module):
         flow1 = up1 + self.dec1(torch.cat([f1s_w, f1t, up1], dim=1))
 
         return self._up2(flow1), flow1
+
+
+class _CoreGraphs:
+    """CUDA graphs of ``RVSR._core`` for one input signature, with checkpointing's memory:
+    a forward graph run without grad, and a graph that recomputes the step with grad and
+    backpropagates it into the inputs and the parameters. Every frame of the unroll replays
+    the same two graphs (the inputs are copied into static buffers, the results copied out)."""
+
+    def __init__(
+        self,
+        net: Any,
+        layout: tuple[Any, ...],
+        sample: list[Tensor],
+        amp: tuple[bool, torch.dtype],
+    ) -> None:
+        self.layout = layout
+        self.params = [p for p in net.parameters() if p.requires_grad]
+        self.need = [t.requires_grad for t in sample]
+        self.static_in = [t.detach().clone() for t in sample]
+        amp_on, amp_dtype = amp
+
+        def autocast() -> Any:
+            return torch.autocast(
+                "cuda", dtype=amp_dtype, enabled=amp_on, cache_enabled=False
+            )
+
+        def run(inp: list[Tensor]) -> tuple[Tensor, Tensor]:
+            return net._core(*_unflatten_core_args(layout, inp))  # noqa: SLF001
+
+        # warm up on a side stream (lazy kernel setup, cudnn autotuning)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(3):
+                leaves = [
+                    t.detach().clone().requires_grad_(r)
+                    for t, r in zip(self.static_in, self.need, strict=True)
+                ]
+                with autocast():
+                    y, h = run(leaves)
+                torch.autograd.grad(
+                    (y, h),
+                    [t for t in leaves if t.requires_grad] + self.params,
+                    (torch.ones_like(y), torch.ones_like(h)),
+                    allow_unused=True,
+                )
+        torch.cuda.current_stream().wait_stream(side)
+
+        # the forward graph records no autograd graph: grad mode stays on (so backbones keep
+        # their training kernels) but nothing requires grad while it is captured
+        self.fwd = torch.cuda.CUDAGraph()
+        for p in self.params:
+            p.requires_grad_(False)
+        try:
+            with torch.enable_grad(), torch.cuda.graph(self.fwd), autocast():
+                self.static_y, self.static_h = run(self.static_in)
+        finally:
+            for p in self.params:
+                p.requires_grad_(True)
+
+        self.static_leaves = [
+            t.requires_grad_(r) if r else t
+            for t, r in zip(
+                (s.detach().clone() for s in self.static_in), self.need, strict=True
+            )
+        ]
+        self.static_gy = torch.zeros_like(self.static_y)
+        self.static_gh = torch.zeros_like(self.static_h)
+        self.bwd = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.bwd, pool=self.fwd.pool()):
+            with autocast():
+                y, h = run(self.static_leaves)
+            grads = torch.autograd.grad(
+                (y, h),
+                [t for t in self.static_leaves if t.requires_grad] + self.params,
+                (self.static_gy, self.static_gh),
+                allow_unused=True,
+            )
+        n_in = sum(self.need)
+        self.static_gin = list(grads[:n_in])
+        self.static_gparam: list[Tensor | None] = list(grads[n_in:])
+
+    def forward(self, inp: list[Tensor]) -> tuple[Tensor, Tensor]:
+        for s, t in zip(self.static_in, inp, strict=True):
+            s.copy_(t)
+        self.fwd.replay()
+        return self.static_y.clone(), self.static_h.clone()
+
+    def backward(
+        self, inp: list[Tensor], gy: Tensor | None, gh: Tensor | None
+    ) -> list[Tensor | None]:
+        for s, t in zip(self.static_leaves, inp, strict=True):
+            s.detach().copy_(t)
+        if gy is None:
+            self.static_gy.zero_()
+        else:
+            self.static_gy.copy_(gy)
+        if gh is None:
+            self.static_gh.zero_()
+        else:
+            self.static_gh.copy_(gh)
+        self.bwd.replay()
+        for p, g in zip(self.params, self.static_gparam, strict=True):
+            if g is None:
+                continue
+            if (
+                p.grad is None
+            ):  # in the parameter's own layout (fused optimizers need it)
+                p.grad = torch.empty_like(p).copy_(g)
+            else:
+                p.grad.add_(g)
+        it = iter(self.static_gin)
+        return [
+            (None if g is None else g.clone()) if r else None
+            for r in self.need
+            for g in ([next(it)] if r else [None])
+        ]
+
+
+class _GraphedCoreFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, runner: _CoreGraphs, *inp: Tensor) -> tuple[Tensor, Tensor]:
+        ctx.runner = runner
+        ctx.save_for_backward(*inp)
+        return runner.forward(list(inp))
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> tuple[Any, ...]:
+        gy, gh = grad_outputs
+        grads = ctx.runner.backward(list(ctx.saved_tensors), gy, gh)
+        return (None, *grads)
+
+
+def _flatten_core_args(args: tuple[Any, ...]) -> tuple[tuple[Any, ...], list[Tensor]]:
+    """``_core``'s arguments as a flat tensor list plus a hashable layout that rebuilds them:
+    per argument "t" (a tensor), "n" (None) or ("d", keys, kinds) for the context dict, whose
+    non-tensor values (sizes) go in the layout. The layout also holds every tensor's shape,
+    dtype and whether it needs grad, so it keys the graphs."""
+    layout: list[Any] = []
+    flat: list[Tensor] = []
+    for a in args:
+        if a is None:
+            layout.append("n")
+        elif isinstance(a, Tensor):
+            layout.append("t")
+            flat.append(a)
+        else:
+            keys = tuple(sorted(a))
+            kinds = []
+            for k in keys:
+                v = a[k]
+                if isinstance(v, Tensor):
+                    kinds.append(("t",))
+                    flat.append(v)
+                else:
+                    kinds.append(("v", v))
+            layout.append(("d", keys, tuple(kinds)))
+    sig = tuple((tuple(t.shape), t.dtype, t.requires_grad) for t in flat)
+    return (tuple(layout), sig), flat
+
+
+def _unflatten_core_args(
+    layout: tuple[Any, ...], flat: list[Tensor]
+) -> tuple[Any, ...]:
+    it = iter(flat)
+    out: list[Any] = []
+    for a in layout[0]:
+        if a == "n":
+            out.append(None)
+        elif a == "t":
+            out.append(next(it))
+        else:
+            _, keys, kinds = a
+            out.append(
+                {
+                    k: (next(it) if kd[0] == "t" else kd[1])
+                    for k, kd in zip(keys, kinds, strict=True)
+                }
+            )
+    return tuple(out)
 
 
 @dataclass
@@ -283,6 +463,7 @@ class RVSR(nn.Module):
         flow_aux_anneal_iters: int = 100000,
         flow_sup_weight: float = 0.1,
         fb_cue: bool = False,
+        cuda_graph: bool = False,
     ) -> None:
         super().__init__()
         from traiNNer.archs import build_network
@@ -313,7 +494,8 @@ class RVSR(nn.Module):
             backbone = dict(backbone)
             backbone.setdefault("scale", scale)
 
-        self.backbone: nn.Module = build_network(backbone)
+        # the backbone's split (extract_features, ...) is duck-typed, checked below
+        self.backbone: Any = build_network(backbone)
         for attr in ("extract_features", "forward_body", "forward_tail"):
             if not callable(getattr(self.backbone, attr, None)):
                 raise TypeError(
@@ -331,6 +513,10 @@ class RVSR(nn.Module):
         self.dcn_groups = dcn_groups
         self.dcn_max_residue = dcn_max_residue
         self.fb_cue = fb_cue
+        # training only: replay the per-frame memory path from CUDA graphs (see _CoreGraphs)
+        self.cuda_graph = cuda_graph
+        self._graphs: dict[Any, _CoreGraphs] = {}
+        self._graph_ok: bool | None = None  # graphs usable (no stochastic layers)
         self.feat_channels = int(getattr(self.backbone, "embed_dim", 96))
         self.trunk_stride = int(getattr(self.backbone, "trunk_stride", 1))
         if self.trunk_stride not in (1, 2):
@@ -374,14 +560,12 @@ class RVSR(nn.Module):
                     nn.Conv2d(c_h, dcn_groups * 9 * 3, 3, 1, 1),
                 )
                 _he_init(self.dcn_offset[:-1])  # unit-scale activations
-                nn.init.zeros_(self.dcn_offset[-1].weight)
-                nn.init.zeros_(self.dcn_offset[-1].bias)
+                _zero_conv(self.dcn_offset[-1])
                 self.dcn_weight = nn.Parameter(torch.empty(c_h, c_h, 3, 3))
                 self.dcn_bias = nn.Parameter(torch.zeros(c_h))
                 nn.init.kaiming_uniform_(self.dcn_weight, a=5**0.5)
         # zero-initialised fusion: exactly the backbone's SISR output at first
-        nn.init.zeros_(self.fuse_in.weight)
-        nn.init.zeros_(self.fuse_in.bias)
+        _zero_conv(self.fuse_in)
 
         if lookahead > 0:
             c_b = lookahead_channels
@@ -399,8 +583,7 @@ class RVSR(nn.Module):
             # gate on the look-ahead state once aligned to the output frame
             self.look_gate = nn.Conv2d(c_b + 3 + c_b, c_b, k, 1, p)
             self.fuse_look = nn.Conv2d(c_f + c_b, c_f, k, 1, p)
-            nn.init.zeros_(self.fuse_look.weight)
-            nn.init.zeros_(self.fuse_look.bias)
+            _zero_conv(self.fuse_look)
 
         # Auxiliary photometric flow loss (keeps flow_net from a zero-grad deadlock)
         self.flow_aux_weight = flow_aux_weight
@@ -500,7 +683,7 @@ class RVSR(nn.Module):
                 offset.float(),
                 self.dcn_weight.float(),
                 self.dcn_bias.float(),
-                padding=1,
+                padding=(1, 1),
                 mask=torch.sigmoid(m).float(),
             )
         return out.to(h_prev.dtype)
@@ -634,6 +817,90 @@ class RVSR(nn.Module):
         z = torch.sigmoid(self.look_update(gin))
         return (1.0 - z) * bh + z * torch.tanh(self.look_cand(gin))
 
+    def _core(
+        self,
+        x_t: Tensor,
+        feat_shallow: Tensor,
+        ctx: dict[str, Any] | None,
+        flow_full: Tensor,
+        flow_trunk: Tensor,
+        emb: Tensor | None,
+        cues: Tensor,
+        h_prev: Tensor,
+        valid_mask: Tensor,
+        look: Tensor | None,
+    ) -> tuple[Tensor, Tensor]:
+        """The memory-dependent part of a step (``_step`` minus the frame-only work,
+        which ``forward_sequence`` batches across frames). ``cues`` is the reset
+        gate's frame cue: the occlusion at trunk resolution (``"trunk"`` memory) or
+        the photometric error (+ ``fb_cues``) at LR (``"lr"``). Returns
+        ``(y_t, h_next)``."""
+        s = self.trunk_stride
+        if self.memory == "trunk":
+            h_al = warp_frame(h_prev, flow_trunk) * valid_mask
+            r_gate = torch.sigmoid(
+                self.reset_gate(torch.cat([feat_shallow, cues, h_al], dim=1))
+            )
+            h_reset = r_gate * h_al
+            h_trunk = h_reset
+            mask_h = valid_mask
+        else:
+            assert emb is not None
+            mask_h = (
+                F.interpolate(valid_mask, scale_factor=s, mode="nearest")
+                if s > 1
+                else valid_mask
+            )
+            h_al = self._align_hidden(h_prev, flow_full, emb) * mask_h
+            r_gate = torch.sigmoid(self.reset_gate(torch.cat([emb, cues, h_al], dim=1)))
+            h_reset = r_gate * h_al
+            h_trunk = F.pixel_unshuffle(h_reset, s) if s > 1 else h_reset
+
+        feat_fused = feat_shallow + self.fuse_in(
+            torch.cat([feat_shallow, h_trunk], dim=1)
+        )
+        if look is not None:
+            feat_fused = feat_fused + self.fuse_look(
+                torch.cat([feat_shallow, look], dim=1)
+            )
+        if ctx is not None:  # the backbone's per-frame context from extract_features
+            self.backbone.rvsr_ctx = dict(ctx)
+        feat_deep = self.backbone.forward_body(feat_fused)
+        y_t = self.backbone.forward_tail(feat_deep, x_t)
+
+        deep = feat_deep
+        if self.memory == "lr" and s > 1:
+            deep = F.pixel_shuffle(feat_deep, s)
+        gin = torch.cat([deep, h_reset], dim=1)
+        h_cand = torch.tanh(self.state_cand(gin))
+        z_gate = torch.sigmoid(self.update_gate(gin))
+        h_next = ((1.0 - z_gate) * h_reset + z_gate * h_cand) * mask_h
+        return y_t, h_next
+
+    def _graph_runner(self, args: tuple[Any, ...]) -> _CoreGraphs | None:
+        """The CUDA graphs for these ``_core`` arguments (captured on first use), or None
+        where graphs can't be used: a stochastic backbone (dropout, drop path), whose
+        graphed forward and recompute would draw different random numbers, or more input
+        signatures than are worth keeping."""
+        if self._graph_ok is None:
+            self._graph_ok = not any(
+                (isinstance(m, nn.Dropout) and m.p > 0)
+                or float(getattr(m, "drop_prob", 0.0) or 0.0) > 0
+                for m in self.modules()
+            )
+        if not self._graph_ok:
+            return None
+        layout, flat = _flatten_core_args(args)
+        amp = (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
+        key = (layout, amp)
+        runner = self._graphs.get(key)
+        if runner is None:
+            if len(self._graphs) >= 8:
+                return None
+            runner = _CoreGraphs(self, layout, flat, amp)
+            self._graphs[key] = runner
+        return runner
+
     def forward_sequence(
         self,
         x: Tensor,
@@ -648,6 +915,12 @@ class RVSR(nn.Module):
     ) -> tuple[Tensor, RecurrentState]:
         """Unroll over a clip ``(B, T, 3, H, W)``; output its first ``n_out``
         frames (default: all), reading the rest as look-ahead only.
+
+        Everything that doesn't depend on the memory (padding, flow pyramids, the
+        flow from each step's anchor, the photometric cues, the backbone's shallow
+        features, the whole look-ahead branch, the flow losses) runs batched over
+        the clip's frames; only the memory path runs frame by frame. The masks are
+        read on the host once, so the unroll never waits on the GPU.
 
         Args:
             x: Input sequence ``(B, T, 3, H, W)``.
@@ -677,39 +950,146 @@ class RVSR(nn.Module):
         out_h, out_w = orig_h * self.upscale, orig_w * self.upscale
         dev = x.device
         k = self.lookahead
+        s = self.trunk_stride
         t_used = min(t_in, n_out + k)  # frames anything here depends on
 
         compute_aux = (
             self.training and self.flow_aux_weight > 0 and not self._flow_aux_ended
         )
-        aux_sum: Tensor | None = None
-        aux_count = 0
         self.flow_aux_loss = None
         compute_sup = (
             self.training
             and self.flow_sup_weight > 0
             and (cam_flow is not None or layer_flow is not None)
         )
-        sup_sum: Tensor | None = None
-        sup_count = 0
         self.flow_sup_loss = None
 
-        # per-frame work, done once: padding, flow pyramid, look embedding
-        pads = [self.pad_frame(x[:, j]) for j in range(t_used)]
-        xs = [p[0] for p in pads]
-        valid = pads[0][1]
-        pyrs = [self.flow_net.encode(xp) for xp in xs]
-        s = self.trunk_stride
-        embs: list[Tensor] = []
-        back: list[
-            tuple[Tensor, Tensor]
-        ] = []  # frame j -> j+1: (flow_trunk, occ_trunk)
-        if k > 0:
-            embs = [self.look_embed(xp) for xp in xs]
-            for j in range(t_used - 1):
-                ff, f1 = self.flow_net(pyrs[j + 1], pyrs[j])
-                occ = (xs[j] - warp_frame(xs[j + 1], ff)).abs()
-                back.append((f1 if s == 2 else ff, self._to_trunk(occ, embs[j])))
+        # the masks on the host, read once
+        def host(m: Tensor | None) -> list[list[bool]] | None:
+            return None if m is None else m[:, :t_in].bool().cpu().tolist()
+
+        rm_h, sk_h, cut_h = host(reset_mask), host(skip_mask), host(cut_mask)
+        cam_h = (
+            host(cam_flow[:, :, 0] > 0)
+            if compute_sup and cam_flow is not None
+            else None
+        )
+        lay_h = (
+            host(layer_flow[:, :, 2].flatten(2).amax(2) > 0)
+            if compute_sup and layer_flow is not None
+            else None
+        )
+
+        def col(m: list[list[bool]] | None, t: int) -> list[bool]:
+            return [False] * b if m is None else [m[i][t] for i in range(b)]
+
+        # the step schedule, decided on the host: what each step does, and the
+        # anchor (frame index, or -1 for the carried state's) of every slot
+        carried = state
+        anc = [-1] * b  # per slot: the frame its anchor is (-1: carried state's)
+        has_state = state is not None
+        y_prev_none = state is None or state.y_prev is None
+        plan: list[dict[str, Any]] = []
+        for t in range(n_out):
+            rm = col(rm_h, t)
+            if not has_state:
+                is_reset = [True] * b
+                anc = [t] * b
+                has_state, y_prev_none = True, True
+            elif any(rm):
+                is_reset = rm
+                anc = [t if r else a for r, a in zip(rm, anc, strict=True)]
+                if all(rm):
+                    y_prev_none = True
+            else:
+                is_reset = [False] * b
+            sk = col(sk_h, t)
+            if sk_h is not None and not y_prev_none:
+                eff_skip = [q and not r for q, r in zip(sk, is_reset, strict=True)]
+            else:
+                eff_skip = [False] * b
+            if not y_prev_none and all(eff_skip):
+                plan.append({"t": t, "whole_skip": True})
+                continue
+            step = {
+                "t": t,
+                "whole_skip": False,
+                "anc": list(anc),
+                "is_reset": is_reset,
+                "eff_skip": eff_skip,
+                "partial_skip": (not y_prev_none) and any(eff_skip),
+            }
+            plan.append(step)
+            if step["partial_skip"]:
+                anc = [a if q else t for q, a in zip(eff_skip, anc, strict=True)]
+            else:
+                anc = [t] * b
+            y_prev_none = False
+        steps = [p for p in plan if not p["whole_skip"]]
+        n_s = len(steps)
+        if not steps:  # every output frame is held: the carried output, state unchanged
+            assert carried is not None and carried.y_prev is not None
+            return torch.stack([carried.y_prev] * n_out, dim=1), carried
+
+        # per-frame work, batched over the clip: padding, flow pyramids
+        x_pad_all, valid_all, _h, _w = self.pad_frame(x[:, :t_used].flatten(0, 1))
+        valid = valid_all[:b]
+        xs = x_pad_all.unflatten(0, (b, t_used))  # (B, T, 3, Hp, Wp)
+        pyr_all = [f.unflatten(0, (b, t_used)) for f in self.flow_net.encode(x_pad_all)]
+
+        def frames(src: Tensor, ts: list[int]) -> Tensor:
+            """Frames ``ts`` of a (B, T, ...) tensor, stacked step-major (S*B, ...)."""
+            return src[:, ts].transpose(0, 1).flatten(0, 1)
+
+        def anchor_of(src: Tensor, carried_t: Tensor | None, a: list[int]) -> Tensor:
+            """One step's anchor (B, ...): per slot frame ``a[i]`` of ``src``, or the
+            carried state's."""
+            if all(i >= 0 for i in a) and len(set(a)) == 1:
+                return src[:, a[0]]
+            parts = []
+            for i, ai in enumerate(a):
+                if ai < 0:
+                    assert carried_t is not None
+                    parts.append(carried_t[i : i + 1])
+                else:
+                    parts.append(src[i : i + 1, ai])
+            return torch.cat(parts, dim=0)
+
+        ts = [p["t"] for p in steps]
+        c_x = carried.x_anchor if carried is not None else None
+        c_p = carried.pyr_anchor if carried is not None else (None, None, None)
+        anc_x = torch.cat([anchor_of(xs, c_x, p["anc"]) for p in steps], dim=0)
+        anc_pyr = tuple(
+            torch.cat([anchor_of(pyr_all[lv], c_p[lv], p["anc"]) for p in steps], 0)
+            for lv in range(3)
+        )
+        x_s = frames(xs, ts)
+        pyr_s = tuple(frames(pyr_all[lv], ts) for lv in range(3))
+        flow_full_s, flow1_s = self.flow_net(anc_pyr, pyr_s)
+        x_warped_s = warp_frame(anc_x, flow_full_s)
+        occ_s = (x_s - x_warped_s).abs()
+        feat_s = self.backbone.extract_features(x_s)
+        ctx_s: dict[str, Any] | None = getattr(self.backbone, "rvsr_ctx", None)
+        emb_s: Tensor | None = None
+        if self.memory == "trunk":
+            flow_trunk_s = flow1_s if s == 2 else flow_full_s
+            cues_s = (
+                F.interpolate(
+                    occ_s,
+                    size=feat_s.shape[-2:],
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                if s == 2
+                else occ_s
+            )
+        else:
+            flow_trunk_s = flow_full_s
+            emb_s = self.lr_embed(x_s)
+            cues_s = occ_s
+            if self.fb_cue:
+                flow_bw_s, _ = self.flow_net(pyr_s, anc_pyr)
+                cues_s = torch.cat([occ_s, fb_cues(flow_full_s, flow_bw_s)], dim=1)
 
         def keep(j: int) -> Tensor:
             """1 where frame j+1 continues frame j's scene (no reset at j+1)."""
@@ -717,156 +1097,242 @@ class RVSR(nn.Module):
                 return torch.ones((b, 1, 1, 1), device=dev, dtype=x.dtype)
             return (~reset_mask[:, j + 1]).to(x.dtype).view(b, 1, 1, 1)
 
-        def look_at(t: int) -> Tensor | None:
-            """Gated look-ahead state for output frame t (None without the
-            branch; zeros where no future frame is available)."""
-            if k == 0:
-                return None
-            top = min(t + k, t_used - 1)
-            if top <= t:
-                return torch.zeros_like(embs[t])
-            bstate: Tensor | None = None
-            for j in range(top, t, -1):
-                if bstate is None:
-                    b_al = torch.zeros_like(embs[j])
-                    occ = torch.zeros_like(back[0][1])
-                else:
-                    fl, occ = back[j]
-                    b_al = warp_frame(bstate, fl) * valid * keep(j)
-                bstate = self._look_cell(embs[j], occ, b_al)
-            assert bstate is not None
-            fl, occ = back[t]
-            l_al = warp_frame(bstate, fl) * valid * keep(t)
-            g = torch.sigmoid(self.look_gate(torch.cat([embs[t], occ, l_al], dim=1)))
-            return g * l_al
-
-        outputs: list[Tensor] = []
-        for t in range(n_out):
-            x_pad, valid_mask = xs[t], valid
-            rm_t: Tensor | None = reset_mask[:, t] if reset_mask is not None else None
-
-            if state is None:
-                state = RecurrentState(
-                    x_anchor=x_pad,
-                    pyr_anchor=pyrs[t],
-                    h=self.zero_memory(x_pad),
-                    y_prev=None,
+        # look-ahead: every output step's backward chain, batched over steps by depth
+        looks: list[Tensor | None] = [None] * n_s
+        if k > 0 and n_s:
+            embs = self.look_embed(x_pad_all).unflatten(0, (b, t_used))
+            back_fl: Tensor | None = None
+            back_occ: Tensor | None = None
+            if t_used > 1:
+                js = list(range(t_used - 1))
+                ff, f1 = self.flow_net(
+                    tuple(frames(pyr_all[lv], [j + 1 for j in js]) for lv in range(3)),
+                    tuple(frames(pyr_all[lv], js) for lv in range(3)),
                 )
-                is_reset = torch.ones(b, dtype=torch.bool, device=dev)
-            elif rm_t is not None and bool(rm_t.any()):
-                rm4 = rm_t.view(b, 1, 1, 1)
-                state = RecurrentState(
-                    x_anchor=torch.where(rm4, x_pad, state.x_anchor),
-                    pyr_anchor=(
-                        torch.where(rm4, pyrs[t][0], state.pyr_anchor[0]),
-                        torch.where(rm4, pyrs[t][1], state.pyr_anchor[1]),
-                        torch.where(rm4, pyrs[t][2], state.pyr_anchor[2]),
-                    ),
-                    h=torch.where(rm4, torch.zeros_like(state.h), state.h),
-                    y_prev=None if bool(rm_t.all()) else state.y_prev,
-                )
-                is_reset = rm_t
-            else:
-                is_reset = torch.zeros(b, dtype=torch.bool, device=dev)
-
-            # never skip a slot on a reset step (or when y_prev is None)
-            if skip_mask is not None and state.y_prev is not None:
-                eff_skip = skip_mask[:, t] & (~is_reset)
-            else:
-                eff_skip = torch.zeros(b, dtype=torch.bool, device=dev)
-            if state.y_prev is not None and bool(eff_skip.all()):
-                outputs.append(state.y_prev)
-                continue
-
-            look = look_at(t)
-            if use_checkpoint and self.training and torch.is_grad_enabled():
-                y_full, h_next, x_warped, flow_full = grad_checkpoint(
-                    self._step_for_ckpt,
-                    x_pad,
-                    *pyrs[t],
-                    state.x_anchor,
-                    *state.pyr_anchor,
-                    state.h,
-                    valid_mask,
-                    look,
-                    use_reentrant=False,
-                )
-            else:
-                y_full, h_next, x_warped, flow_full = self._step(
-                    x_pad,
-                    pyrs[t],
-                    state.x_anchor,
-                    state.pyr_anchor,
-                    state.h,
-                    valid_mask,
-                    look,
-                )
-            y_crop = y_full[:, :, :out_h, :out_w]
-
-            # flow losses only on the unpadded region of active slots
-            if compute_aux:
-                is_cut = (
-                    cut_mask[:, t]
-                    if cut_mask is not None
-                    else torch.zeros(b, dtype=torch.bool, device=dev)
-                )
-                active = (~is_reset) & (~eff_skip) & (~is_cut)
-                if bool(active.any()):
-                    xw_u = x_warped[active, :, :orig_h, :orig_w]
-                    xp_u = x_pad[active, :, :orig_h, :orig_w]
-                    fl_u = flow_full[active, :, :orig_h, :orig_w]
-                    step_aux = (xw_u - xp_u).abs().mean() + (
-                        self.flow_aux_smooth_weight * flow_smoothness(fl_u, xp_u)
+                occ_b = (
+                    frames(xs, js) - warp_frame(frames(xs, [j + 1 for j in js]), ff)
+                ).abs()
+                like = embs[:, 0]
+                back_fl = (f1 if s == 2 else ff).unflatten(0, (len(js), b))
+                back_occ = (
+                    F.interpolate(
+                        occ_b,
+                        size=like.shape[-2:],
+                        mode="bilinear",
+                        align_corners=False,
                     )
-                    aux_sum = step_aux if aux_sum is None else aux_sum + step_aux
-                    aux_count += 1
-            if compute_sup:
-                live = (~is_reset) & (~eff_skip)
-                if cam_flow is not None:
-                    sup = (cam_flow[:, t, 0] > 0) & live
-                    if bool(sup.any()):
-                        step_sup = camera_flow_loss(
-                            flow_full[sup, :, :orig_h, :orig_w].float(),
-                            cam_flow[sup, t, 1:],
-                        )
-                        sup_sum = step_sup if sup_sum is None else sup_sum + step_sup
-                        sup_count += 1
-                if layer_flow is not None:
-                    sup = (layer_flow[:, t, 2].flatten(1).amax(1) > 0) & live
-                    if bool(sup.any()):
-                        step_sup = dense_flow_loss(
-                            flow_full[sup, :, :orig_h, :orig_w].float(),
-                            layer_flow[sup, t].float(),
-                        )
-                        sup_sum = step_sup if sup_sum is None else sup_sum + step_sup
-                        sup_count += 1
+                    if occ_b.shape[-2:] != like.shape[-2:]
+                    else occ_b
+                ).unflatten(0, (len(js), b))
+            tops = [min(t + k, t_used - 1) for t in ts]
+            bstate: list[Tensor | None] = [None] * n_s
+            for i in range(k):
+                act = [n for n in range(n_s) if tops[n] - i > ts[n]]
+                if not act:
+                    break
+                e = torch.cat([embs[:, tops[n] - i] for n in act], dim=0)
+                if i == 0:
+                    b_al = torch.zeros_like(e)
+                    occ = torch.zeros_like(e[:, :3])
+                else:
+                    assert back_fl is not None and back_occ is not None
+                    prev = torch.cat([bstate[n] for n in act], dim=0)  # type: ignore[misc]
+                    fl = torch.cat([back_fl[tops[n] - i] for n in act], dim=0)
+                    kp = torch.cat([keep(tops[n] - i) for n in act], dim=0)
+                    b_al = warp_frame(prev, fl) * valid.repeat(len(act), 1, 1, 1) * kp
+                    occ = torch.cat([back_occ[tops[n] - i] for n in act], dim=0)
+                new = self._look_cell(e, occ, b_al).split(b, dim=0)
+                for n, v in zip(act, new, strict=True):
+                    bstate[n] = v
+            fin = [n for n in range(n_s) if tops[n] > ts[n]]
+            if fin:
+                assert back_fl is not None and back_occ is not None
+                prev = torch.cat([bstate[n] for n in fin], dim=0)  # type: ignore[misc]
+                fl = torch.cat([back_fl[ts[n]] for n in fin], dim=0)
+                kp = torch.cat([keep(ts[n]) for n in fin], dim=0)
+                l_al = warp_frame(prev, fl) * valid.repeat(len(fin), 1, 1, 1) * kp
+                e = torch.cat([embs[:, ts[n]] for n in fin], dim=0)
+                occ = torch.cat([back_occ[ts[n]] for n in fin], dim=0)
+                g = torch.sigmoid(self.look_gate(torch.cat([e, occ, l_al], dim=1)))
+                for n, v in zip(fin, (g * l_al).split(b, dim=0), strict=True):
+                    looks[n] = v
+            for n in range(n_s):
+                if looks[n] is None:
+                    looks[n] = torch.zeros_like(embs[:, ts[n]])
 
-            # per-slot held-frame freeze when only some slots are skipped
-            if state.y_prev is not None and bool(eff_skip.any()):
-                sm4 = eff_skip.view(b, 1, 1, 1)
-                y_crop = torch.where(sm4, state.y_prev, y_crop)
-                state = RecurrentState(
-                    x_anchor=torch.where(sm4, state.x_anchor, x_pad),
-                    pyr_anchor=(
-                        torch.where(sm4, state.pyr_anchor[0], pyrs[t][0]),
-                        torch.where(sm4, state.pyr_anchor[1], pyrs[t][1]),
-                        torch.where(sm4, state.pyr_anchor[2], pyrs[t][2]),
-                    ),
-                    h=torch.where(sm4, state.h, h_next),
-                    y_prev=y_crop,
+        def sl(v: Tensor, n: int) -> Tensor:
+            return v[n * b : (n + 1) * b]
+
+        # the memory path, frame by frame
+        outputs: list[Tensor] = []
+        h = carried.h if carried is not None else None
+        y_prev = carried.y_prev if carried is not None else None
+        n = 0
+        for p in plan:
+            t = p["t"]
+            if p["whole_skip"]:
+                assert y_prev is not None
+                outputs.append(y_prev)
+                continue
+            if h is None:
+                h = self.zero_memory(xs[:, t])
+            elif any(p["is_reset"]):
+                if all(p["is_reset"]):
+                    h = torch.zeros_like(h)
+                else:
+                    assert reset_mask is not None
+                    rm4 = reset_mask[:, t].view(b, 1, 1, 1)
+                    h = torch.where(rm4, torch.zeros_like(h), h)
+                if all(p["is_reset"]):
+                    y_prev = None
+            ctx_n = (
+                None
+                if ctx_s is None
+                else {
+                    kk: sl(v, n)
+                    if isinstance(v, Tensor) and v.shape[0] == n_s * b
+                    else v
+                    for kk, v in ctx_s.items()
+                }
+            )
+            args = (
+                xs[:, t],
+                sl(feat_s, n),
+                ctx_n,
+                sl(flow_full_s, n),
+                sl(flow_trunk_s, n),
+                None if emb_s is None else sl(emb_s, n),
+                sl(cues_s, n),
+                h,
+                valid,
+                looks[n],
+            )
+            runner = (
+                self._graph_runner(args)
+                if self.cuda_graph
+                and self.training
+                and torch.is_grad_enabled()
+                and x.is_cuda
+                else None
+            )
+            if runner is not None:
+                y_full, h_next = _GraphedCoreFn.apply(
+                    runner, *_flatten_core_args(args)[1]
                 )
+            elif use_checkpoint and self.training and torch.is_grad_enabled():
+                y_full, h_next = grad_checkpoint(self._core, *args, use_reentrant=False)
             else:
-                state = RecurrentState(
-                    x_anchor=x_pad, pyr_anchor=pyrs[t], h=h_next, y_prev=y_crop
-                )
+                y_full, h_next = self._core(*args)
+            y_crop = y_full[:, :, :out_h, :out_w]
+            if p["partial_skip"]:
+                assert y_prev is not None
+                assert skip_mask is not None
+                sm = skip_mask[:, t].bool()
+                if reset_mask is not None:
+                    sm = sm & ~reset_mask[:, t].bool()
+                sm4 = sm.view(b, 1, 1, 1)
+                y_crop = torch.where(sm4, y_prev, y_crop)
+                h = torch.where(sm4, h, h_next)
+            else:
+                h = h_next
+            y_prev = y_crop
             outputs.append(y_crop)
+            n += 1
 
-        if aux_sum is not None and aux_count > 0:
-            self.flow_aux_loss = aux_sum / aux_count
-        if sup_sum is not None and sup_count > 0:
-            self.flow_sup_loss = sup_sum / sup_count
-        assert state is not None
-        return torch.stack(outputs, dim=1), state
+        # flow losses, on the unpadded region of active slots, averaged over the
+        # steps that have any
+        if n_s and (compute_aux or compute_sup):
+            aux_terms: list[Tensor] = []
+            sup_terms: list[Tensor] = []
+            sel_aux, sel_cam, sel_lay = [], [], []
+            for p in steps:
+                t = p["t"]
+                cut = col(cut_h, t)
+                live = [
+                    not r and not q
+                    for r, q in zip(p["is_reset"], p["eff_skip"], strict=True)
+                ]
+                sel_aux.append([i for i in range(b) if live[i] and not cut[i]])
+                cv, lv = col(cam_h, t), col(lay_h, t)
+                sel_cam.append([i for i in range(b) if live[i] and cv[i]])
+                sel_lay.append([i for i in range(b) if live[i] and lv[i]])
+            flat = [n * b + i for n, ii in enumerate(sel_aux) for i in ii]
+            flat += [n * b + i for n, ii in enumerate(sel_cam) for i in ii]
+            flat += [n * b + i for n, ii in enumerate(sel_lay) for i in ii]
+            idx_all = (
+                torch.tensor(flat, dtype=torch.long)
+                .pin_memory()
+                .to(dev, non_blocking=True)
+            )
+            pos = 0
+
+            def take(sel: list[list[int]]) -> list[tuple[int, Tensor]]:
+                nonlocal pos
+                res = []
+                for n, ii in enumerate(sel):
+                    if ii:
+                        res.append((n, idx_all[pos : pos + len(ii)]))
+                        pos += len(ii)
+                return res
+
+            g_aux, g_cam, g_lay = take(sel_aux), take(sel_cam), take(sel_lay)
+            if compute_aux:
+                for _n, idx in g_aux:
+                    xw_u = x_warped_s.index_select(0, idx)[:, :, :orig_h, :orig_w]
+                    xp_u = x_s.index_select(0, idx)[:, :, :orig_h, :orig_w]
+                    fl_u = flow_full_s.index_select(0, idx)[:, :, :orig_h, :orig_w]
+                    aux_terms.append(
+                        (xw_u - xp_u).abs().mean()
+                        + self.flow_aux_smooth_weight * flow_smoothness(fl_u, xp_u)
+                    )
+                if aux_terms:
+                    self.flow_aux_loss = torch.stack(aux_terms).mean()
+            if compute_sup:
+                # per step: camera term, then layer term (the unrolled order)
+                terms: dict[int, list[Tensor]] = {}
+                if cam_flow is not None:
+                    for n, idx in g_cam:
+                        ib = idx - n * b
+                        terms.setdefault(n, []).append(
+                            camera_flow_loss(
+                                flow_full_s.index_select(0, idx)[
+                                    :, :, :orig_h, :orig_w
+                                ].float(),
+                                cam_flow[:, ts[n], 1:].index_select(0, ib),
+                            )
+                        )
+                if layer_flow is not None:
+                    for n, idx in g_lay:
+                        ib = idx - n * b
+                        terms.setdefault(n, []).append(
+                            dense_flow_loss(
+                                flow_full_s.index_select(0, idx)[
+                                    :, :, :orig_h, :orig_w
+                                ].float(),
+                                layer_flow[:, ts[n]].index_select(0, ib).float(),
+                            )
+                        )
+                for n in sorted(terms):
+                    sup_terms.extend(terms[n])
+                if sup_terms:
+                    self.flow_sup_loss = torch.stack(sup_terms).mean()
+
+        # the state after the last output step
+        final_anc = anc
+        fx = anchor_of(xs, carried.x_anchor if carried is not None else None, final_anc)
+        f0, f1, f2 = (
+            anchor_of(
+                pyr_all[lv],
+                carried.pyr_anchor[lv] if carried is not None else None,
+                final_anc,
+            )
+            for lv in range(3)
+        )
+        fp = (f0, f1, f2)
+        assert h is not None
+        return torch.stack(outputs, dim=1), RecurrentState(
+            x_anchor=fx, pyr_anchor=fp, h=h, y_prev=y_prev
+        )
 
     def forward(
         self,
@@ -902,7 +1368,16 @@ def _he_init(layers: nn.Module) -> None:
     for m in layers.modules():
         if isinstance(m, nn.Conv2d):
             nn.init.kaiming_normal_(m.weight, a=0.2, nonlinearity="leaky_relu")
-            nn.init.zeros_(m.bias)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+
+
+def _zero_conv(m: nn.Module) -> None:
+    """Zero a conv's weight and bias (a zero-initialised head or fusion)."""
+    assert isinstance(m, nn.Conv2d)
+    nn.init.zeros_(m.weight)
+    if m.bias is not None:
+        nn.init.zeros_(m.bias)
 
 
 @ARCH_REGISTRY.register()
@@ -924,6 +1399,7 @@ def rvsr(
     flow_aux_anneal_iters: int = 100000,
     flow_sup_weight: float = 0.1,
     fb_cue: bool = False,
+    cuda_graph: bool = False,
 ) -> RVSR:
     """Recurrent VSR with every design option open (see ``RVSR``)."""
     return RVSR(
@@ -944,6 +1420,7 @@ def rvsr(
         flow_aux_anneal_iters=flow_aux_anneal_iters,
         flow_sup_weight=flow_sup_weight,
         fb_cue=fb_cue,
+        cuda_graph=cuda_graph,
     )
 
 
