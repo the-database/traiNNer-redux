@@ -84,6 +84,9 @@ def ensure_loaded(*, allow_jit: bool = True) -> bool:
         _CSRC_DIR / "binding.cpp",
         _CSRC_DIR / "norm_ffn_kernels.cu",
         _CSRC_DIR / "attn_pack_kernels.cu",
+        _CSRC_DIR / "norm_ffn_w64_kernels.cu",
+        _CSRC_DIR / "linear_kernels.cu",
+        _CSRC_DIR / "window_attn_kernels.cu",
     ]
     if not all(src.is_file() for src in sources):
         return False
@@ -91,16 +94,32 @@ def ensure_loaded(*, allow_jit: bool = True) -> bool:
         from torch.utils.cpp_extension import load
 
         is_win = sys.platform == "win32"
-        extra_cflags = ["/O2"] if is_win else ["-O3"]
+        extra_cflags = ["/O2", "/Zc:preprocessor"] if is_win else ["-O3"]
         extra_cuda_cflags = ["-O3", "--use_fast_math", "-lineinfo", "--threads", "0"]
         if is_win:
-            # CUDA 13.5+ CCCL headers reject MSVC's traditional preprocessor.
-            extra_cuda_cflags.extend(["-Xcompiler", "/O2", "-Xcompiler", "/Zc:preprocessor"])
+            extra_cuda_cflags.extend(["-Xcompiler", "/O2,/Zc:preprocessor"])
+        extra_include_paths: list[str] = []
+        extra_ldflags: list[str] = ["cublasLt.lib"] if is_win else []
+        try:
+            nvidia_root = Path(torch.__file__).resolve().parent.parent / "nvidia"
+            if nvidia_root.is_dir():
+                cu_maj = (torch.version.cuda or "").split(".")[0]
+                unified = nvidia_root / f"cu{cu_maj}" / "include" if cu_maj else None
+                if unified is not None and unified.is_dir():
+                    extra_include_paths.append(str(unified))
+                else:
+                    for inc in sorted(nvidia_root.glob("*/include")):
+                        if inc.is_dir():
+                            extra_include_paths.append(str(inc))
+        except Exception:
+            pass
         _C = load(
             name="flashrelay_train_ext",
             sources=[str(s) for s in sources],
             extra_cflags=extra_cflags,
             extra_cuda_cflags=extra_cuda_cflags,
+            extra_ldflags=extra_ldflags or None,
+            extra_include_paths=extra_include_paths or None,
             verbose=False,
         )
         return True
@@ -129,7 +148,7 @@ def _win_pad(size: int, ws: int, shift: int) -> tuple[int, int]:
 
 
 # ---------------------------------------------------------------------------
-# 1. SlowGain LayerNorm32 (C=128)
+# 1. SlowGain LayerNorm32 (C=64 or 128)
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("flashrelay_train::ln128_gain_fwd", mutates_args=())
 def _ln128_gain_fwd(x: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float) -> tuple[Tensor, Tensor, Tensor]:
@@ -138,7 +157,7 @@ def _ln128_gain_fwd(x: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: flo
 
 @_ln128_gain_fwd.register_fake
 def _(x: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float) -> tuple[Tensor, Tensor, Tensor]:
-    m = x.numel() // 128
+    m = x.numel() // x.shape[-1]
     return (
         torch.empty(x.shape, device=x.device, dtype=x.dtype),
         torch.empty((m,), device=x.device, dtype=torch.float32),
@@ -167,6 +186,8 @@ def _ln128_setup(ctx: Any, inputs: Any, output: Any) -> None:
     _y, mean, rstd = output
     ctx.save_for_backward(x, mean, rstd, w_raw)
     ctx.w_gain = w_gain
+    # mean / rstd get no gradient: don't fill zero tensors for them
+    ctx.set_materialize_grads(False)
 
 
 def _ln128_backward(ctx: Any, dy: Tensor | None, _dm: Any, _dr: Any) -> tuple[Any, ...]:
@@ -185,7 +206,7 @@ def ln128_gain(x: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float = 
 
 
 # ---------------------------------------------------------------------------
-# 2. Fused Residual Add + SlowGain LayerNorm32 (C=128)
+# 2. Fused Residual Add + SlowGain LayerNorm32 (C=64 or 128)
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("flashrelay_train::res_ln128_gain_fwd", mutates_args=())
 def _res_ln128_gain_fwd(
@@ -198,7 +219,7 @@ def _res_ln128_gain_fwd(
 def _(
     x: Tensor, delta: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    m = x.numel() // 128
+    m = x.numel() // x.shape[-1]
     return (
         torch.empty(x.shape, device=x.device, dtype=x.dtype),
         torch.empty(x.shape, device=x.device, dtype=x.dtype),
@@ -218,7 +239,11 @@ def _res_ln128_gain_bwd(
 def _(
     dz_skip: Tensor, dy: Tensor, z_saved: Tensor, mean: Tensor, rstd: Tensor, w_raw: Tensor, w_gain: float
 ) -> tuple[Tensor, Tensor, Tensor]:
-    return torch.empty_like(z_saved), torch.empty_like(w_raw), torch.empty_like(w_raw)
+    return (
+        torch.empty_like(z_saved, memory_format=torch.contiguous_format),
+        torch.empty_like(w_raw, memory_format=torch.contiguous_format),
+        torch.empty_like(w_raw, memory_format=torch.contiguous_format),
+    )
 
 
 def _res_ln128_setup(ctx: Any, inputs: Any, output: Any) -> None:
@@ -226,6 +251,8 @@ def _res_ln128_setup(ctx: Any, inputs: Any, output: Any) -> None:
     z, _y, mean, rstd = output
     ctx.save_for_backward(z, mean, rstd, w_raw)
     ctx.w_gain = w_gain
+    # mean / rstd get no gradient: don't fill zero tensors for them
+    ctx.set_materialize_grads(False)
 
 
 def _res_ln128_backward(ctx: Any, dz_skip: Tensor | None, dy: Tensor | None, _dm: Any, _dr: Any) -> tuple[Any, ...]:
@@ -264,8 +291,8 @@ def _gelu_split_ln128_fwd(
 def _(
     fc1: Tensor, w_raw: Tensor, b: Tensor, w_gain: float, eps: float
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    out_shape = (*fc1.shape[:-1], 128)
-    m = fc1.numel() // 256
+    out_shape = (*fc1.shape[:-1], fc1.shape[-1] // 2)
+    m = fc1.numel() // fc1.shape[-1]
     return (
         torch.empty(out_shape, device=fc1.device, dtype=fc1.dtype),
         torch.empty(out_shape, device=fc1.device, dtype=fc1.dtype),
@@ -285,7 +312,11 @@ def _gelu_split_ln128_bwd(
 def _(
     da: Tensor, dgn: Tensor, fc1: Tensor, mean: Tensor, rstd: Tensor, w_raw: Tensor, w_gain: float
 ) -> tuple[Tensor, Tensor, Tensor]:
-    return torch.empty_like(fc1), torch.empty_like(w_raw), torch.empty_like(w_raw)
+    return (
+        torch.empty_like(fc1, memory_format=torch.contiguous_format),
+        torch.empty_like(w_raw, memory_format=torch.contiguous_format),
+        torch.empty_like(w_raw, memory_format=torch.contiguous_format),
+    )
 
 
 def _gelu_split_setup(ctx: Any, inputs: Any, output: Any) -> None:
@@ -293,13 +324,15 @@ def _gelu_split_setup(ctx: Any, inputs: Any, output: Any) -> None:
     _a, _gn, mean, rstd = output
     ctx.save_for_backward(fc1, mean, rstd, w_raw)
     ctx.w_gain = w_gain
+    # mean / rstd get no gradient: don't fill zero tensors for them
+    ctx.set_materialize_grads(False)
 
 
 def _gelu_split_backward(ctx: Any, da: Tensor | None, dgn: Tensor | None, _dm: Any, _dr: Any) -> tuple[Any, ...]:
     fc1, mean, rstd, w_raw = ctx.saved_tensors
     if da is None and dgn is None:
         return None, None, None, None, None
-    out_shape = (*fc1.shape[:-1], 128)
+    out_shape = (*fc1.shape[:-1], fc1.shape[-1] // 2)
     if da is None:
         da = torch.zeros(out_shape, device=fc1.device, dtype=fc1.dtype)
     if dgn is None:
@@ -326,7 +359,7 @@ def dw3x3_mul_nhwc(gn: Tensor, a: Tensor, weight: Tensor, bias: Tensor, dw_gain:
 
 @dw3x3_mul_nhwc.register_fake
 def _(gn: Tensor, a: Tensor, weight: Tensor, bias: Tensor, dw_gain: float) -> Tensor:
-    return torch.empty_like(gn)
+    return torch.empty_like(gn, memory_format=torch.contiguous_format)
 
 
 @torch.library.custom_op("flashrelay_train::dw3x3_mul_nhwc_bwd", mutates_args=())
@@ -341,10 +374,10 @@ def _(
     dout: Tensor, gn: Tensor, a: Tensor, weight: Tensor, bias: Tensor, dw_gain: float
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     return (
-        torch.empty_like(gn),
-        torch.empty_like(a),
-        torch.empty((128, 1, 3, 3), device=weight.device, dtype=torch.float32),
-        torch.empty((128,), device=bias.device, dtype=torch.float32),
+        torch.empty_like(gn, memory_format=torch.contiguous_format),
+        torch.empty_like(a, memory_format=torch.contiguous_format),
+        torch.empty((gn.shape[-1], 1, 3, 3), device=weight.device, dtype=torch.float32),
+        torch.empty((gn.shape[-1],), device=bias.device, dtype=torch.float32),
     )
 
 
@@ -376,7 +409,7 @@ def qkvg_wn(w_raw: Tensor, wn_gain: Tensor, wn_scale: float, out_dtype_code: int
 @qkvg_wn.register_fake
 def _(w_raw: Tensor, wn_gain: Tensor, wn_scale: float, out_dtype_code: int) -> Tensor:
     dt = torch.bfloat16 if out_dtype_code == 0 else torch.float16
-    return torch.empty((448, 128), device=w_raw.device, dtype=dt)
+    return torch.empty(tuple(w_raw.shape), device=w_raw.device, dtype=dt)
 
 
 @torch.library.custom_op("flashrelay_train::qkvg_wn_bwd", mutates_args=())
@@ -406,8 +439,86 @@ def _qkvg_wn_backward(ctx: Any, dw_eff: Tensor | None) -> tuple[Any, ...]:
 qkvg_wn.register_autograd(_qkvg_wn_backward, setup_context=_qkvg_wn_setup)
 
 
+@torch.library.custom_op("flashrelay_train::bias_sum_bwd", mutates_args=())
 def bias_sum_bwd(dy: Tensor) -> Tensor:
     return _require_ext().bias_sum_bwd(dy)
+
+
+@bias_sum_bwd.register_fake
+def _(dy: Tensor) -> Tensor:
+    return torch.empty((dy.shape[-1],), device=dy.device, dtype=torch.float32)
+
+
+@torch.library.custom_op("flashrelay_train::linear_bwd_dw_db", mutates_args=())
+def linear_bwd_dw_db(dy: Tensor, x: Tensor, out_fp32: bool = False) -> tuple[Tensor, Tensor]:
+    return _require_ext().linear_bwd_dw_db(dy, x, out_fp32)
+
+
+@linear_bwd_dw_db.register_fake
+def _(dy: Tensor, x: Tensor, out_fp32: bool = False) -> tuple[Tensor, Tensor]:
+    out_dt = torch.float32 if out_fp32 else dy.dtype
+    return (
+        torch.empty((dy.shape[1], x.shape[1]), device=dy.device, dtype=out_dt),
+        torch.empty((dy.shape[1],), device=dy.device, dtype=out_dt),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5b. Custom FlashAttention-Style Tensor Core W8 (64x64, D=32) SDPA
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::w8_flash_fwd", mutates_args=())
+def _w8_flash_fwd(q: Tensor, k: Tensor, v: Tensor, scale: float) -> tuple[Tensor, Tensor]:
+    return _require_ext().w8_flash_fwd(q, k, v, scale)
+
+
+@_w8_flash_fwd.register_fake
+def _(q: Tensor, k: Tensor, v: Tensor, scale: float) -> tuple[Tensor, Tensor]:
+    del k, v, scale
+    return (
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty((q.shape[0], 64), device=q.device, dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("flashrelay_train::w8_flash_bwd", mutates_args=())
+def _w8_flash_bwd(
+    q: Tensor, k: Tensor, v: Tensor, o: Tensor, do_t: Tensor, lse: Tensor, scale: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _require_ext().w8_flash_bwd(q, k, v, o, do_t, lse, scale)
+
+
+@_w8_flash_bwd.register_fake
+def _(
+    q: Tensor, k: Tensor, v: Tensor, o: Tensor, do_t: Tensor, lse: Tensor, scale: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    del o, do_t, lse, scale
+    return (
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+    )
+
+
+def _w8_flash_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    q, k, v, scale = inputs
+    o, lse = output
+    ctx.save_for_backward(q, k, v, o, lse)
+    ctx.scale = scale
+
+
+def _w8_flash_backward(ctx: Any, do_t: Tensor | None, _dlse: Any) -> tuple[Any, ...]:
+    q, k, v, o, lse = ctx.saved_tensors
+    if do_t is None:
+        return None, None, None, None
+    dq, dk, dv = _w8_flash_bwd(q, k, v, o, do_t, lse, ctx.scale)
+    return dq, dk, dv, None
+
+
+_w8_flash_fwd.register_autograd(_w8_flash_backward, setup_context=_w8_flash_setup)
+
+
+def w8_flash_attn(q: Tensor, k: Tensor, v: Tensor, scale: float) -> Tensor:
+    return _w8_flash_fwd(q, k, v, scale)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -423,8 +534,15 @@ def bifocal_pack_std(
     n_near: int,
     near_shift: int,
     far_shift: int,
+    qk_norm: bool = False,
+    q_gain: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    return _require_ext().bifocal_pack_std_fwd(qkvg, pq_n, pk_n, pq_f, pk_f, n_near, near_shift, far_shift)
+    """qk_norm: apply the v2 per-head bounded Q/K norm (`_qk_bound_norm`) to qkvg inside the pack.
+    q_gain: optional raw per-head gain parameter p [heads] (fp32); the normalized Q is scaled by
+    4**tanh(p) (needs qk_norm). Its gradient is dL/dp."""
+    return _require_ext().bifocal_pack_std_fwd(
+        qkvg, pq_n, pk_n, pq_f, pk_f, n_near, near_shift, far_shift, qk_norm, q_gain
+    )
 
 
 @bifocal_pack_std.register_fake
@@ -437,9 +555,12 @@ def _(
     n_near: int,
     near_shift: int,
     far_shift: int,
+    qk_norm: bool = False,
+    q_gain: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    B, H, W, _ = qkvg.shape
-    nf = 4 - n_near
+    B, H, W, cq = qkvg.shape
+    nht = cq // 112
+    nf = nht - n_near
     ptn, pbn = _win_pad(H, 8, near_shift)
     pln, prn = _win_pad(W, 8, near_shift)
     nwn = B * ((H + ptn + pbn) // 8) * ((W + pln + prn) // 8)
@@ -458,7 +579,7 @@ def _(
         q_f = torch.empty((0, 0, 1024, 32), device=dev, dtype=dt)
         k_f = torch.empty((0, 0, 1024, 32), device=dev, dtype=dt)
         v_f = torch.empty((0, 0, 1024, 32), device=dev, dtype=dt)
-    gate = torch.empty((B, H, W, 128), device=dev, dtype=dt)
+    gate = torch.empty((B, H, W, 32 * nht), device=dev, dtype=dt)
     return q_n, k_n, v_n, q_f, k_f, v_f, gate
 
 
@@ -477,9 +598,12 @@ def _bifocal_pack_std_bwd(
     n_near: int,
     near_shift: int,
     far_shift: int,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    qkvg: Tensor,
+    qk_norm: bool,
+    q_gain: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     return _require_ext().bifocal_pack_std_bwd(
-        dq_n, dk_n, dv_n, dq_f, dk_f, dv_f, dgate, B, H, W, n_near, near_shift, far_shift
+        dq_n, dk_n, dv_n, dq_f, dk_f, dv_f, dgate, B, H, W, n_near, near_shift, far_shift, qkvg, qk_norm, q_gain
     )
 
 
@@ -498,21 +622,33 @@ def _(
     n_near: int,
     near_shift: int,
     far_shift: int,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    nf = 4 - n_near
+    qkvg: Tensor,
+    qk_norm: bool,
+    q_gain: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    nht = dgate.shape[-1] // 32
+    nf = nht - n_near
     dev, dt = dgate.device, dgate.dtype
     return (
-        torch.empty((B, H, W, 448), device=dev, dtype=dt),
+        torch.empty((B, H, W, 112 * nht), device=dev, dtype=dt),
         torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
         torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
         torch.empty((nf, 1024, 8), device=dev, dtype=torch.float32),
         torch.empty((nf, 1024, 8), device=dev, dtype=torch.float32),
+        torch.empty((nht if q_gain is not None else 0,), device=dev, dtype=torch.float32),
     )
 
 
 def _bp_std_setup(ctx: Any, inputs: Any, output: Any) -> None:
-    qkvg, _pqn, _pkn, _pqf, _pkf, n_near, near_shift, far_shift = inputs
+    qkvg, _pqn, _pkn, _pqf, _pkf, n_near, near_shift, far_shift = inputs[:8]
+    ctx.qk_norm = bool(inputs[8]) if len(inputs) > 8 else False
+    q_gain = inputs[9] if len(inputs) > 9 else None
+    ctx.has_gain = q_gain is not None
+    if ctx.qk_norm:
+        # the norm backward needs the pre-norm Q/K (and the Q gain)
+        ctx.save_for_backward(qkvg, *((q_gain,) if ctx.has_gain else ()))
     ctx.shape = (qkvg.shape[0], qkvg.shape[1], qkvg.shape[2])
+    ctx.nht = qkvg.shape[3] // 112
     ctx.meta = (n_near, near_shift, far_shift)
     ctx.dev = qkvg.device
     ctx.dt = qkvg.dtype
@@ -524,7 +660,7 @@ def _bp_std_backward(
 ) -> tuple[Any, ...]:
     B, H, W = ctx.shape
     n_near, near_shift, far_shift = ctx.meta
-    nf = 4 - n_near
+    nf = ctx.nht - n_near
     dev, dt = ctx.dev, ctx.dt
     ptn, pbn = _win_pad(H, 8, near_shift)
     pln, prn = _win_pad(W, 8, near_shift)
@@ -543,11 +679,17 @@ def _bp_std_backward(
         z = torch.empty((0, 0, 1024, 32), device=dev, dtype=dt)
         dq_f = dk_f = dv_f = z
     if dgate is None:
-        dgate = torch.zeros((B, H, W, 128), device=dev, dtype=dt)
-    dqkvg, dpq_n, dpk_n, dpq_f, dpk_f = _bifocal_pack_std_bwd(
-        dq_n, dk_n, dv_n, dq_f, dk_f, dv_f, dgate, B, H, W, n_near, near_shift, far_shift
+        dgate = torch.zeros((B, H, W, 32 * ctx.nht), device=dev, dtype=dt)
+    qkvg = ctx.saved_tensors[0] if ctx.qk_norm else torch.empty(0, device=dev, dtype=dt)
+    q_gain = ctx.saved_tensors[1] if ctx.has_gain else None
+    dqkvg, dpq_n, dpk_n, dpq_f, dpk_f, dgain = _bifocal_pack_std_bwd(
+        dq_n, dk_n, dv_n, dq_f, dk_f, dv_f, dgate, B, H, W, n_near, near_shift, far_shift, qkvg, ctx.qk_norm,
+        q_gain,
     )
-    return dqkvg, dpq_n, dpk_n, (dpq_f if nf > 0 else None), (dpk_f if nf > 0 else None), None, None, None
+    return (
+        dqkvg, dpq_n, dpk_n, (dpq_f if nf > 0 else None), (dpk_f if nf > 0 else None), None, None, None, None,
+        (dgain if ctx.has_gain else None),
+    )
 
 
 bifocal_pack_std.register_autograd(_bp_std_backward, setup_context=_bp_std_setup)
@@ -591,7 +733,7 @@ def _bug_std_backward(ctx: Any, dgated: Tensor | None) -> tuple[Any, ...]:
     if dgated is None:
         return None, None, None, None, None, None
     do_near, do_far, dgate = _bifocal_unpack_gate_std_bwd(dgated, o_near, o_far, gate, n_near, near_shift, far_shift)
-    return do_near, (do_far if n_near < 4 else None), dgate, None, None, None
+    return do_near, (do_far if n_near < gate.shape[-1] // 32 else None), dgate, None, None, None
 
 
 bifocal_unpack_gate_std.register_autograd(_bug_std_backward, setup_context=_bug_std_setup)
@@ -609,16 +751,25 @@ def bifocal_pack_w32compact(
     pk_f: Tensor,
     n_near: int,
     near_shift: int,
+    qk_norm: bool = False,
+    q_gain: Tensor | None = None,
 ) -> list[Tensor]:
-    return _require_ext().bifocal_pack_w32compact_fwd(qkvg, pq_n, pk_n, pq_f, pk_f, n_near, near_shift)
+    """qk_norm: apply the v2 per-head bounded Q/K norm (`_qk_bound_norm`) to qkvg inside the pack.
+    q_gain: optional raw per-head gain parameter p [heads] (fp32); the normalized Q is scaled by
+    4**tanh(p) (needs qk_norm). Its gradient is dL/dp."""
+    return _require_ext().bifocal_pack_w32compact_fwd(
+        qkvg, pq_n, pk_n, pq_f, pk_f, n_near, near_shift, qk_norm, q_gain
+    )
 
 
 @bifocal_pack_w32compact.register_fake
 def _(
-    qkvg: Tensor, pq_n: Tensor, pk_n: Tensor, pq_f: Tensor, pk_f: Tensor, n_near: int, near_shift: int
+    qkvg: Tensor, pq_n: Tensor, pk_n: Tensor, pq_f: Tensor, pk_f: Tensor, n_near: int, near_shift: int,
+    qk_norm: bool = False, q_gain: Tensor | None = None,
 ) -> list[Tensor]:
-    B, H, W, _ = qkvg.shape
-    nf = 4 - n_near
+    B, H, W, cq = qkvg.shape
+    nht = cq // 112
+    nf = nht - n_near
     ptn, pbn = _win_pad(H, 8, near_shift)
     pln, prn = _win_pad(W, 8, near_shift)
     nwn = B * ((H + ptn + pbn) // 8) * ((W + pln + prn) // 8)
@@ -640,7 +791,7 @@ def _(
         torch.empty((n_i, nf, 1024, 32), device=dev, dtype=dt),
         torch.empty((n_i, nf, 1024, 32), device=dev, dtype=dt),
         torch.empty((n_i, nf, 1024, 32), device=dev, dtype=dt),
-        torch.empty((B, H, W, 128), device=dev, dtype=dt),
+        torch.empty((B, H, W, 32 * nht), device=dev, dtype=dt),
     ]
 
 
@@ -652,10 +803,11 @@ def _bifocal_pack_w32compact_bwd(
     dq_i: Tensor, dk_i: Tensor, dv_i: Tensor,
     dgate: Tensor,
     B: int, H: int, W: int, n_near: int, near_shift: int,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    qkvg: Tensor, qk_norm: bool, q_gain: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     return _require_ext().bifocal_pack_w32compact_bwd(
         dq_n, dk_n, dv_n, dq_c, dk_c, dv_c, dq_e, dk_e, dv_e, dq_i, dk_i, dv_i, dgate,
-        B, H, W, n_near, near_shift,
+        B, H, W, n_near, near_shift, qkvg, qk_norm, q_gain,
     )
 
 
@@ -667,21 +819,31 @@ def _(
     dq_i: Tensor, dk_i: Tensor, dv_i: Tensor,
     dgate: Tensor,
     B: int, H: int, W: int, n_near: int, near_shift: int,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    nf = 4 - n_near
+    qkvg: Tensor, qk_norm: bool, q_gain: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    nht = dgate.shape[-1] // 32
+    nf = nht - n_near
     dev, dt = dgate.device, dgate.dtype
     return (
-        torch.empty((B, H, W, 448), device=dev, dtype=dt),
+        torch.empty((B, H, W, 112 * nht), device=dev, dtype=dt),
         torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
         torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
         torch.empty((nf, 1024, 8), device=dev, dtype=torch.float32),
         torch.empty((nf, 1024, 8), device=dev, dtype=torch.float32),
+        torch.empty((nht if q_gain is not None else 0,), device=dev, dtype=torch.float32),
     )
 
 
 def _bp_comp_setup(ctx: Any, inputs: Any, output: Any) -> None:
-    qkvg, _pqn, _pkn, _pqf, _pkf, n_near, near_shift = inputs
+    qkvg, _pqn, _pkn, _pqf, _pkf, n_near, near_shift = inputs[:7]
+    ctx.qk_norm = bool(inputs[7]) if len(inputs) > 7 else False
+    q_gain = inputs[8] if len(inputs) > 8 else None
+    ctx.has_gain = q_gain is not None
+    if ctx.qk_norm:
+        # the norm backward needs the pre-norm Q/K (and the Q gain)
+        ctx.save_for_backward(qkvg, *((q_gain,) if ctx.has_gain else ()))
     ctx.shape = (qkvg.shape[0], qkvg.shape[1], qkvg.shape[2])
+    ctx.nht = qkvg.shape[3] // 112
     ctx.meta = (n_near, near_shift)
     ctx.dev = qkvg.device
     ctx.dt = qkvg.dtype
@@ -690,7 +852,7 @@ def _bp_comp_setup(ctx: Any, inputs: Any, output: Any) -> None:
 def _bp_comp_backward(ctx: Any, grads: list[Tensor | None]) -> tuple[Any, ...]:
     B, H, W = ctx.shape
     n_near, near_shift = ctx.meta
-    nf = 4 - n_near
+    nf = ctx.nht - n_near
     dev, dt = ctx.dev, ctx.dt
     ptn, pbn = _win_pad(H, 8, near_shift)
     pln, prn = _win_pad(W, 8, near_shift)
@@ -704,14 +866,16 @@ def _bp_comp_backward(ctx: Any, grads: list[Tensor | None]) -> tuple[Any, ...]:
         (n_c, nf, 256, 32), (n_c, nf, 1024, 32), (n_c, nf, 1024, 32),
         (n_e, nf, 512, 32), (n_e, nf, 1024, 32), (n_e, nf, 1024, 32),
         (n_i, nf, 1024, 32), (n_i, nf, 1024, 32), (n_i, nf, 1024, 32),
-        (B, H, W, 128),
+        (B, H, W, 32 * ctx.nht),
     ]
     g = [t if t is not None else torch.zeros(sh, device=dev, dtype=dt) for t, sh in zip(grads, shapes)]
-    dqkvg, dpq_n, dpk_n, dpq_f, dpk_f = _bifocal_pack_w32compact_bwd(
+    qkvg = ctx.saved_tensors[0] if ctx.qk_norm else torch.empty(0, device=dev, dtype=dt)
+    q_gain = ctx.saved_tensors[1] if ctx.has_gain else None
+    dqkvg, dpq_n, dpk_n, dpq_f, dpk_f, dgain = _bifocal_pack_w32compact_bwd(
         g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12],
-        B, H, W, n_near, near_shift,
+        B, H, W, n_near, near_shift, qkvg, ctx.qk_norm, q_gain,
     )
-    return dqkvg, dpq_n, dpk_n, dpq_f, dpk_f, None, None
+    return dqkvg, dpq_n, dpk_n, dpq_f, dpk_f, None, None, None, (dgain if ctx.has_gain else None)
 
 
 bifocal_pack_w32compact.register_autograd(_bp_comp_backward, setup_context=_bp_comp_setup)
@@ -767,6 +931,120 @@ def _bug_comp_backward(ctx: Any, dgated: Tensor | None) -> tuple[Any, ...]:
 
 
 bifocal_unpack_gate_w32compact.register_autograd(_bug_comp_backward, setup_context=_bug_comp_setup)
+
+
+# ---------------------------------------------------------------------------
+# 7b. v2 per-head bounded Q/K norm on a whole qkvg row (paths that need it before packing)
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::qk_bound_norm_fwd", mutates_args=())
+def qk_bound_norm(qkvg: Tensor) -> Tensor:
+    """`_qk_bound_norm` in one pass: each head's 24 Q and K channels normalized, V and gate copied."""
+    return _require_ext().qk_bound_norm_fwd(qkvg)
+
+
+@qk_bound_norm.register_fake
+def _(qkvg: Tensor) -> Tensor:
+    return torch.empty_like(qkvg, memory_format=torch.contiguous_format)
+
+
+@torch.library.custom_op("flashrelay_train::qk_bound_norm_bwd", mutates_args=())
+def _qk_bound_norm_bwd(dy: Tensor, qkvg: Tensor) -> Tensor:
+    return _require_ext().qk_bound_norm_bwd(dy, qkvg)
+
+
+@_qk_bound_norm_bwd.register_fake
+def _(dy: Tensor, qkvg: Tensor) -> Tensor:
+    return torch.empty_like(dy, memory_format=torch.contiguous_format)
+
+
+def _qkbn_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    ctx.save_for_backward(inputs[0])
+
+
+def _qkbn_backward(ctx: Any, dy: Tensor | None) -> Tensor | None:
+    if dy is None:
+        return None
+    (qkvg,) = ctx.saved_tensors
+    return _qk_bound_norm_bwd(dy, qkvg)
+
+
+qk_bound_norm.register_autograd(_qkbn_backward, setup_context=_qkbn_setup)
+
+
+@torch.library.custom_op("flashrelay_train::qk_bound_norm_gain_fwd", mutates_args=())
+def qk_bound_norm_gain(qkvg: Tensor, q_gain: Tensor) -> Tensor:
+    """`qk_bound_norm`, then each head's normalized Q scaled by 4**tanh(q_gain) (q_gain: raw [heads], fp32)."""
+    return _require_ext().qk_bound_norm_gain_fwd(qkvg, q_gain)
+
+
+@qk_bound_norm_gain.register_fake
+def _(qkvg: Tensor, q_gain: Tensor) -> Tensor:
+    return torch.empty_like(qkvg, memory_format=torch.contiguous_format)
+
+
+@torch.library.custom_op("flashrelay_train::qk_bound_norm_gain_bwd", mutates_args=())
+def _qk_bound_norm_gain_bwd(dy: Tensor, qkvg: Tensor, q_gain: Tensor) -> tuple[Tensor, Tensor]:
+    return _require_ext().qk_bound_norm_gain_bwd(dy, qkvg, q_gain)
+
+
+@_qk_bound_norm_gain_bwd.register_fake
+def _(dy: Tensor, qkvg: Tensor, q_gain: Tensor) -> tuple[Tensor, Tensor]:
+    return (
+        torch.empty_like(dy, memory_format=torch.contiguous_format),
+        torch.empty((qkvg.shape[-1] // 112,), device=dy.device, dtype=torch.float32),
+    )
+
+
+def _qkbng_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    ctx.save_for_backward(inputs[0], inputs[1])
+
+
+def _qkbng_backward(ctx: Any, dy: Tensor | None) -> tuple[Tensor | None, Tensor | None]:
+    if dy is None:
+        return None, None
+    qkvg, q_gain = ctx.saved_tensors
+    return _qk_bound_norm_gain_bwd(dy, qkvg, q_gain)
+
+
+qk_bound_norm_gain.register_autograd(_qkbng_backward, setup_context=_qkbng_setup)
+
+
+@torch.library.custom_op("flashrelay_train::rms_cond_fwd", mutates_args=())
+def rms_cond(x: Tensor, cdim: int) -> Tensor:
+    """v2 RMS conditioning x * rsqrt(1 + mean_c(x^2)) over channel dim `cdim` (3: NHWC, 1: NCHW in
+    channels_last memory), C = 64 or 128, bf16/fp16; same results as the PyTorch `_rms_cond_*`."""
+    return _require_ext().rms_cond_fwd(x, cdim)
+
+
+@rms_cond.register_fake
+def _(x: Tensor, cdim: int) -> Tensor:
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("flashrelay_train::rms_cond_bwd", mutates_args=())
+def _rms_cond_bwd(dy: Tensor, x: Tensor, cdim: int) -> Tensor:
+    return _require_ext().rms_cond_bwd(dy, x, cdim)
+
+
+@_rms_cond_bwd.register_fake
+def _(dy: Tensor, x: Tensor, cdim: int) -> Tensor:
+    return torch.empty_like(x)
+
+
+def _rmsc_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    ctx.save_for_backward(inputs[0])
+    ctx.cdim = inputs[1]
+
+
+def _rmsc_backward(ctx: Any, dy: Tensor | None) -> tuple[Tensor | None, None]:
+    if dy is None:
+        return None, None
+    (x,) = ctx.saved_tensors
+    fmt = torch.contiguous_format if ctx.cdim == 3 else torch.channels_last
+    return _rms_cond_bwd(dy.contiguous(memory_format=fmt), x, ctx.cdim), None
+
+
+rms_cond.register_autograd(_rmsc_backward, setup_context=_rmsc_setup)
 
 
 # ---------------------------------------------------------------------------
@@ -947,6 +1225,59 @@ def _(scores: Tensor) -> Tensor:
     return torch.empty((scores.shape[0], 4), device=scores.device, dtype=torch.float32)
 
 
+@torch.library.custom_op("flashrelay_train::iet_qk_to_masses", mutates_args=())
+def iet_qk_to_masses(q_iet: Tensor, k_iet: Tensor, scale: float) -> Tensor:
+    return _require_ext().iet_qk_to_masses(q_iet, k_iet, scale)
+
+
+@iet_qk_to_masses.register_fake
+def _(q_iet: Tensor, k_iet: Tensor, scale: float) -> Tensor:
+    return torch.empty((q_iet.shape[0], 4), device=q_iet.device, dtype=torch.float32)
+
+
+@torch.library.custom_op("flashrelay_train::signed_permute128_fwd", mutates_args=())
+def _signed_permute128_fwd(x: Tensor, perm_idx: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
+    del inv_perm_idx
+    return _require_ext().signed_permute128_fwd(x, perm_idx, perm_sgn)
+
+
+@_signed_permute128_fwd.register_fake
+def _(x: Tensor, perm_idx: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
+    del perm_idx, inv_perm_idx, perm_sgn
+    return torch.empty(x.shape, device=x.device, dtype=x.dtype)
+
+
+@torch.library.custom_op("flashrelay_train::signed_permute128_bwd", mutates_args=())
+def _signed_permute128_bwd(dy: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
+    return _require_ext().signed_permute128_bwd(dy, inv_perm_idx, perm_sgn)
+
+
+@_signed_permute128_bwd.register_fake
+def _(dy: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
+    del inv_perm_idx, perm_sgn
+    return torch.empty(dy.shape, device=dy.device, dtype=dy.dtype)
+
+
+def _signed_perm_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    _x, _perm_idx, inv_perm_idx, perm_sgn = inputs
+    del output
+    ctx.save_for_backward(inv_perm_idx, perm_sgn)
+
+
+def _signed_perm_backward(ctx: Any, dy: Tensor | None) -> tuple[Any, ...]:
+    inv_perm_idx, perm_sgn = ctx.saved_tensors
+    if dy is None:
+        return None, None, None, None
+    return _signed_permute128_bwd(dy, inv_perm_idx, perm_sgn), None, None, None
+
+
+_signed_permute128_fwd.register_autograd(_signed_perm_backward, setup_context=_signed_perm_setup)
+
+
+def signed_permute128(x: Tensor, perm_idx: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
+    return _signed_permute128_fwd(x, perm_idx, inv_perm_idx, perm_sgn)
+
+
 @torch.library.custom_op("flashrelay_train::fourier_factors_rect_fwd", mutates_args=())
 def fourier_factors_rect(
     coords: Tensor, freq: Tensor, a_raw: Tensor, b_raw: Tensor,
@@ -1009,3 +1340,26 @@ def _fourier_rect_backward(ctx: Any, dpq: Tensor | None, dpk: Tensor | None) -> 
 
 
 fourier_factors_rect.register_autograd(_fourier_rect_backward, setup_context=_fourier_rect_setup)
+
+
+def _register_inductor_fallbacks() -> None:
+    """Register explicit Inductor fallback lowerings for all flashrelay_train custom ops.
+
+    Avoids PyTorch 2.11's eager implicit-fallback debug stringification (`operator_str`),
+    which otherwise traverses deep chained ExternKernel graphs exponentially during compile.
+    """
+    try:
+        from torch._inductor.lowering import make_fallback
+
+        ns = torch.ops.flashrelay_train
+        for name in dir(ns):
+            if name.startswith("_"):
+                continue
+            op_pkt = getattr(ns, name)
+            if hasattr(op_pkt, "default"):
+                make_fallback(op_pkt.default, warn=False)
+    except Exception:
+        pass
+
+
+_register_inductor_fallbacks()

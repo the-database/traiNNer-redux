@@ -842,6 +842,9 @@ img_range: 1.0
 ```yaml
 type: flashrelay
 use_check: false
+arch_version: ~
+v2_ablate: []
+qk_gain: false
 ```
 ### FlexNet
 #### flexnet
@@ -1846,6 +1849,7 @@ flow_aux_smooth_weight: 0.1
 flow_aux_anneal_iters: 100000
 flow_sup_weight: 0.1
 fb_cue: false
+cuda_graph: false
 ```
 #### rvsr_fast
 
