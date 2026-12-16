@@ -411,7 +411,11 @@ class RecurrentState:
 
 
 class RVSR(nn.Module):
-    """Recurrent video SR around any single-image backbone.
+    """Recurrent video SR around a single-image backbone.
+
+    Backbones: the archs in ``arch_info.RVSR_BACKBONES`` (DAT, FDAT, HAT, SPANF3,
+    FlashRelay and FlashRelay tiny, in all their sizes); any other arch is refused
+    at build time.
 
     The backbone's forward is split into ``extract_features(x)``,
     ``forward_body(feat)`` and ``forward_tail(feat_deep, x)``. A memory of the
@@ -498,9 +502,13 @@ class RVSR(nn.Module):
         self.backbone: Any = build_network(backbone)
         for attr in ("extract_features", "forward_body", "forward_tail"):
             if not callable(getattr(self.backbone, attr, None)):
+                from traiNNer.archs.arch_info import RVSR_BACKBONES
+
                 raise TypeError(
-                    f"RVSR backbone {type(self.backbone).__name__} must implement "
-                    "extract_features, forward_body, and forward_tail."
+                    f"RVSR backbone {backbone.get('type')!r} "
+                    f"({type(self.backbone).__name__}) has no RVSR split "
+                    "(extract_features, forward_body, forward_tail). Supported: "
+                    + ", ".join(sorted(RVSR_BACKBONES))
                 )
         self.upscale = scale
         self.memory = memory

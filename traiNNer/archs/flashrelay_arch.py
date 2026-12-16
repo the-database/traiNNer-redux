@@ -1601,6 +1601,7 @@ class FlashRelay(nn.Module):
         else:
             self.gain_counts = _apply_slow_gains(self, gain=_SLOW_GAIN)
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
+        self.rvsr_ctx: dict[str, Any] = {}  # RVSR: the stem's per-frame context
 
     _V2_PARTS = ("qk_norm", "rms_cond", "spectral", "ln", "wn")
 
@@ -1854,14 +1855,14 @@ class FlashRelay(nn.Module):
                 _CUDA_ACCEL.prewarm_device_tables(self.mean.device, _SEED_OFFSETS)
                 _CUDA_ACCEL._get_inv_perm(self.perm_idx)
 
-    def forward(self, x: Tensor) -> Tensor:
-        check = self.use_check and self.training and torch.is_grad_enabled()
+    def _use_accel(self, x: Tensor) -> bool:
+        """Training on CUDA in fp16/bf16 (or under such autocast): the fused 5-SM path."""
         in_lowp = x.dtype in (torch.bfloat16, torch.float16) or (
             x.is_cuda
             and torch.is_autocast_enabled("cuda")
             and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16)
         )
-        if (
+        return bool(
             self._cuda_accel_ready
             and _CUDA_ACCEL is not None
             and self.training
@@ -1869,9 +1870,21 @@ class FlashRelay(nn.Module):
             and x.is_cuda
             and in_lowp
             and not torch.onnx.is_in_onnx_export()
-        ):
-            return _CUDA_ACCEL.forward_train(self, x, check, sys.modules[__name__])
+        )
 
+    def _check(self) -> bool:
+        return bool(self.use_check and self.training and torch.is_grad_enabled())
+
+    def forward(self, x: Tensor) -> Tensor:
+        first, ctx = self._stem(x)
+        return self._tail(self._trunk(first, ctx), first, ctx)
+
+    def _stem(self, x: Tensor) -> tuple[Tensor, dict[str, Any]]:
+        """Shallow trunk features (NCHW, half resolution, 128 channels) and the context the
+        trunk and tail read: the input, its size, the full-resolution stem and the (1,1)-phase
+        side stream."""
+        if self._use_accel(x):
+            return _CUDA_ACCEL.stem(self, x, sys.modules[__name__])
         _, _, h, w = x.shape
         pad_h = (self.unit - h % self.unit) % self.unit
         pad_w = (self.unit - w % self.unit) % self.unit
@@ -1885,9 +1898,17 @@ class FlashRelay(nn.Module):
         full = F.gelu(self.stem_full(feat))
         x_full = torch.cat((feat, full), dim=1)
         first = self.stem_pack(F.pixel_unshuffle(x_full, 2))
-        state = first.permute(0, 2, 3, 1).contiguous()
         s_state = self.stem_pack(_pack_origin11_nchw(x_full)).permute(0, 2, 3, 1).contiguous()
+        return first, {"x": x, "h": h, "w": w, "full": full, "s": s_state}
 
+    def _trunk(self, first: Tensor, ctx: dict[str, Any]) -> Tensor:
+        """Groups 0-4 and the G5 synthesis from (possibly fused) shallow features; NHWC out.
+        Leaves the side stream and the G2 taps in ctx for the tail."""
+        check = self._check()
+        if self._use_accel(first):
+            return _CUDA_ACCEL.trunk(self, first, ctx, check, sys.modules[__name__])
+        full, s_state = ctx["full"], ctx["s"]
+        state = first.permute(0, 2, 3, 1).contiguous()
         x_g2: Tensor | None = None
         s_g2: Tensor | None = None
         for g_idx, group in enumerate(self.groups):
@@ -1949,8 +1970,17 @@ class FlashRelay(nn.Module):
         x5_in = _rms_cond_nhwc(x5_prime) if is_v2 else x5_prime
         g_state = x5_prime + self.conv_g5(x5_in.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
         s_state = self.cross_g5(s_state, g_state)
+        ctx.update(s=s_state, x_g2=x_g2, s_g2=s_g2)
+        return g_state
 
-        # Dual-origin tail, 2-block exit refinement tower, and Haar detail head
+    def _tail(self, g_state: Tensor, first: Tensor, ctx: dict[str, Any]) -> Tensor:
+        """Dual-origin tail, 2-block exit refinement tower, and Haar detail head."""
+        check = self._check()
+        if self._use_accel(g_state):
+            return _CUDA_ACCEL.tail(self, g_state, first, ctx, check, sys.modules[__name__])
+        x, h, w, full = ctx["x"], ctx["h"], ctx["w"], ctx["full"]
+        s_state, x_g2, s_g2 = ctx["s"], ctx["x_g2"], ctx["s_g2"]
+        is_v2 = self.rms_tail
         g_in = _rms_cond_nhwc(g_state) if is_v2 else g_state
         body = self.conv_after(g_in.permute(0, 3, 1, 2)) + first
         body_in = _rms_cond_nchw(body) if is_v2 else body
@@ -1997,6 +2027,25 @@ class FlashRelay(nn.Module):
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             base = F.interpolate(x.float(), scale_factor=self.scale, mode="bicubic", align_corners=False)
         return (out.float() + base.float()).to(x.dtype)
+
+    # RVSR backbone interface: the recurrent memory is fused into the shallow trunk features.
+    @property
+    def embed_dim(self) -> int:
+        return self.dim
+
+    trunk_stride = 2
+
+    def extract_features(self, x: Tensor) -> Tensor:
+        first, self.rvsr_ctx = self._stem(x)
+        return first
+
+    def forward_body(self, feat: Tensor) -> Tensor:
+        self.rvsr_ctx["first"] = feat
+        return self._trunk(feat, self.rvsr_ctx).permute(0, 3, 1, 2)
+
+    def forward_tail(self, feat_deep: Tensor, x: Tensor) -> Tensor:
+        ctx = self.rvsr_ctx
+        return self._tail(feat_deep.permute(0, 2, 3, 1), ctx["first"], ctx)
 
 
 # ---------------------------------------------------------------------------

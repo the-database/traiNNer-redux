@@ -767,6 +767,12 @@ def _run_group(group: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
 
 def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
     """Fused 5-SM CUDA training forward pass matching `FlashRelay.forward()`."""
+    first, ctx = stem(model, x, helpers)
+    return tail(model, trunk(model, first, ctx, check, helpers), first, ctx, check, helpers)
+
+
+def stem(model: Any, x: Tensor, helpers: Any) -> tuple[Tensor, dict[str, Any]]:
+    """`FlashRelay._stem`: the shallow trunk features (NCHW) and the context."""
     _, _, h, w = x.shape
     pad_h = (model.unit - h % model.unit) % model.unit
     pad_w = (model.unit - w % model.unit) % model.unit
@@ -780,9 +786,15 @@ def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
     full = F.gelu(model.stem_full(feat))
     x_full = torch.cat((feat, full), dim=1)
     first = model.stem_pack(F.pixel_unshuffle(x_full, 2))
-    state = first.permute(0, 2, 3, 1).contiguous()
     s_state = model.stem_pack(helpers._pack_origin11_nchw(x_full)).permute(0, 2, 3, 1).contiguous()
+    return first, {"x": x, "h": h, "w": w, "full": full, "s": s_state}
 
+
+def trunk(model: Any, first: Tensor, ctx: dict[str, Any], check: bool, helpers: Any) -> Tensor:
+    """`FlashRelay._trunk`: groups 0-4 and the G5 synthesis from (possibly fused) shallow
+    features; NHWC out. Leaves the side stream and the G2 taps in ctx for the tail."""
+    full, s_state = ctx["full"], ctx["s"]
+    state = first.permute(0, 2, 3, 1).contiguous()
     x_g2: Tensor | None = None
     s_g2: Tensor | None = None
     for g_idx, group in enumerate(model.groups):
@@ -868,7 +880,16 @@ def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
     x5_in = _fast_rms_cond(x5_prime, 3, helpers) if is_v2 else x5_prime
     g_state = x5_prime + _fast_conv2d_nhwc(model.conv_g5, x5_in)
     s_state = _fast_phase_crossing(model.cross_g5, s_state, g_state, helpers)
+    ctx.update(s=s_state, x_g2=x_g2, s_g2=s_g2)
+    return g_state
 
+
+def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check: bool, helpers: Any) -> Tensor:
+    """`FlashRelay._tail`: the dual-origin tail, exit tower and Haar head."""
+    x, h, w, full = ctx["x"], ctx["h"], ctx["w"], ctx["full"]
+    s_state, x_g2, s_g2 = ctx["s"], ctx["x_g2"], ctx["s_g2"]
+    is_v2 = bool(getattr(model, "rms_tail", int(getattr(model, "arch_version", 1)) >= 2))
+    amp_bound = float(helpers._AMP_BOUND)
     g_in = _fast_rms_cond(g_state, 3, helpers) if is_v2 else g_state
     body = _fast_conv2d_nhwc(model.conv_after, g_in).permute(0, 3, 1, 2) + first
     body_in = _fast_rms_cond(body, 1, helpers) if is_v2 else body

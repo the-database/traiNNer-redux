@@ -386,7 +386,73 @@ _BACKBONES = {
         "img_size": 32,
         "expansion_factor": 2.0,
     },
+    "flashrelay_tiny": {
+        "type": "flashrelay_tiny",
+        "dim": 64,
+        "depths": [1, 1, 1],
+        "synth_depth": 1,
+        "exit_depth": 1,
+        "far_heads": 1,
+        "atd": False,
+        "qk_gain": True,
+    },
+    "flashrelay": {"type": "flashrelay", "arch_version": 2, "qk_gain": True},
 }
+
+
+def _split_owners() -> dict[str, set[str]]:
+    """Every registered arch name -> the classes (module.qualname) that implement the RVSR
+    split among the network classes in its module (empty: no split)."""
+    import sys
+
+    from traiNNer.utils.registry import (
+        ARCH_REGISTRY,
+        SPANDREL_REGISTRY,
+        TESTARCH_REGISTRY,
+    )
+
+    out: dict[str, set[str]] = {}
+    for reg in (SPANDREL_REGISTRY, ARCH_REGISTRY, TESTARCH_REGISTRY):
+        for name, fn in reg:
+            owners: set[str] = set()
+            for c in vars(sys.modules[fn.__module__]).values():
+                if not (isinstance(c, type) and issubclass(c, torch.nn.Module)):
+                    continue
+                fns = [
+                    getattr(c, a, None)
+                    for a in ("extract_features", "forward_body", "forward_tail")
+                ]
+                if all(callable(f) for f in fns):
+                    f0: Any = fns[0]
+                    owners.add(f"{f0.__module__}.{f0.__qualname__.rsplit('.', 1)[0]}")
+            out[name] = owners
+    return out
+
+
+def test_rvsr_backbones_list_matches_archs() -> None:
+    """arch_info.RVSR_BACKBONES names exactly the archs with the RVSR split, and every
+    class implementing it for them has a test config here."""
+    from traiNNer.archs import build_network
+    from traiNNer.archs.arch_info import RVSR_BACKBONES
+
+    assert build_network  # importing traiNNer.archs registers every arch
+
+    owners = _split_owners()
+    assert not RVSR_BACKBONES - owners.keys(), "unknown names in RVSR_BACKBONES"
+    missing = sorted(n for n, o in owners.items() if o and n not in RVSR_BACKBONES)
+    extra = sorted(n for n in RVSR_BACKBONES if not owners[n])
+    assert not missing, (
+        f"archs with the RVSR split missing from RVSR_BACKBONES: {missing}"
+    )
+    assert not extra, f"RVSR_BACKBONES archs without the split: {extra}"
+    tested = set().union(*(owners[str(c["type"])] for c in _BACKBONES.values()))
+    untested = sorted(set().union(*(owners[n] for n in RVSR_BACKBONES)) - tested)
+    assert not untested, f"RVSR backbone classes without a test config: {untested}"
+
+
+def test_rvsr_refuses_backbone_without_split() -> None:
+    with pytest.raises(TypeError, match=r"Supported: .*flashrelay"):
+        recurrent_wrapper(backbone={"type": "span", "scale": 2})
 
 
 @pytest.mark.parametrize("name", list(_BACKBONES))

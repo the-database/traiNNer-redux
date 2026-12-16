@@ -109,6 +109,33 @@ ARCHS_WITHOUT_CHANNELS_LAST = {
     "recurrent_wrapper_v3",
 }
 
+# Arch names RVSR (and its recurrent_wrapper aliases) can use as the backbone: their forward is
+# split into extract_features / forward_body / forward_tail, with embed_dim and trunk_stride.
+# tests/test_archs/test_rvsr.py checks this set against the arch classes.
+RVSR_BACKBONES = {
+    "dat",
+    "dat_s",
+    "dat_2",
+    "dat_2_l",
+    "dat_light",
+    "fdat",
+    "fdat_tiny",
+    "fdat_light",
+    "fdat_medium",
+    "fdat_medium_aligned",
+    "fdat_large",
+    "fdat_xl",
+    "flashrelay",
+    "flashrelay_tiny",
+    "hat_s",
+    "hat_m",
+    "hat_l",
+    "hat_m_aligned",
+    "hat_l_aligned",
+    "hatx_l",
+    "spanf3",
+}
+
 # A set of arch names whose arch requires a minimum
 # image size of 32x32 to do training or inference with.
 REQUIRE_32_HW = {
