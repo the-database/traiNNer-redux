@@ -649,6 +649,7 @@ class FlashRelayTiny(nn.Module):
         arch_version: int | None = None,
         v2_ablate: Sequence[str] | None = None,
         qk_gain: bool = False,
+        rvsr_fuse_all: bool = False,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -768,6 +769,18 @@ class FlashRelayTiny(nn.Module):
             self._apply_slow_gains()
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
         self.rvsr_ctx: dict[str, Any] = {}  # RVSR: the stem's per-frame context
+        # Experimental, RVSR only: as a backbone, the recurrent memory reaches the output only
+        # through the half-resolution trunk features; the full-resolution stem and the (1,1)-phase
+        # side stream carry the current frame to the tail directly. This also adds the memory's
+        # contribution (fused - shallow features) to both, through zero-initialised convs.
+        self.rvsr_fuse_all = rvsr_fuse_all
+        if rvsr_fuse_all:
+            self.rvsr_full = nn.Conv2d(dim, 4 * 16, 3, padding=1)
+            self.rvsr_side = nn.Conv2d(dim, dim, 3, padding=1)
+            for m in (self.rvsr_full, self.rvsr_side):
+                nn.init.zeros_(m.weight)
+                assert m.bias is not None
+                nn.init.zeros_(m.bias)
         self._cuda_accel_ok = bool(
             _CUDA_ACCEL is not None and _CUDA_ACCEL.supports(self)
         )
@@ -1227,10 +1240,22 @@ class FlashRelayTiny(nn.Module):
 
     def extract_features(self, x: Tensor) -> Tensor:
         first, self.rvsr_ctx = self._stem(x)
+        if self.rvsr_fuse_all:
+            self.rvsr_ctx["shallow"] = first
         return first
 
     def forward_body(self, feat: Tensor) -> Tensor:
-        self.rvsr_ctx["first"] = feat
+        ctx = self.rvsr_ctx
+        if (
+            self.rvsr_fuse_all
+        ):  # the memory's contribution into the stem's other two paths
+            d = feat - ctx["shallow"]
+            full, s = ctx["full"], ctx["s"]
+            ctx["full"] = full + F.pixel_shuffle(self.rvsr_full(d), 2).to(full.dtype)
+            ctx["s"] = (
+                s + self.rvsr_side(d).permute(0, 2, 3, 1).to(s.dtype)
+            ).contiguous()
+        ctx["first"] = feat
         return self._trunk(feat, self.rvsr_ctx).permute(0, 3, 1, 2)
 
     def forward_tail(self, feat_deep: Tensor, x: Tensor) -> Tensor:
@@ -1282,10 +1307,12 @@ def flashrelay_tiny(
     arch_version: int | None = None,
     v2_ablate: Sequence[str] | None = None,
     qk_gain: bool = False,
+    rvsr_fuse_all: bool = False,
 ) -> FlashRelayTiny:
     """`arch_version`: None builds v2 and switches to v1 when a v1 checkpoint is loaded; 1 or 2 fixes it.
     `v2_ablate`: v2 parts reverted to their v1 form; None is FR tiny's default ("v2 lite": spectral,
-    ln, wn), [] is full upstream v2."""
+    ln, wn), [] is full upstream v2. `rvsr_fuse_all` (experimental, as an RVSR backbone only): the
+    recurrent memory also reaches the full-resolution stem and the side stream."""
     return FlashRelayTiny(
         scale,
         dim,
@@ -1298,4 +1325,5 @@ def flashrelay_tiny(
         arch_version,
         v2_ablate,
         qk_gain,
+        rvsr_fuse_all,
     )

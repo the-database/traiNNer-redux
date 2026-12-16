@@ -847,3 +847,34 @@ def test_layer_flow_supervises_flow_net() -> None:
     lf[:, :, 2] = 0
     rec.forward_sequence(x, layer_flow=lf)
     assert rec.flow_sup_loss is None
+
+
+def test_flashrelay_tiny_rvsr_fuse_all() -> None:
+    """FR tiny's `rvsr_fuse_all` is the plain FR tiny RVSR at init (zero-initialised convs),
+    learns (gradients reach both new convs once the memory contributes), and moves the output."""
+    torch.manual_seed(0)
+    cfg = dict(_BACKBONES["flashrelay_tiny"])
+    plain = recurrent_wrapper(backbone=cfg, scale=2, hidden_channels=16).train()
+    for (
+        p
+    ) in plain.parameters():  # the zero-initialised fusion, so the memory contributes
+        if p.abs().sum() == 0:
+            torch.nn.init.normal_(p, std=0.02)
+    fuse = recurrent_wrapper(
+        backbone={**cfg, "rvsr_fuse_all": True}, scale=2, hidden_channels=16
+    ).train()
+    res = fuse.load_state_dict(plain.state_dict(), strict=False)
+    new = {"backbone.rvsr_full.weight", "backbone.rvsr_full.bias"}
+    new |= {"backbone.rvsr_side.weight", "backbone.rvsr_side.bias"}
+    assert set(res.missing_keys) == new and not res.unexpected_keys
+    x = torch.rand(1, 3, 3, 64, 64)
+    with torch.no_grad():
+        assert torch.allclose(fuse(x), plain(x), atol=1e-6)
+    fuse(x).mean().backward()
+    bb = fuse.backbone
+    for m in (bb.rvsr_full, bb.rvsr_side):
+        assert m.weight.grad is not None and m.weight.grad.abs().sum() > 0
+    with torch.no_grad():
+        torch.nn.init.normal_(bb.rvsr_full.weight, std=0.02)
+        torch.nn.init.normal_(bb.rvsr_side.weight, std=0.02)
+        assert (fuse(x) - plain(x)).abs().max() > 1e-4
