@@ -1850,6 +1850,7 @@ flow_aux_anneal_iters: 100000
 flow_sup_weight: 0.1
 fb_cue: false
 cuda_graph: false
+memory_norm: false
 ```
 #### rvsr_fast
 
