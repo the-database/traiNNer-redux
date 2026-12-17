@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -220,6 +221,10 @@ class _CoreGraphs:
         amp: tuple[bool, torch.dtype],
     ) -> None:
         self.layout = layout
+        # with early memory (FR tiny's rvsr_early) the stem weights' AccumulateGrad nodes keep
+        # the default stream from warmup and the capture fails; redirecting them to the
+        # capturing stream gives the same outputs and gradients as eager
+        torch.autograd.graph.set_override_stale_capture_stream(True)
         self.params = [p for p in net.parameters() if p.requires_grad]
         self.need = [t.requires_grad for t in sample]
         self.static_in = [t.detach().clone() for t in sample]
@@ -1088,7 +1093,11 @@ class RVSR(nn.Module):
         flow_full_s, flow1_s = self.flow_net(anc_pyr, pyr_s)
         x_warped_s = warp_frame(anc_x, flow_full_s)
         occ_s = (x_s - x_warped_s).abs()
-        feat_s = self.backbone.extract_features(x_s)
+        # with early memory _core runs the stem again (inside the CUDA graph), so this pass only
+        # supplies shapes and the frame: no grad, or the stem weights would be used both inside
+        # and outside the graph
+        with torch.no_grad() if self.early_memory else contextlib.nullcontext():
+            feat_s = self.backbone.extract_features(x_s)
         ctx_s: dict[str, Any] | None = getattr(self.backbone, "rvsr_ctx", None)
         emb_s: Tensor | None = None
         if self.memory == "trunk":
