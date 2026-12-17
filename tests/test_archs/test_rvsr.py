@@ -7,7 +7,7 @@ import pytest
 import torch
 from scripts.onnx.export_recurrent_onnx import export_recurrent_step_onnx
 from traiNNer.archs.fdat_arch import fdat_tiny
-from traiNNer.archs.rvsr_arch import recurrent_wrapper
+from traiNNer.archs.rvsr_arch import recurrent_wrapper, rvsr
 from traiNNer.data.stateful_video_sampler import (
     StatefulVideoBatchSampler,
     compute_held_skip_mask,
@@ -878,3 +878,39 @@ def test_flashrelay_tiny_rvsr_fuse_all() -> None:
         torch.nn.init.normal_(bb.rvsr_full.weight, std=0.02)
         torch.nn.init.normal_(bb.rvsr_side.weight, std=0.02)
         assert (fuse(x) - plain(x)).abs().max() > 1e-4
+
+
+def test_flashrelay_tiny_rvsr_early() -> None:
+    """FR tiny's `rvsr_early` adds the aligned memory to the stem input: the plain model's
+    weights load with only the new conv missing, its output matches the plain model when that
+    conv is zeroed, the memory moves the output once it isn't, and gradients reach the conv."""
+    torch.manual_seed(0)
+    cfg = dict(_BACKBONES["flashrelay_tiny"])
+    plain = rvsr(backbone=cfg, scale=2, hidden_channels=16).train()
+    for (
+        p
+    ) in plain.parameters():  # the zero-initialised fusion, so the memory contributes
+        if p.abs().sum() == 0:
+            torch.nn.init.normal_(p, std=0.02)
+    early = rvsr(
+        backbone={**cfg, "rvsr_early": 16}, scale=2, hidden_channels=16
+    ).train()
+    res = early.load_state_dict(plain.state_dict(), strict=False)
+    new = {"backbone.rvsr_early_in.weight", "backbone.rvsr_early_in.bias"}
+    assert set(res.missing_keys) == new and not res.unexpected_keys
+    conv = early.backbone.rvsr_early_in
+    x = torch.rand(1, 3, 3, 64, 64)
+    with torch.no_grad():
+        w = conv.weight.clone()
+        conv.weight.zero_()
+        assert torch.allclose(early(x), plain(x), atol=1e-6)
+        conv.weight.copy_(w)
+        assert (early(x) - plain(x)).abs().max() > 1e-4
+    early(x).mean().backward()
+    assert conv.weight.grad is not None and conv.weight.grad.abs().sum() > 0
+
+
+def test_rvsr_early_needs_matching_hidden() -> None:
+    cfg = dict(_BACKBONES["flashrelay_tiny"])
+    with pytest.raises(ValueError, match="rvsr_early"):
+        rvsr(backbone={**cfg, "rvsr_early": 8}, scale=2, hidden_channels=16)

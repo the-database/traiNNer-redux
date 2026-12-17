@@ -531,6 +531,14 @@ class RVSR(nn.Module):
             raise ValueError(
                 f"RVSR supports trunk_stride 1 or 2, got {self.trunk_stride}"
             )
+        # a backbone built with rvsr_early takes the aligned memory at its stem input too
+        self.early_memory = bool(getattr(self.backbone, "rvsr_early", 0))
+        if self.early_memory and (
+            memory != "lr" or self.backbone.rvsr_early != hidden_channels
+        ):
+            raise ValueError(
+                "the backbone's rvsr_early needs memory 'lr' and must equal hidden_channels"
+            )
 
         self.flow_net = FlowPyramidNet(in_ch=3, base_ch=flow_base_ch)
         s = self.trunk_stride
@@ -749,6 +757,8 @@ class RVSR(nn.Module):
             r_gate = torch.sigmoid(self.reset_gate(torch.cat([emb, cues, h_al], dim=1)))
             h_reset = r_gate * h_al
             h_trunk = F.pixel_unshuffle(h_reset, s) if s > 1 else h_reset
+            if self.early_memory:
+                feat_shallow = self.backbone.rvsr_early_stem(h_reset)
 
         feat_fused = feat_shallow + self.fuse_in(
             torch.cat([feat_shallow, h_trunk], dim=1)
@@ -844,6 +854,8 @@ class RVSR(nn.Module):
         the photometric error (+ ``fb_cues``) at LR (``"lr"``). Returns
         ``(y_t, h_next)``."""
         s = self.trunk_stride
+        if ctx is not None:  # the backbone's per-frame context from extract_features
+            self.backbone.rvsr_ctx = dict(ctx)
         if self.memory == "trunk":
             h_al = warp_frame(h_prev, flow_trunk) * valid_mask
             r_gate = torch.sigmoid(
@@ -863,6 +875,8 @@ class RVSR(nn.Module):
             r_gate = torch.sigmoid(self.reset_gate(torch.cat([emb, cues, h_al], dim=1)))
             h_reset = r_gate * h_al
             h_trunk = F.pixel_unshuffle(h_reset, s) if s > 1 else h_reset
+            if self.early_memory:
+                feat_shallow = self.backbone.rvsr_early_stem(h_reset)
 
         feat_fused = feat_shallow + self.fuse_in(
             torch.cat([feat_shallow, h_trunk], dim=1)
@@ -871,8 +885,6 @@ class RVSR(nn.Module):
             feat_fused = feat_fused + self.fuse_look(
                 torch.cat([feat_shallow, look], dim=1)
             )
-        if ctx is not None:  # the backbone's per-frame context from extract_features
-            self.backbone.rvsr_ctx = dict(ctx)
         feat_deep = self.backbone.forward_body(feat_fused)
         y_t = self.backbone.forward_tail(feat_deep, x_t)
 

@@ -650,6 +650,7 @@ class FlashRelayTiny(nn.Module):
         v2_ablate: Sequence[str] | None = None,
         qk_gain: bool = False,
         rvsr_fuse_all: bool = False,
+        rvsr_early: int = 0,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -781,6 +782,17 @@ class FlashRelayTiny(nn.Module):
                 nn.init.zeros_(m.weight)
                 assert m.bias is not None
                 nn.init.zeros_(m.bias)
+        # As an RVSR backbone, `rvsr_early` > 0 (the wrapper's hidden channels) adds the aligned
+        # recurrent memory to the stem's input features (the frame and the full-res stem), so every
+        # path downstream sees it, not only the trunk. Small random init: near the SISR model at
+        # the start, but not the zero init that left `rvsr_fuse_all`'s convs barely trained.
+        self.rvsr_early = rvsr_early
+        if rvsr_early:
+            self.rvsr_early_in = nn.Conv2d(rvsr_early, 19, 3, padding=1)
+            with torch.no_grad():
+                self.rvsr_early_in.weight.mul_(0.1)
+                assert self.rvsr_early_in.bias is not None
+                self.rvsr_early_in.bias.zero_()
         self._cuda_accel_ok = bool(
             _CUDA_ACCEL is not None and _CUDA_ACCEL.supports(self)
         )
@@ -1244,6 +1256,37 @@ class FlashRelayTiny(nn.Module):
             self.rvsr_ctx["shallow"] = first
         return first
 
+    def rvsr_early_stem(self, mem: Tensor) -> Tensor:
+        """The stem again for the frame in `rvsr_ctx`, with the aligned recurrent memory `mem`
+        (full LR resolution, `rvsr_early` channels) added to its input features. Updates
+        `rvsr_ctx` and returns the trunk's shallow features."""
+        ctx = self.rvsr_ctx
+        x = ctx["x"]
+        _, _, h, w = x.shape
+        ph, pw = (-h) % 4, (-w) % 4
+        mode = "reflect" if (h > ph and w > pw) else "replicate"
+        xp = F.pad(x, (0, pw, 0, ph), mode=mode) if (ph or pw) else x
+        feat = xp - self.mean.to(xp.dtype)
+        x_full = torch.cat((feat, F.gelu(self.stem_full(feat))), dim=1)
+        if mem.shape[-2:] != x_full.shape[-2:]:
+            mem = F.pad(
+                mem,
+                (
+                    0,
+                    x_full.shape[-1] - mem.shape[-1],
+                    0,
+                    x_full.shape[-2] - mem.shape[-2],
+                ),
+            )
+        x_full = x_full + self.rvsr_early_in(mem).to(x_full.dtype)
+        first = self.stem_pack(F.pixel_unshuffle(x_full, 2))
+        s = self.stem_pack(_pack_origin11_nchw(x_full)).permute(0, 2, 3, 1)
+        ctx["full"] = x_full[:, 3:].to(ctx["full"].dtype).contiguous()
+        ctx["s"] = s.to(ctx["s"].dtype).contiguous()
+        if self.rvsr_fuse_all:
+            ctx["shallow"] = first
+        return first
+
     def forward_body(self, feat: Tensor) -> Tensor:
         ctx = self.rvsr_ctx
         if (
@@ -1308,11 +1351,14 @@ def flashrelay_tiny(
     v2_ablate: Sequence[str] | None = None,
     qk_gain: bool = False,
     rvsr_fuse_all: bool = False,
+    rvsr_early: int = 0,
 ) -> FlashRelayTiny:
     """`arch_version`: None builds v2 and switches to v1 when a v1 checkpoint is loaded; 1 or 2 fixes it.
     `v2_ablate`: v2 parts reverted to their v1 form; None is FR tiny's default ("v2 lite": spectral,
     ln, wn), [] is full upstream v2. `rvsr_fuse_all` (experimental, as an RVSR backbone only): the
-    recurrent memory also reaches the full-resolution stem and the side stream."""
+    recurrent memory also reaches the full-resolution stem and the side stream. `rvsr_early`
+    (experimental, as an RVSR backbone only; the wrapper's hidden channels): the memory is added to
+    the stem's input features, so every path sees it."""
     return FlashRelayTiny(
         scale,
         dim,
@@ -1326,4 +1372,5 @@ def flashrelay_tiny(
         v2_ablate,
         qk_gain,
         rvsr_fuse_all,
+        rvsr_early,
     )
