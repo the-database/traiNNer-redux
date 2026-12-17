@@ -914,3 +914,23 @@ def test_rvsr_early_needs_matching_hidden() -> None:
     cfg = dict(_BACKBONES["flashrelay_tiny"])
     with pytest.raises(ValueError, match="rvsr_early"):
         rvsr(backbone={**cfg, "rvsr_early": 8}, scale=2, hidden_channels=16)
+
+
+def test_rvsr_memory_norm() -> None:
+    """`memory_norm` RMS-normalises the deep features entering the memory update: the state
+    candidate's input is unit scale per pixel whatever the backbone's scale, and it trains."""
+    torch.manual_seed(0)
+    cfg = dict(_BACKBONES["flashrelay_tiny"])
+    net = rvsr(backbone=cfg, scale=2, hidden_channels=16, memory_norm=True).train()
+    for p in net.parameters():  # the zero-initialised fusion, so the memory contributes
+        if p.abs().sum() == 0:
+            torch.nn.init.normal_(p, std=0.02)
+    seen: list[Tensor] = []
+    net.state_cand.register_forward_hook(lambda m, i, o: seen.append(i[0]))
+    x = torch.rand(1, 3, 3, 64, 64)
+    net(x).mean().backward()
+    deep = seen[0][:, : seen[0].shape[1] - 16]
+    rms = deep.square().mean(dim=1).sqrt()
+    assert torch.allclose(rms, torch.ones_like(rms), atol=1e-3)
+    assert net.state_cand.weight.grad is not None
+    assert net.state_cand.weight.grad.abs().sum() > 0

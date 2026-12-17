@@ -13,6 +13,12 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 from traiNNer.utils.registry import ARCH_REGISTRY
 
 
+def _rms_channels(x: Tensor) -> Tensor:
+    """``x`` (B, C, H, W) divided by its per-pixel RMS over channels, in fp32."""
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.square().mean(dim=1, keepdim=True) + 1e-6)).to(x.dtype)
+
+
 def warp_frame(x: Tensor, flow: Tensor) -> Tensor:
     """Warp frame/features x according to backward optical flow (in pixel units).
 
@@ -473,6 +479,7 @@ class RVSR(nn.Module):
         flow_sup_weight: float = 0.1,
         fb_cue: bool = False,
         cuda_graph: bool = False,
+        memory_norm: bool = False,
     ) -> None:
         super().__init__()
         from traiNNer.archs import build_network
@@ -526,6 +533,10 @@ class RVSR(nn.Module):
         self.dcn_groups = dcn_groups
         self.dcn_max_residue = dcn_max_residue
         self.fb_cue = fb_cue
+        # RMS-normalise the deep features (per pixel, over channels) before the memory update:
+        # backbones whose trunk output runs far from unit scale (FR tiny: std ~5 vs fdat_tiny
+        # ~0.2) otherwise saturate the candidate's tanh and the gates, and the memory goes unused
+        self.memory_norm = memory_norm
         # training only: replay the per-frame memory path from CUDA graphs (see _CoreGraphs)
         self.cuda_graph = cuda_graph
         self._graphs: dict[Any, _CoreGraphs] = {}
@@ -778,6 +789,8 @@ class RVSR(nn.Module):
         deep = feat_deep
         if self.memory == "lr" and s > 1:
             deep = F.pixel_shuffle(feat_deep, s)
+        if self.memory_norm:
+            deep = _rms_channels(deep)
         gin = torch.cat([deep, h_reset], dim=1)
         h_cand = torch.tanh(self.state_cand(gin))
         z_gate = torch.sigmoid(self.update_gate(gin))
@@ -896,6 +909,8 @@ class RVSR(nn.Module):
         deep = feat_deep
         if self.memory == "lr" and s > 1:
             deep = F.pixel_shuffle(feat_deep, s)
+        if self.memory_norm:
+            deep = _rms_channels(deep)
         gin = torch.cat([deep, h_reset], dim=1)
         h_cand = torch.tanh(self.state_cand(gin))
         z_gate = torch.sigmoid(self.update_gate(gin))
@@ -1429,6 +1444,7 @@ def rvsr(
     flow_sup_weight: float = 0.1,
     fb_cue: bool = False,
     cuda_graph: bool = False,
+    memory_norm: bool = False,
 ) -> RVSR:
     """Recurrent VSR with every design option open (see ``RVSR``)."""
     return RVSR(
@@ -1450,6 +1466,7 @@ def rvsr(
         flow_sup_weight=flow_sup_weight,
         fb_cue=fb_cue,
         cuda_graph=cuda_graph,
+        memory_norm=memory_norm,
     )
 
 
