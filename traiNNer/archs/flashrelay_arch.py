@@ -52,21 +52,15 @@ _SDPA_OPS = (
 
 def _selective_checkpoint_policy(ctx: Any, op: Any, *args: Any, **kwargs: Any) -> CheckpointPolicy:
     del ctx, args, kwargs
+    # Recompute SDPA forward inside backward so (Q, K_c, V_c, O, LSE) always
+    # come from one numerically identical execution; saving forward O/LSE with
+    # recomputed centered keys can overflow exp(S_recomp - LSE_saved) under compile.
     if op in _SDPA_OPS:
-        return CheckpointPolicy.MUST_SAVE
+        return CheckpointPolicy.MUST_RECOMPUTE
     return CheckpointPolicy.PREFER_RECOMPUTE
 
 
-def _private_checkpoint_policy(ctx: Any, op: Any, *args: Any, **kwargs: Any) -> CheckpointPolicy:
-    # The first detail block consumes a mix of two normalized feature maps.
-    # Compiled recomputation can round that mix differently. Keep its QKVG
-    # projection paired with the saved attention output and logsumexp, or
-    # sharp attention can overflow in backward even with a finite loss.
-    if op is torch.ops.aten.addmm.default and len(args) >= 3 and args[2].shape[1] == 448:
-        return CheckpointPolicy.MUST_SAVE
-    if op is torch.ops.aten.mm.default and len(args) >= 2 and args[1].shape[1] == 448:
-        return CheckpointPolicy.MUST_SAVE
-    return _selective_checkpoint_policy(ctx, op, *args, **kwargs)
+_private_checkpoint_policy = _selective_checkpoint_policy
 
 
 def _run_selective_ckpt(fn: Any, *args: Any, policy: Any = _selective_checkpoint_policy) -> Any:
@@ -126,6 +120,10 @@ _SLOW_GAIN = 4.0
 _V2_GAIN_SPAN = 1.5
 _V2_RESIDUAL_RHO = 2.0
 _V2_TAIL_RHO = 4.0
+
+# High-gain legacy v1 blocks protected in full FP32 during low-precision training (train-only).
+_FP32_G0_BLOCKS: frozenset[int] = frozenset((0, 1, 2))
+_FP32_G5_BLOCKS: frozenset[int] = frozenset((0,))
 
 # Trunk groups G0-G4: per-block (n_near, near_shift, far_shift); 33 blocks total.
 _TRUNK_SPECS: tuple[tuple[tuple[int, int, bool], ...], ...] = (
@@ -491,6 +489,21 @@ class BifocalBlock(nn.Module):
         out = _qk_bound_norm(qkvg) if self.qk_norm else qkvg
         return _apply_q_gain(out, self.q_gain) if self.q_gain is not None else out
 
+    def attention(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        if not self.training:
+            return F.scaled_dot_product_attention(q, k, v, scale=self.scale)
+
+        # A shared key offset cancels in softmax. Large common K and V offsets
+        # amplify roundoff in SDPA backward, even with finite outputs. Center
+        # each head over its keys and restore the value mean after attention.
+        dtype = torch.float64 if k.dtype == torch.float64 else torch.float32
+        k_mean = k.mean(dim=-2, keepdim=True, dtype=dtype)
+        v_mean = v.mean(dim=-2, keepdim=True, dtype=dtype)
+        centered = F.scaled_dot_product_attention(
+            q, (k - k_mean).to(k.dtype), (v - v_mean).to(v.dtype), scale=self.scale
+        )
+        return (centered + v_mean).to(centered.dtype)
+
     def _attend_near(self, q_c: Tensor, k_c: Tensor, v: Tensor, h: int, w: int) -> Tensor:
         bsz = q_c.shape[0]
         nn_h = self.n_near
@@ -510,8 +523,8 @@ class BifocalBlock(nn.Module):
         pq, pk = self.near_pos.factors_rect(8, 8)
         pq = pq.to(q_w.dtype).unsqueeze(0).expand(nwin, -1, -1, -1)
         pk = pk.to(k_w.dtype).unsqueeze(0).expand(nwin, -1, -1, -1)
-        out = F.scaled_dot_product_attention(
-            torch.cat((q_w, pq), dim=-1), torch.cat((k_w, pk), dim=-1), v_w, scale=self.scale
+        out = self.attention(
+            torch.cat((q_w, pq), dim=-1), torch.cat((k_w, pk), dim=-1), v_w
         )
         out = out.view(bsz, nh, nw, nn_h, 8, 8, 32).permute(0, 1, 4, 2, 5, 3, 6).reshape(bsz, hp, wp, nn_h * 32)
         if pt or pb or pl or pr:
@@ -539,8 +552,8 @@ class BifocalBlock(nn.Module):
         pq, pk = self.far_pos.factors_rect(32, 32)
         pq = pq.to(q_w.dtype).unsqueeze(0).expand(nwin, -1, -1, -1)
         pk = pk.to(k_w.dtype).unsqueeze(0).expand(nwin, -1, -1, -1)
-        out = F.scaled_dot_product_attention(
-            torch.cat((q_w, pq), dim=-1), torch.cat((k_w, pk), dim=-1), v_w, scale=self.scale
+        out = self.attention(
+            torch.cat((q_w, pq), dim=-1), torch.cat((k_w, pk), dim=-1), v_w
         )
         out = out.view(bsz, nh, nw, nf_h, 32, 32, 32).permute(0, 1, 4, 2, 5, 3, 6).reshape(bsz, hp, wp, nf_h * 32)
         if pt or pb or pl or pr:
@@ -655,6 +668,8 @@ def _select_top3_lex(
     cand_ids: Tensor,
     tw: int,
     loc_lambda: float,
+    *,
+    exact_ties: bool = False,
 ) -> Tensor:
     """Deterministic top-3 donor tile selection with lexicographic tie-breaking plus self."""
     bsz, nf, nt, n_cand = cand_ids.shape
@@ -678,7 +693,11 @@ def _select_top3_lex(
     qy, qx = (q_self // tw).float(), (q_self % tw).float()
     ky, kx = (safe_ids // tw).float(), (safe_ids % tw).float()
     dist = torch.sqrt((ky - qy).square() + (kx - qx).square() + 1e-12) * (1.0 / 16.0)
-    score = dots - loc_lambda * dist - safe_ids.float() * (1e-6 / max(nt, 1))
+    if exact_ties:
+        # In FP32, 1e-6 / nt can fall below ULP(1.0) on tied unit-cosine donors.
+        score = dots.double() - loc_lambda * dist.double() - safe_ids.double() * (1e-6 / max(nt, 1))
+    else:
+        score = dots - loc_lambda * dist - safe_ids.float() * (1e-6 / max(nt, 1))
     score = score.masked_fill(~valid, -1e9)
 
     top_idx = torch.topk(score, k=3, dim=-1, largest=True, sorted=True).indices
@@ -702,7 +721,9 @@ def _get_seed_offsets(dev: torch.device) -> Tensor:
 
 
 @torch.no_grad()
-def _route_seed_tiles(dq: Tensor, dk: Tensor, th: int, tw: int) -> Tensor:
+def _route_seed_tiles(
+    dq: Tensor, dk: Tensor, th: int, tw: int, *, exact_ties: bool = False
+) -> Tensor:
     bsz, nf, nt, _ = dq.shape
     dev = dq.device
     q_idx = torch.arange(nt, device=dev, dtype=torch.long)
@@ -714,15 +735,24 @@ def _route_seed_tiles(dq: Tensor, dk: Tensor, th: int, tw: int) -> Tensor:
     in_bounds = (cy >= 0) & (cy < th) & (cx >= 0) & (cx < tw)
     cids = torch.where(in_bounds, cy * tw + cx, cy.clamp(0, th - 1) * tw + cx.clamp(0, tw - 1))
     cand_ids = cids.view(1, 1, nt, 16).expand(bsz, nf, nt, 16)
-    return _select_top3_lex(dq, dk, cand_ids, tw, _SEED_LOC_LAMBDA)
+    return _select_top3_lex(dq, dk, cand_ids, tw, _SEED_LOC_LAMBDA, exact_ties=exact_ties)
 
 
 @torch.no_grad()
 def _route_explore_tiles(
-    dq: Tensor, dk: Tensor, seed_ids: Tensor, seed_mass: Tensor, tw: int
+    dq: Tensor,
+    dk: Tensor,
+    seed_ids: Tensor,
+    seed_mass: Tensor,
+    tw: int,
+    *,
+    exact_ties: bool = False,
 ) -> Tensor:
     bsz, nf, nt, _ = dq.shape
-    m_non = seed_mass[..., 1:4].float() - seed_ids[..., 1:4].float() * (1e-6 / max(nt, 1))
+    if exact_ties:
+        m_non = seed_mass[..., 1:4].double() - seed_ids[..., 1:4].double() * (1e-6 / max(nt, 1))
+    else:
+        m_non = seed_mass[..., 1:4].float() - seed_ids[..., 1:4].float() * (1e-6 / max(nt, 1))
     top2_slot = torch.topk(m_non, k=2, dim=-1, largest=True, sorted=True).indices + 1
     n12 = torch.gather(seed_ids, -1, top2_slot)
 
@@ -734,7 +764,7 @@ def _route_explore_tiles(
         flat_seed, 1, n12[..., 1].reshape(bsz * nf, nt, 1).expand(-1, -1, 4)
     ).reshape(bsz, nf, nt, 4)
     cand_ids = torch.cat((seed_ids[..., 1:4], n1_list, n2_list), dim=-1)
-    return _select_top3_lex(dq, dk, cand_ids, tw, _EXPLORE_LOC_LAMBDA)
+    return _select_top3_lex(dq, dk, cand_ids, tw, _EXPLORE_LOC_LAMBDA, exact_ties=exact_ties)
 
 
 @torch.no_grad()
@@ -784,10 +814,10 @@ def _attend_far_iet(
     else:
         dq, dk = _pool_tile_descriptors(q_t, k_t)
         if role == "seed":
-            tile_ids = _route_seed_tiles(dq, dk, th, tw)
+            tile_ids = _route_seed_tiles(dq, dk, th, tw, exact_ties=blk.training)
         elif role == "explore":
             assert seed_state is not None
-            tile_ids = _route_explore_tiles(dq, dk, seed_state[0], seed_state[1], tw)
+            tile_ids = _route_explore_tiles(dq, dk, seed_state[0], seed_state[1], tw, exact_ties=blk.training)
         else:
             raise ValueError(f"Unknown Flash-IET role: {role}")
 
@@ -808,13 +838,21 @@ def _attend_far_iet(
     q_full = torch.cat((q_t, pq_exp), dim=-1).reshape(bn * nt, 1, 256, 32)
     k_full = torch.cat((k_sel, pk_rot), dim=-1).reshape(bn * nt, 1, 1024, 32)
     v_full = v_sel.reshape(bn * nt, 1, 1024, 32)
-    out = F.scaled_dot_product_attention(q_full, k_full, v_full, scale=blk.scale)
+    out = blk.attention(q_full, k_full, v_full)
 
     out_seed_state = seed_state
     if role == "seed":
-        masses = _compute_tile_masses(
-            q_full.squeeze(1), k_full.squeeze(1).view(bn * nt, 4, 256, 32), blk.scale
-        ).reshape(bsz, nf, nt, 4)
+        # Validation can inherit training AMP. Keep its route scores finite too.
+        stable = blk.training or torch.is_autocast_enabled(q_full.device.type)
+        with torch.autocast(device_type=q_full.device.type, enabled=False) if stable else nullcontext():
+            keys = k_full.squeeze(1)
+            if stable:
+                # Use one offset across all four donors to preserve their relative scores.
+                keys = keys.float()
+                keys = keys - keys.mean(dim=1, keepdim=True)
+            masses = _compute_tile_masses(
+                q_full.squeeze(1), keys.view(bn * nt, 4, 256, 32), blk.scale
+            ).reshape(bsz, nf, nt, 4)
         out_seed_state = (tile_ids, masses)
 
     out = out.view(bsz, nf, th, tw, 16, 16, 32).permute(0, 2, 4, 3, 5, 1, 6).reshape(bsz, hp, wp, nf * 32)
@@ -852,6 +890,61 @@ def _run_iet_block_reuse_only(blk: BifocalBlock, x: Tensor, tile_ids: Tensor) ->
     return out
 
 
+@torch.no_grad()
+def _route_iet_no_grad(
+    blk: BifocalBlock,
+    x: Tensor,
+    role: str,
+    seed_state: tuple[Tensor, Tensor] | None,
+) -> tuple[tuple[Tensor, Tensor] | None, Tensor]:
+    """Compute IET tile IDs (and seed donor masses) without running full block attention/FFN."""
+    bsz, h, w, _ = x.shape
+    nf = blk.n_far
+    y = blk.norm1(x)
+    qkvg = blk._project_qkvg(y)
+    qn_d, qf_d = blk.n_near * 24, nf * 24
+    q_c = qkvg[..., qn_d : qn_d + qf_d]
+    k_c = qkvg[..., 96 + qn_d : 96 + qn_d + qf_d]
+
+    pt, pb, pl, pr = _iet_pad_to_16(h, w)
+    if pt or pb or pl or pr:
+        packed = _mirror_pad_bhwc(torch.cat((q_c, k_c), dim=-1), pt, pb, pl, pr)
+        q_c, k_c = packed.split((qf_d, qf_d), dim=-1)
+    hp, wp = q_c.shape[1], q_c.shape[2]
+    th, tw = hp // 16, wp // 16
+    nt = th * tw
+
+    q_t = q_c.view(bsz, th, 16, tw, 16, nf, 24).permute(0, 5, 1, 3, 2, 4, 6).reshape(bsz, nf, nt, 256, 24)
+    k_t = k_c.view(bsz, th, 16, tw, 16, nf, 24).permute(0, 5, 1, 3, 2, 4, 6).reshape(bsz, nf, nt, 256, 24)
+    dq, dk = _pool_tile_descriptors(q_t, k_t)
+
+    if role == "seed":
+        tile_ids = _route_seed_tiles(dq, dk, th, tw, exact_ties=blk.training)
+        bn = bsz * nf
+        flat_ids = tile_ids.reshape(bn, nt * 4)
+        k_sel = torch.gather(
+            k_t.reshape(bn, nt, 256 * 24), 1, flat_ids.unsqueeze(-1).expand(-1, -1, 256 * 24)
+        ).reshape(bsz, nf, nt, 4, 256, 24)
+        assert blk.far_pos is not None
+        pq_loc, pk_loc, cy, sy, cx, sx = _fourier_local_and_axis(blk.far_pos, th, tw)
+        pq_exp = pq_loc.to(q_t.dtype).view(1, nf, 1, 256, 8).expand(bsz, nf, nt, 256, 8)
+        pk_rot = _rotate_pk_tiles(pk_loc, cy, sy, cx, sx, tile_ids, th, tw).to(k_sel.dtype)
+        q_full = torch.cat((q_t, pq_exp), dim=-1).reshape(bn * nt, 256, 32)
+        k_full = torch.cat((k_sel, pk_rot), dim=-1).reshape(bn * nt, 1024, 32)
+        with torch.autocast(device_type=q_full.device.type, enabled=False):
+            keys = k_full.float()
+            keys = keys - keys.mean(dim=1, keepdim=True)
+            masses = _compute_tile_masses(q_full.float(), keys.view(bn * nt, 4, 256, 32), blk.scale).reshape(
+                bsz, nf, nt, 4
+            )
+        return (tile_ids, masses), tile_ids
+    if role == "explore":
+        assert seed_state is not None
+        tile_ids = _route_explore_tiles(dq, dk, seed_state[0], seed_state[1], tw, exact_ties=blk.training)
+        return seed_state, tile_ids
+    raise ValueError(f"Unknown Flash-IET role: {role}")
+
+
 def _run_iet_block_ckpt(
     blk: BifocalBlock,
     x: Tensor,
@@ -862,8 +955,7 @@ def _run_iet_block_ckpt(
     if role == "reuse":
         assert reuse_ids is not None
         return _run_selective_ckpt(partial(_run_iet_block_reuse_only, blk), x, reuse_ids), seed_state, reuse_ids
-    with torch.no_grad():
-        _, out_seed_state, tile_ids = _run_iet_block(blk, x, role, seed_state, reuse_ids)
+    out_seed_state, tile_ids = _route_iet_no_grad(blk, x, role, seed_state)
     out = _run_selective_ckpt(partial(_run_iet_block_reuse_only, blk), x, tile_ids)
     return out, out_seed_state, tile_ids
 
@@ -910,23 +1002,55 @@ class FlashRelayGroup(nn.Module):
         self.mid_conv: nn.Conv2d | None = nn.Conv2d(dim, dim, 3, padding=1) if mid_conv else None
         self.conv = nn.Conv2d(dim, dim, 3, padding=1)
 
-    def forward(self, x: Tensor, use_check: bool = False) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        use_check: bool = False,
+        *,
+        fp32_blocks: frozenset[int] = frozenset(),
+        fp32_conv: bool = False,
+        lowp_dtype: torch.dtype | None = None,
+    ) -> Tensor:
         seed_state: tuple[Tensor, Tensor] | None = None
         reuse_ids: Tensor | None = None
         for i, blk in enumerate(self.blocks):
             role = self.iet_roles.get(i, "std")
-            if role != "std" and isinstance(blk, BifocalBlock):
-                if use_check:
-                    x, seed_state, cur_ids = _run_iet_block_ckpt(blk, x, role, seed_state, reuse_ids)
-                else:
-                    x, seed_state, cur_ids = _run_iet_block(blk, x, role, seed_state, reuse_ids)
-                if role in ("seed", "explore"):
-                    reuse_ids = cur_ids
+            if i in fp32_blocks:
+                with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                    xf = x.float()
+                    if role != "std" and isinstance(blk, BifocalBlock):
+                        if use_check:
+                            x, seed_state, cur_ids = _run_iet_block_ckpt(blk, xf, role, seed_state, reuse_ids)
+                        else:
+                            x, seed_state, cur_ids = _run_iet_block(blk, xf, role, seed_state, reuse_ids)
+                        if role in ("seed", "explore"):
+                            reuse_ids = cur_ids
+                    else:
+                        x = _run_selective_ckpt(blk, xf) if use_check else blk(xf)
             else:
-                x = _run_selective_ckpt(blk, x) if use_check else blk(x)
+                if lowp_dtype is not None and x.dtype != lowp_dtype:
+                    x = x.to(lowp_dtype)
+                if role != "std" and isinstance(blk, BifocalBlock):
+                    if use_check:
+                        x, seed_state, cur_ids = _run_iet_block_ckpt(blk, x, role, seed_state, reuse_ids)
+                    else:
+                        x, seed_state, cur_ids = _run_iet_block(blk, x, role, seed_state, reuse_ids)
+                    if role in ("seed", "explore"):
+                        reuse_ids = cur_ids
+                else:
+                    x = _run_selective_ckpt(blk, x) if use_check else blk(x)
             if self.mid_conv is not None and i + 1 == self.mid_idx:
+                if lowp_dtype is not None and x.dtype != lowp_dtype:
+                    x = x.to(lowp_dtype)
                 xc = _rms_cond_nhwc(x) if self.rms_cond else x
                 x = x + self.mid_conv(xc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+        if fp32_conv:
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                xf = x.float()
+                xc = _rms_cond_nhwc(xf) if self.rms_cond else xf
+                return xf + self.conv(xc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+        if lowp_dtype is not None and x.dtype != lowp_dtype:
+            x = x.to(lowp_dtype)
         xc = _rms_cond_nhwc(x) if self.rms_cond else x
         return x + self.conv(xc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
 
@@ -1494,6 +1618,7 @@ class FlashRelay(nn.Module):
         self.arch_version = ver
         self.use_check = bool(use_check)
         self.g5_roles = dict(_G5_IET_ROLES)
+        self.compile_cache_key_tag = f"flashrelay-v{self.arch_version}-coherent-fp32bridge-v2"
         self._cuda_accel_ready = bool(_CUDA_ACCEL is not None and _CUDA_ACCEL.is_available())
         if self.use_check and _CUDA_ACCEL is not None:
             _CUDA_ACCEL.enable_checkpoint_compile()
@@ -1882,9 +2007,28 @@ class FlashRelay(nn.Module):
     def _stem(self, x: Tensor) -> tuple[Tensor, dict[str, Any]]:
         """Shallow trunk features (NCHW, half resolution, 128 channels) and the context the
         trunk and tail read: the input, its size, the full-resolution stem and the (1,1)-phase
-        side stream."""
+        side stream. A legacy v1 model in low-precision training runs its high-gain parts in
+        FP32 (`protect`, upstream's selective FP32 protection); the trunk and tail read that
+        from the context."""
         if self._use_accel(x):
             return _CUDA_ACCEL.stem(self, x, sys.modules[__name__])
+        in_lowp = x.dtype in (torch.bfloat16, torch.float16) or (
+            x.is_cuda
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16)
+        )
+        protect = (
+            self.training
+            and torch.is_grad_enabled()
+            and in_lowp
+            and self.arch_version < 2
+            and not torch.onnx.is_in_onnx_export()
+        )
+        lowp_dtype = (
+            torch.get_autocast_dtype(x.device.type)
+            if (x.is_cuda and torch.is_autocast_enabled("cuda"))
+            else x.dtype
+        )
         _, _, h, w = x.shape
         pad_h = (self.unit - h % self.unit) % self.unit
         pad_w = (self.unit - w % self.unit) % self.unit
@@ -1894,12 +2038,27 @@ class FlashRelay(nn.Module):
         else:
             xp = x
 
-        feat = xp - self.mean.to(xp.dtype)
-        full = F.gelu(self.stem_full(feat))
-        x_full = torch.cat((feat, full), dim=1)
-        first = self.stem_pack(F.pixel_unshuffle(x_full, 2))
-        s_state = self.stem_pack(_pack_origin11_nchw(x_full)).permute(0, 2, 3, 1).contiguous()
-        return first, {"x": x, "h": h, "w": w, "full": full, "s": s_state}
+        full_f: Tensor | None = None
+        if protect:
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                feat = xp.float() - self.mean.float()
+                full_f = F.gelu(self.stem_full(feat))
+                x_full_f = torch.cat((feat, full_f), dim=1)
+                first = self.stem_pack(F.pixel_unshuffle(x_full_f, 2)).to(lowp_dtype)
+                s_state = (
+                    self.stem_pack(_pack_origin11_nchw(x_full_f)).permute(0, 2, 3, 1).contiguous().to(lowp_dtype)
+                )
+                full = full_f.to(lowp_dtype)
+        else:
+            feat = xp - self.mean.to(xp.dtype)
+            full = F.gelu(self.stem_full(feat))
+            x_full = torch.cat((feat, full), dim=1)
+            first = self.stem_pack(F.pixel_unshuffle(x_full, 2))
+            s_state = self.stem_pack(_pack_origin11_nchw(x_full)).permute(0, 2, 3, 1).contiguous()
+        ctx: dict[str, Any] = {"x": x, "h": h, "w": w, "full": full, "s": s_state, "protect": protect, "lowp": lowp_dtype}
+        if full_f is not None:
+            ctx["full_f"] = full_f
+        return first, ctx
 
     def _trunk(self, first: Tensor, ctx: dict[str, Any]) -> Tensor:
         """Groups 0-4 and the G5 synthesis from (possibly fused) shallow features; NHWC out.
@@ -1908,13 +2067,25 @@ class FlashRelay(nn.Module):
         if self._use_accel(first):
             return _CUDA_ACCEL.trunk(self, first, ctx, check, sys.modules[__name__])
         full, s_state = ctx["full"], ctx["s"]
+        protect: bool = ctx.get("protect", False)
+        lowp_dtype: torch.dtype = ctx.get("lowp", first.dtype)
+        dev = first.device.type
         state = first.permute(0, 2, 3, 1).contiguous()
         x_g2: Tensor | None = None
         s_g2: Tensor | None = None
         for g_idx, group in enumerate(self.groups):
-            state = group(state, use_check=check)
+            if protect:
+                state = group(
+                    state,
+                    use_check=check,
+                    fp32_blocks=_FP32_G0_BLOCKS if g_idx == 0 else frozenset(),
+                    fp32_conv=(g_idx == 4),
+                    lowp_dtype=lowp_dtype,
+                )
+            else:
+                state = group(state, use_check=check)
             if g_idx == 0:
-                s_state = self.cross_g0(s_state, state)
+                s_state = self.cross_g0(s_state, state.to(lowp_dtype) if protect else state)
             elif g_idx == 2:
                 s_state = self.cross_g2(s_state, state)
                 s_g2 = s_state
@@ -1925,20 +2096,34 @@ class FlashRelay(nn.Module):
                 x_g2 = state
             elif g_idx == 4:
                 s_state = s_state + self.side_ffn_g4(self.side_norm_g4(s_state))
-                s_state = self.cross_g4(s_state, state)
+                s_state = self.cross_g4(s_state, state.to(lowp_dtype) if protect else state)
                 s_00_4 = F.pixel_unshuffle(
                     _unpack_origin11_zero(s_state.permute(0, 3, 1, 2)), 2
                 ).permute(0, 2, 3, 1)
-                state = state + self.rev_proj_g4(s_00_4)
-                state = self.atd_g4(state)
+                if protect:
+                    with torch.amp.autocast(device_type=dev, enabled=False):
+                        state = state.float() + self.rev_proj_g4(s_00_4.float())
+                        state = self.atd_g4(state)
+                else:
+                    state = state + self.rev_proj_g4(s_00_4)
+                    state = self.atd_g4(state)
 
         # G5 LR feature-chart bridge and 13-block multi-tap synthesis
         is_v2 = self.rms_tail
-        st_in = _rms_cond_nhwc(state) if is_v2 else state
-        y_state = state + self.mid_conv_g5(st_in.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-        dy_lr = F.pixel_shuffle(self.chart_d(y_state).permute(0, 3, 1, 2), 2)
-        ef_lr = self.chart_e(full.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-        z0 = F.pixel_unshuffle(dy_lr + ef_lr, 2).permute(0, 2, 3, 1).contiguous()
+        if protect:
+            full_f = ctx["full_f"]
+            with torch.amp.autocast(device_type=dev, enabled=False):
+                sf = state.float()
+                y_state = sf + self.mid_conv_g5(sf.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+                dy_lr = F.pixel_shuffle(self.chart_d(y_state).permute(0, 3, 1, 2), 2)
+                ef_lr = self.chart_e(full_f.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+                z0 = F.pixel_unshuffle(dy_lr + ef_lr, 2).permute(0, 2, 3, 1).contiguous()
+        else:
+            st_in = _rms_cond_nhwc(state) if is_v2 else state
+            y_state = state + self.mid_conv_g5(st_in.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+            dy_lr = F.pixel_shuffle(self.chart_d(y_state).permute(0, 3, 1, 2), 2)
+            ef_lr = self.chart_e(full.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            z0 = F.pixel_unshuffle(dy_lr + ef_lr, 2).permute(0, 2, 3, 1).contiguous()
 
         cur = z0
         h1 = h2 = u = z0
@@ -1946,15 +2131,30 @@ class FlashRelay(nn.Module):
         reuse_ids: Tensor | None = None
         for idx, blk in enumerate(self.g5_blocks):
             role = self.g5_roles.get(idx, "std")
-            if role != "std" and isinstance(blk, BifocalBlock):
-                if check:
-                    cur, seed_state, cur_ids = _run_iet_block_ckpt(blk, cur, role, seed_state, reuse_ids)
-                else:
-                    cur, seed_state, cur_ids = _run_iet_block(blk, cur, role, seed_state, reuse_ids)
-                if role in ("seed", "explore"):
-                    reuse_ids = cur_ids
+            if protect and idx in _FP32_G5_BLOCKS:
+                with torch.amp.autocast(device_type=dev, enabled=False):
+                    cf = cur.float()
+                    if role != "std" and isinstance(blk, BifocalBlock):
+                        if check:
+                            cur, seed_state, cur_ids = _run_iet_block_ckpt(blk, cf, role, seed_state, reuse_ids)
+                        else:
+                            cur, seed_state, cur_ids = _run_iet_block(blk, cf, role, seed_state, reuse_ids)
+                        if role in ("seed", "explore"):
+                            reuse_ids = cur_ids
+                    else:
+                        cur = _run_selective_ckpt(blk, cf) if check else blk(cf)
             else:
-                cur = _run_selective_ckpt(blk, cur) if check else blk(cur)
+                if protect and cur.dtype != lowp_dtype:
+                    cur = cur.to(lowp_dtype)
+                if role != "std" and isinstance(blk, BifocalBlock):
+                    if check:
+                        cur, seed_state, cur_ids = _run_iet_block_ckpt(blk, cur, role, seed_state, reuse_ids)
+                    else:
+                        cur, seed_state, cur_ids = _run_iet_block(blk, cur, role, seed_state, reuse_ids)
+                    if role in ("seed", "explore"):
+                        reuse_ids = cur_ids
+                else:
+                    cur = _run_selective_ckpt(blk, cur) if check else blk(cur)
             if idx == 3:
                 h1 = cur
             elif idx == 7:
@@ -1963,14 +2163,30 @@ class FlashRelay(nn.Module):
                 u = cur
         h13 = cur
 
-        a_minus_1 = (0.5 * torch.tanh(self.cell2_theta)).to(u.dtype)
-        d1 = 0.5 * (h2 + u) - z0 + (0.5 * a_minus_1) * (u - h2)
-        x5_prime = y_state + 0.5 * (self.synth_0(h1 - z0) + self.synth_1(d1)) + 0.25 * self.g5_proj13(h13 - u)
+        g_state_f: Tensor | None = None
+        if protect:
+            with torch.amp.autocast(device_type=dev, enabled=False):
+                a_minus_1 = 0.5 * torch.tanh(self.cell2_theta.float())
+                h2_f, u_f, z0_f = h2.float(), u.float(), z0.float()
+                d1 = 0.5 * (h2_f + u_f) - z0_f + (0.5 * a_minus_1) * (u_f - h2_f)
+                x5_prime = (
+                    y_state.float()
+                    + 0.5 * (self.synth_0(h1.float() - z0_f) + self.synth_1(d1))
+                    + 0.25 * self.g5_proj13(h13.float() - u_f)
+                )
+                g_state_f = x5_prime + self.conv_g5(x5_prime.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+                g_state = g_state_f.to(lowp_dtype)
+        else:
+            a_minus_1 = (0.5 * torch.tanh(self.cell2_theta)).to(u.dtype)
+            d1 = 0.5 * (h2 + u) - z0 + (0.5 * a_minus_1) * (u - h2)
+            x5_prime = y_state + 0.5 * (self.synth_0(h1 - z0) + self.synth_1(d1)) + 0.25 * self.g5_proj13(h13 - u)
+            x5_in = _rms_cond_nhwc(x5_prime) if is_v2 else x5_prime
+            g_state = x5_prime + self.conv_g5(x5_in.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
 
-        x5_in = _rms_cond_nhwc(x5_prime) if is_v2 else x5_prime
-        g_state = x5_prime + self.conv_g5(x5_in.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
         s_state = self.cross_g5(s_state, g_state)
         ctx.update(s=s_state, x_g2=x_g2, s_g2=s_g2)
+        if g_state_f is not None:
+            ctx["g_f"] = g_state_f  # FP32 copy for the tail; RVSR passes the trunk output on unchanged
         return g_state
 
     def _tail(self, g_state: Tensor, first: Tensor, ctx: dict[str, Any]) -> Tensor:
@@ -1980,6 +2196,11 @@ class FlashRelay(nn.Module):
             return _CUDA_ACCEL.tail(self, g_state, first, ctx, check, sys.modules[__name__])
         x, h, w, full = ctx["x"], ctx["h"], ctx["w"], ctx["full"]
         s_state, x_g2, s_g2 = ctx["s"], ctx["x_g2"], ctx["s_g2"]
+        protect: bool = ctx.get("protect", False)
+        lowp_dtype: torch.dtype = ctx.get("lowp", g_state.dtype)
+        g_state_f: Tensor | None = ctx.get("g_f")
+        if g_state_f is not None and g_state_f.shape != g_state.shape:
+            g_state_f = None
         is_v2 = self.rms_tail
         g_in = _rms_cond_nhwc(g_state) if is_v2 else g_state
         body = self.conv_after(g_in.permute(0, 3, 1, 2)) + first
@@ -1996,7 +2217,7 @@ class FlashRelay(nn.Module):
         p_1 = self.phase_head.tap_origin11_fill(s_g2, p_0)
         p_bar = 0.5 * (p_0 + p_1)
 
-        ng = _ln_noaffine_fp32(g_state)
+        ng = _ln_noaffine_fp32(g_state_f if g_state_f is not None else g_state)
         k_32 = torch.cat((t_act[:, :16], p_bar[:, :8], full[:, :8]), dim=1)
         k00 = k_32[:, :, 0::2, 0::2]
         k01 = k_32[:, :, 0::2, 1::2]
@@ -2008,18 +2229,22 @@ class FlashRelay(nn.Module):
         ).permute(0, 2, 3, 1)
         nh = _ln_noaffine_fp32(h_lr)
         pi_nh = nh[..., self.perm_idx] * self.perm_sgn
-        src = (_SQRT_7_8 * ng + _SQRT_1_8 * pi_nh).to(g_state.dtype)
+        src_f = _SQRT_7_8 * ng + _SQRT_1_8 * pi_nh
 
-        if check:
-            p1 = _run_selective_ckpt(
-                self.priv_block,
-                src,
-                policy=_private_checkpoint_policy if torch.compiler.is_compiling() else _selective_checkpoint_policy,
-            )
-            p_out = _run_selective_ckpt(self.priv_block_2, p1)
+        if protect:
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                p1 = _run_selective_ckpt(self.priv_block, src_f) if check else self.priv_block(src_f)
+            p1_lowp = p1.to(lowp_dtype)
+            p_out = _run_selective_ckpt(self.priv_block_2, p1_lowp) if check else self.priv_block_2(p1_lowp)
+            dv_pu = self.priv_proj(p_out - src_f.to(lowp_dtype))
         else:
-            p_out = self.priv_block_2(self.priv_block(src))
-        dv_pu = self.priv_proj(p_out - src)
+            src = src_f.to(g_state.dtype)
+            if check:
+                p1 = _run_selective_ckpt(self.priv_block, src)
+                p_out = _run_selective_ckpt(self.priv_block_2, p1)
+            else:
+                p_out = self.priv_block_2(self.priv_block(src))
+            dv_pu = self.priv_proj(p_out - src)
         t_prime = t_act + 0.125 * F.pixel_shuffle(dv_pu.permute(0, 3, 1, 2), 2)
         out = self.tail_last(t_act) + self.phase_head(t_prime, full, p_bar)
 
