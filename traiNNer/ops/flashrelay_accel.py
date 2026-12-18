@@ -148,13 +148,19 @@ def _sm_major(dev: torch.device) -> int:
 
 
 def _packed_sdpa(q: Tensor, k: Tensor, v: Tensor, blk: Any) -> Tensor:
-    """Flatten multi-head SDPA [N, H, L, D] -> [N*H, 1, L, D] and pick optimal backend."""
+    """Flatten multi-head SDPA [N, H, L, D] -> [N*H, 1, L, D] and pick optimal backend.
+
+    `blk` is the attention block (K and V are centred while it trains) or a bare scale, as
+    FlashRelay tiny's accel passes it (no centring, its numerics unchanged)."""
     n, h, lq, d = q.shape
     lk = k.shape[2]
-    scale = float(blk.scale)
+    if isinstance(blk, (int, float)):
+        scale, centre = float(blk), False
+    else:
+        scale, centre = float(blk.scale), bool(blk.training)
 
     v_mean: Tensor | None = None
-    if blk.training:
+    if centre:
         # Center K and V per head in higher precision to eliminate shared-offset cancellation
         # roundoff in attention backward across all backends (FA2, cuDNN, CUTLASS, W8 CUDA).
         calc_dtype = torch.float64 if k.dtype == torch.float64 else torch.float32

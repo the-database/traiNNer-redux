@@ -1,0 +1,64 @@
+"""FlashRelay's CUDA bf16 training path (the accel ops), for full FlashRelay and FlashRelay tiny."""
+
+import pytest
+import torch
+from traiNNer.archs.flashrelay_arch import flashrelay
+from traiNNer.archs.flashrelay_tiny_arch import flashrelay_tiny
+from traiNNer.ops.flashrelay_accel import _packed_sdpa, is_available
+
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_available()),
+    reason="needs CUDA and the FlashRelay extension",
+)
+
+
+def _train_step(model: torch.nn.Module) -> None:
+    model.cuda().train()
+    x = torch.rand(2, 3, 128, 128, device="cuda")
+    with torch.autocast("cuda", torch.bfloat16):
+        y = model(x)
+    y.float().mean().backward()
+    assert torch.isfinite(y).all()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert grads and all(torch.isfinite(g).all() for g in grads)
+
+
+@pytest.mark.parametrize("arch_version", [1, 2])
+def test_flashrelay_bf16_train_step(arch_version: int) -> None:
+    torch.manual_seed(0)
+    _train_step(flashrelay(scale=2, arch_version=arch_version))
+
+
+def test_flashrelay_tiny_bf16_train_step() -> None:
+    """FR tiny's far windows go through the full model's `_packed_sdpa` with a bare scale."""
+    torch.manual_seed(0)
+    _train_step(
+        flashrelay_tiny(
+            scale=2,
+            dim=64,
+            depths=[4, 4, 4],
+            synth_depth=3,
+            exit_depth=2,
+            far_heads=1,
+            atd=False,
+            v2_ablate=["spectral", "ln", "wn"],
+            qk_gain=True,
+        )
+    )
+
+
+def test_packed_sdpa_centring_keeps_forward() -> None:
+    """Centring K and V in training (a block) matches the plain attention (a bare scale)."""
+
+    class Blk:
+        scale = 32**-0.5
+        training = True
+
+    q, k, v = (torch.randn(2, 4, 1024, 32, device="cuda") for _ in range(3))
+    k, v = k + 3.0, v - 2.0  # a shared offset, which the centring removes
+    torch.testing.assert_close(
+        _packed_sdpa(q, k, v, Blk()),
+        _packed_sdpa(q, k, v, Blk.scale),
+        rtol=1e-4,
+        atol=1e-4,
+    )
