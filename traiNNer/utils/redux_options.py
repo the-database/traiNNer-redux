@@ -397,7 +397,9 @@ class TrainOptions(StrictStruct):
         Meta(
             description="The list of augmentations to choose from, only one is selected per iteration."
         ),
-    ] = field(default_factory=lambda: ["none", "mixup", "cutmix", "resizemix"])
+    ] = field(
+        default_factory=lambda: ["none", "mixup", "cutmix", "resizemix", "cutblur"]
+    )
     moa_probs: Annotated[
         list[float],
         Meta(
