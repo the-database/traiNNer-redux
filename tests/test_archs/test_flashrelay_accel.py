@@ -83,4 +83,6 @@ def test_flashrelay_v3_loads_and_folds() -> None:
         assert cfg.arch_version == 3
         torch.testing.assert_close(cfg.eval()(x), y, rtol=0, atol=0)
         folded = copy.deepcopy(m).fold_for_export().fold_weight_norms()
-        torch.testing.assert_close(FlashRelay.from_state_dict(folded.state_dict()).eval()(x), y, rtol=0, atol=0)
+        torch.testing.assert_close(
+            FlashRelay.from_state_dict(folded.state_dict()).eval()(x), y, rtol=0, atol=0
+        )
