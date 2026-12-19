@@ -1,11 +1,36 @@
 import copy
+from collections.abc import Iterator
 
 import pytest
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from traiNNer.archs.dat_arch import DAT, dat_2
 
 HAS_FLEX = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+
+
+@pytest.fixture
+def no_tf32() -> Iterator[None]:
+    """float32 matmuls and convs without TF32, restored afterwards for the tests that follow."""
+    saved = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = saved[0]
+        torch.backends.cudnn.allow_tf32 = saved[1]
+
+
+def smooth[M: nn.Module](net: M) -> M:
+    """GELU for every ReLU and LeakyReLU: a pre-activation within float32 noise of 0 lands on
+    either side of the kink depending on the attention path, and that one element's gradient
+    swamps the comparison."""
+    for module in list(net.modules()):
+        for name, child in module.named_children():
+            if isinstance(child, nn.ReLU | nn.LeakyReLU):
+                setattr(module, name, nn.GELU())
+    return net
 
 
 def small_dat(split_size: tuple[int, int]) -> DAT:
@@ -30,13 +55,12 @@ def rel(a: Tensor, b: Tensor) -> float:
 @pytest.mark.parametrize(
     ("split_size", "size"), [((4, 8), 32), ((8, 8), 32), ((4, 8), 36)]
 )
+@pytest.mark.usefixtures("no_tf32")
 def test_flex_matches_stock(split_size: tuple[int, int], size: int) -> None:
     """FlexAttention computes the stock spatial attention: outputs and every gradient, the
     dynamic position bias MLP's included, at least as close to a float64 run as the stock path
     (rectangular and square windows, the shifted blocks, and a size the windows don't divide)."""
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    base = small_dat(split_size).cuda().train()
+    base = smooth(small_dat(split_size)).cuda().train()
     nets = {}
     for name, impl, dtype in (
         ("stock", "stock", torch.float32),

@@ -1,11 +1,36 @@
 import copy
+from collections.abc import Iterator
 
 import pytest
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from traiNNer.archs.hat_arch import HAT, hat_s
 
 HAS_FLEX = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+
+
+@pytest.fixture
+def no_tf32() -> Iterator[None]:
+    """float32 matmuls and convs without TF32, restored afterwards for the tests that follow."""
+    saved = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = saved[0]
+        torch.backends.cudnn.allow_tf32 = saved[1]
+
+
+def smooth[M: nn.Module](net: M) -> M:
+    """GELU for every ReLU and LeakyReLU: a pre-activation within float32 noise of 0 lands on
+    either side of the kink depending on the attention path, and that one element's gradient
+    swamps the comparison."""
+    for module in list(net.modules()):
+        for name, child in module.named_children():
+            if isinstance(child, nn.ReLU | nn.LeakyReLU):
+                setattr(module, name, nn.GELU())
+    return net
 
 
 def small_hat(window_size: int) -> HAT:
@@ -35,12 +60,11 @@ def rel(a: Tensor, b: Tensor) -> float:
 @pytest.mark.parametrize(
     ("window_size", "size"), [(8, 24), (16, 32), (16, 48), (32, 64)]
 )
+@pytest.mark.usefixtures("no_tf32")
 def test_flex_matches_stock(window_size: int, size: int) -> None:
     """FlexAttention computes the stock attention: outputs and every gradient, the bias tables'
     included (window 8 and 16 cover the padding to 128-token blocks, the OCA's negative indices)."""
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    stock = small_hat(window_size).cuda().train()
+    stock = smooth(small_hat(window_size)).cuda().train()
     stock.attn_impl = "stock"
     flex = copy.deepcopy(stock)
     flex.attn_impl = "flex"
