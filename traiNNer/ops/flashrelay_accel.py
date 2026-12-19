@@ -143,7 +143,8 @@ def _sm_major(dev: torch.device) -> int:
     val = _SM_MAJOR_CACHE.get(idx)
     if val is None:
         val = int(torch.cuda.get_device_capability(idx)[0])
-        _SM_MAJOR_CACHE[idx] = val
+        if not torch.compiler.is_compiling():
+            _SM_MAJOR_CACHE[idx] = val
     return val
 
 
@@ -284,6 +285,8 @@ def prewarm_device_tables(
     max_tw: int = 8,
 ) -> None:
     """Populate static coordinate/offset tables on device before CUDA Graph capture."""
+    if dev.type == "cuda":
+        _sm_major(dev)
     _get_rect_coords(dev, 8, 8)
     _get_rect_coords(dev, 32, 32)
     _get_rect_coords(dev, 16, 16)
@@ -416,8 +419,12 @@ def _fast_project_qkvg(blk: Any, y: Tensor, helpers: Any, packed_norm: bool = Fa
 def _fast_bifocal_block_body(blk: Any, x: Tensor, y: Tensor, amp_bound: float, helpers: Any) -> tuple[Tensor, Tensor]:
     """Run BifocalBlock given precomputed y = norm1(x); returns (z, ffn_out) for inter-block res_ln fusion."""
     _, h, w, _ = x.shape
-    qkn = bool(getattr(blk, "qk_norm", False)) and FUSE_QK_NORM
+    sq = getattr(blk, "smooth_q_gate", None) is not None and getattr(blk, "smooth_q_far_head", None) is not None
+    # v3 smooth-query blends the normalized queries, so its blocks normalize before the pack kernel
+    qkn = bool(getattr(blk, "qk_norm", False)) and FUSE_QK_NORM and not sq
     qkvg = _fast_project_qkvg(blk, y, helpers, packed_norm=qkn)
+    if sq:
+        qkvg = helpers._apply_smooth_q_w32(qkvg, y, blk.smooth_q_gate, blk.n_near + blk.smooth_q_far_head)
     qg = getattr(blk, "q_gain", None) if qkn else None  # fused into the pack kernels with the norm
 
     pq_n, pk_n = _fast_factors_rect(blk.near_pos, 8, 8, amp_bound)
@@ -1104,10 +1111,17 @@ def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check:
     body = _fast_conv2d_nhwc(model.conv_after, g_in).permute(0, 3, 1, 2) + first
     body_in = _fast_rms_cond(body, 1, helpers) if is_v2 else body
     up_0 = F.pixel_shuffle(model.tail_unpack(body_in), 2)
-    t_0 = F.gelu(model.tail_mix(torch.cat((up_0, full), dim=1)))
     s_in = _fast_rms_cond(s_state, 3, helpers) if is_v2 else s_state
     up_1 = helpers._unpack_origin11_fill(model.side_unpack(s_in).permute(0, 3, 1, 2), up_0)
-    t_1 = F.gelu(model.tail_mix(torch.cat((up_1, full), dim=1)))
+    raw_0 = model.tail_mix(torch.cat((up_0, full), dim=1))
+    raw_1 = model.tail_mix(torch.cat((up_1, full), dim=1))
+    ob = getattr(model, "tail_origin_bias", None)
+    if ob is not None:
+        raw_0 = raw_0 + ob[0].to(raw_0.dtype).view(1, 32, 1, 1)
+        raw_1 = raw_1 + ob[1].to(raw_1.dtype).view(1, 32, 1, 1)
+    tlb = float(getattr(model, "tail_linear_blend", 0.0))
+    t_0 = helpers._tail_act(raw_0, tlb)
+    t_1 = helpers._tail_act(raw_1, tlb)
     t_act = 0.5 * (t_0 + t_1)
 
     assert x_g2 is not None and s_g2 is not None

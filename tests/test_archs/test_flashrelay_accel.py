@@ -23,7 +23,7 @@ def _train_step(model: torch.nn.Module) -> None:
     assert grads and all(torch.isfinite(g).all() for g in grads)
 
 
-@pytest.mark.parametrize("arch_version", [1, 2])
+@pytest.mark.parametrize("arch_version", [1, 2, 3])
 def test_flashrelay_bf16_train_step(arch_version: int) -> None:
     torch.manual_seed(0)
     _train_step(flashrelay(scale=2, arch_version=arch_version))
@@ -62,3 +62,25 @@ def test_packed_sdpa_centring_keeps_forward() -> None:
         rtol=1e-4,
         atol=1e-4,
     )
+
+
+def test_flashrelay_v3_loads_and_folds() -> None:
+    """v3 checkpoints rebuild a config-built model as v3, and folding keeps the output."""
+    import copy
+
+    from traiNNer.archs.flashrelay_arch import FlashRelay, flashrelay
+
+    torch.manual_seed(0)
+    m = flashrelay(scale=2, arch_version=3).eval()
+    with torch.no_grad():
+        for p in m.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+    x = torch.rand(1, 3, 64, 64)
+    with torch.no_grad():
+        y = m(x)
+        cfg = flashrelay(scale=2)
+        cfg.load_state_dict(cfg.map_state_dict(m.state_dict()))
+        assert cfg.arch_version == 3
+        torch.testing.assert_close(cfg.eval()(x), y, rtol=0, atol=0)
+        folded = copy.deepcopy(m).fold_for_export().fold_weight_norms()
+        torch.testing.assert_close(FlashRelay.from_state_dict(folded.state_dict()).eval()(x), y, rtol=0, atol=0)
