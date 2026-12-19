@@ -3,7 +3,7 @@ from collections.abc import Iterator
 
 import pytest
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 from traiNNer.archs.hat_arch import HAT, hat_s
 
 HAS_FLEX = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
@@ -22,15 +22,23 @@ def no_tf32() -> Iterator[None]:
         torch.backends.cudnn.allow_tf32 = saved[1]
 
 
-def smooth[M: nn.Module](net: M) -> M:
-    """GELU for every ReLU and LeakyReLU: a pre-activation within float32 noise of 0 lands on
-    either side of the kink depending on the attention path, and that one element's gradient
-    swamps the comparison."""
-    for module in list(net.modules()):
-        for name, child in module.named_children():
-            if isinstance(child, nn.ReLU | nn.LeakyReLU):
-                setattr(module, name, nn.GELU())
-    return net
+def run(net: HAT, x: Tensor) -> tuple[Tensor, Tensor]:
+    """The net's output, and a loss on its body features: a fixed random projection of the
+    attention blocks' output. Nothing between the attention and this loss has a kink (the tail's
+    LeakyReLU or an L1 loss) for float32 noise to put on either side, which would flip that
+    element's gradient and swamp the comparison."""
+    feats: list[Tensor] = []
+    hook = net.conv_after_body.register_forward_pre_hook(
+        lambda _m, a: feats.append(a[0])
+    )
+    try:
+        out = net(x)
+    finally:
+        hook.remove()
+    f = feats[0]
+    gen = torch.Generator(f.device).manual_seed(2)
+    w = torch.randn(f.shape, generator=gen, device=f.device).to(f.dtype)
+    return out, (f * w).sum()
 
 
 def small_hat(window_size: int) -> HAT:
@@ -62,23 +70,25 @@ def rel(a: Tensor, b: Tensor) -> float:
 )
 @pytest.mark.usefixtures("no_tf32")
 def test_flex_matches_stock(window_size: int, size: int) -> None:
-    """FlexAttention computes the stock attention: outputs and every gradient, the bias tables'
-    included (window 8 and 16 cover the padding to 128-token blocks, the OCA's negative indices)."""
-    stock = smooth(small_hat(window_size)).cuda().train()
+    """FlexAttention computes the stock attention: outputs and every gradient up to the body's
+    output, the bias tables' included (window 8 and 16 cover the padding to 128-token blocks, the OCA's negative indices)."""
+    stock = small_hat(window_size).cuda().train()
     stock.attn_impl = "stock"
     flex = copy.deepcopy(stock)
     flex.attn_impl = "flex"
     torch.manual_seed(1)
     x = torch.rand(2, 3, size, size, device="cuda")
-    target = torch.rand(2, 3, 2 * size, 2 * size, device="cuda")
-    ys, yf = stock(x), flex(x)
-    (ys - target).abs().mean().backward()
-    (yf - target).abs().mean().backward()
+    (ys, loss_s), (yf, loss_f) = run(stock, x), run(flex, x)
+    loss_s.backward()
+    loss_f.backward()
     assert rel(yf, ys) < 1e-5
     grads = dict(stock.named_parameters())
     for name, p in flex.named_parameters():
         g = grads[name].grad
-        assert p.grad is not None and g is not None, name
+        if g is None:  # the tail, after the loss
+            assert p.grad is None, name
+            continue
+        assert p.grad is not None, name
         if g.norm() > 1e-6:
             assert rel(p.grad, g) < 1e-3, name
 

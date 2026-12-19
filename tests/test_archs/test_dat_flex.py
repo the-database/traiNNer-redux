@@ -4,7 +4,7 @@ from collections.abc import Iterator
 import pytest
 import torch
 from torch import Tensor, nn
-from traiNNer.archs.dat_arch import DAT, dat_2
+from traiNNer.archs.dat_arch import DAT, DynamicPosBias, dat_2
 
 HAS_FLEX = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
 
@@ -22,29 +22,46 @@ def no_tf32() -> Iterator[None]:
         torch.backends.cudnn.allow_tf32 = saved[1]
 
 
-def smooth[M: nn.Module](net: M) -> M:
-    """GELU for every ReLU and LeakyReLU: a pre-activation within float32 noise of 0 lands on
-    either side of the kink depending on the attention path, and that one element's gradient
-    swamps the comparison."""
-    for module in list(net.modules()):
-        for name, child in module.named_children():
-            if isinstance(child, nn.ReLU | nn.LeakyReLU):
-                setattr(module, name, nn.GELU())
-    return net
+def run(net: DAT, x: Tensor) -> tuple[Tensor, Tensor]:
+    """The net's output, and a loss on its body features: a fixed random projection of the
+    attention blocks' output. Nothing between the attention and this loss has a kink (the tail's
+    LeakyReLU or an L1 loss) for float32 noise to put on either side, which would flip that
+    element's gradient and swamp the comparison."""
+    feats: list[Tensor] = []
+    hook = net.conv_after_body.register_forward_pre_hook(
+        lambda _m, a: feats.append(a[0])
+    )
+    try:
+        out = net(x)
+    finally:
+        hook.remove()
+    f = feats[0]
+    gen = torch.Generator(f.device).manual_seed(2)
+    w = torch.randn(f.shape, generator=gen, device=f.device).to(f.dtype)
+    return out, (f * w).sum()
 
 
 def small_dat(split_size: tuple[int, int]) -> DAT:
-    # depth 4 + 2: group 0's block 2 and group 1's block 0 are the shifted spatial blocks
+    # depth 4 + 2: group 0's block 2 and group 1's block 0 are the shifted spatial blocks.
+    # embed_dim 120: the position bias MLP is embed_dim // 32 wide, and at width 1 its LayerNorm
+    # outputs zeros, so the bias table would be all zeros and its indexing untested.
     torch.manual_seed(0)
-    return DAT(
+    net = DAT(
         upscale=2,
-        embed_dim=60,
+        embed_dim=120,
         depth=(4, 2),
         num_heads=(6, 6),
         split_size=split_size,
         expansion_factor=2.0,
         drop_path_rate=0.0,
     )
+    with torch.no_grad():  # trained-looking bias tables, so the bias path matters
+        for m in net.modules():
+            if isinstance(m, DynamicPosBias):
+                last = m.pos3[-1]
+                assert isinstance(last, nn.Linear)
+                last.weight.normal_(0, 0.5)
+    return net
 
 
 def rel(a: Tensor, b: Tensor) -> float:
@@ -57,10 +74,10 @@ def rel(a: Tensor, b: Tensor) -> float:
 )
 @pytest.mark.usefixtures("no_tf32")
 def test_flex_matches_stock(split_size: tuple[int, int], size: int) -> None:
-    """FlexAttention computes the stock spatial attention: outputs and every gradient, the
-    dynamic position bias MLP's included, at least as close to a float64 run as the stock path
+    """FlexAttention computes the stock spatial attention: outputs and every gradient up to the
+    body's output, the dynamic position bias MLP's included, at least as close to a float64 run as the stock path
     (rectangular and square windows, the shifted blocks, and a size the windows don't divide)."""
-    base = smooth(small_dat(split_size)).cuda().train()
+    base = small_dat(split_size).cuda().train()
     nets = {}
     for name, impl, dtype in (
         ("stock", "stock", torch.float32),
@@ -71,23 +88,24 @@ def test_flex_matches_stock(split_size: tuple[int, int], size: int) -> None:
         nets[name].attn_impl = impl
     torch.manual_seed(1)
     x = torch.rand(2, 3, size, size, device="cuda")
-    target = torch.rand(2, 3, 2 * size, 2 * size, device="cuda")
     outs = {}
     for name, net in nets.items():
         dtype = next(net.parameters()).dtype
-        outs[name] = net(x.to(dtype))
-        (outs[name] - target.to(dtype)).abs().mean().backward()
+        outs[name], loss = run(net, x.to(dtype))
+        loss.backward()
     assert rel(outs["flex"].double(), outs["ref"]) < 1e-5
     params = {name: dict(net.named_parameters()) for name, net in nets.items()}
     for name, p64 in params["ref"].items():
-        g64 = p64.grad
-        assert g64 is not None, name
+        g64, gs, gf = p64.grad, params["stock"][name].grad, params["flex"][name].grad
+        if g64 is None:  # the tail, after the loss
+            assert gs is None and gf is None, name
+            continue
+        assert gs is not None and gf is not None, name
         if g64.norm() < 1e-9:
             continue
-        gs, gf = params["stock"][name].grad, params["flex"][name].grad
-        assert gs is not None and gf is not None, name
-        # 1e-4: the float32 noise floor of the smallest gradients
-        assert rel(gf.double(), g64) < 1.5 * rel(gs.double(), g64) + 1e-4, name
+        # 1e-3: float32 noise on gradients that are sums of terms which nearly cancel (the
+        # interaction branches' biases); a wrong bias, mask or window is off by far more
+        assert rel(gf.double(), g64) < 1.5 * rel(gs.double(), g64) + 1e-3, name
 
 
 def test_auto_uses_flex_only_while_training() -> None:
