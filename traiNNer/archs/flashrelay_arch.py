@@ -1307,6 +1307,9 @@ class SideTappedPhaseHead(nn.Module):
         super().__init__()
         self.hid = hid
         self.split_chroma = bool(split_chroma)
+        # experimental: zero-sum 3x3 kernels and no bias on the Haar detail outputs, so a locally constant
+        # input (the mean of the non-negative gated features) cannot stamp a fixed sub-pixel pattern
+        self.zero_sum = False
         self.side_tap = nn.Conv2d(dim, 64, 3, padding=1)
         self.in_conv = nn.Conv2d(tail_mid_ch + stem_ch + 16, 2 * hid, 3, padding=1)
         self.gate_norm = LayerNorm32(hid)
@@ -1365,9 +1368,12 @@ class SideTappedPhaseHead(nn.Module):
 
     def effective_haar_out(self) -> tuple[Tensor, Tensor]:
         if not self.split_chroma:
-            w9 = self.out_conv.weight.float().view(3, 3, self.hid, 3, 3)
+            w9 = self.out_conv.weight.float()
+            if self.zero_sum:
+                w9 = w9 - w9.mean((2, 3), keepdim=True)
+            w9 = w9.view(3, 3, self.hid, 3, 3)
             assert self.out_conv.bias is not None
-            b9 = self.out_conv.bias.float().view(3, 3)
+            b9 = self.out_conv.bias.float().view(3, 3) * (0.0 if self.zero_sum else 1.0)
             wH, wV, wD = w9[:, 0], w9[:, 1], w9[:, 2]
             bH, bV, bD = b9[:, 0], b9[:, 1], b9[:, 2]
             w12 = 0.5 * torch.stack(
@@ -1386,6 +1392,9 @@ class SideTappedPhaseHead(nn.Module):
             wy = self.out_y.weight.float()
             assert self.out_y.bias is not None
             by = self.out_y.bias.float()
+            if self.zero_sum:  # luma Haar detail only; the chroma DC branch keeps its low-pass kernel
+                wy = wy - wy.mean((2, 3), keepdim=True)
+                by = by * 0.0
             w_y_rgb = torch.einsum("pb,bikj->pikj", h_inv, wy).unsqueeze(0).expand(3, 4, 32, 3, 3)
             b_y_rgb = (h_inv @ by).unsqueeze(0).expand(3, 4)
 
@@ -1395,9 +1404,12 @@ class SideTappedPhaseHead(nn.Module):
             w_cdc_rgb = torch.einsum("cj,jikx->cikx", b_mat, wdc).unsqueeze(1).expand(3, 4, 8, 3, 3)
             b_cdc_rgb = (b_mat @ bdc).unsqueeze(1).expand(3, 4)
 
-            wac = self.out_cac.weight.float().view(2, 3, 8, 3, 3)
+            wac = self.out_cac.weight.float()
+            if self.zero_sum:
+                wac = wac - wac.mean((2, 3), keepdim=True)
+            wac = wac.view(2, 3, 8, 3, 3)
             assert self.out_cac.bias is not None
-            bac = self.out_cac.bias.float().view(2, 3)
+            bac = self.out_cac.bias.float().view(2, 3) * (0.0 if self.zero_sum else 1.0)
             w_cac_rgb = torch.einsum("cj,pb,jbikx->cpikx", b_mat, h_inv, wac)
             b_cac_rgb = torch.einsum("cj,pb,jb->cp", b_mat, h_inv, bac)
 
@@ -1411,7 +1423,11 @@ class SideTappedPhaseHead(nn.Module):
         b_ln = self.gate_norm(b.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
         if not self.split_chroma:
             v = F.gelu(a) * torch.sigmoid(self.gate_dw(b_ln))
-            d = self.out_conv(v)
+            if self.zero_sum:
+                w9 = self.out_conv.weight * float(getattr(self.out_conv, "w_gain", 1.0))
+                d = F.conv2d(v, w9 - w9.mean((2, 3), keepdim=True), None, padding=1)
+            else:
+                d = self.out_conv(v)
             bsz, _, h, w = d.shape
             d = d.view(bsz, 3, 3, h, w)
             dh, dv, dd = d[:, :, 0], d[:, :, 1], d[:, :, 2]
@@ -1879,6 +1895,7 @@ class FlashRelay(nn.Module):
         arch_version: int | None = None,
         v2_ablate: Sequence[str] = (),
         qk_gain: bool = False,
+        head_zero_sum: bool = False,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2021,7 +2038,8 @@ class FlashRelay(nn.Module):
                         m.q_gain = nn.Parameter(torch.zeros(4))
         else:
             self.gain_counts = _apply_slow_gains(self, gain=_SLOW_GAIN, scale_weights=True)
-        self._init_args = (scale, use_check, tuple(v2_ablate), qk_gain)
+        self.phase_head.zero_sum = bool(head_zero_sum)
+        self._init_args = (scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum))
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
         self.rvsr_ctx: dict[str, Any] = {}  # RVSR: the stem's per-frame context
 
@@ -2185,9 +2203,9 @@ class FlashRelay(nn.Module):
                 self._adapt_to_legacy_v1(slow_gains_folded=sg_folded, wn_folded=wn_folded)
                 return
             # other version changes (to or from v3) rebuild the modules; traiNNer builds optimizers after loading
-            scale, use_check, v2_ablate, qk_gain = self._init_args
+            scale, use_check, v2_ablate, qk_gain, head_zero_sum = self._init_args
             dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain)
+            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum)
             self._arch_version_locked = False
             self.to(dev)
         if sg_folded:  # both folds are idempotent
@@ -2642,6 +2660,7 @@ def flashrelay(
     arch_version: int | None = None,
     v2_ablate: Sequence[str] = (),
     qk_gain: bool = False,
+    head_zero_sum: bool = False,
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
 
@@ -2650,11 +2669,20 @@ def flashrelay(
     only, which leaves a period-2/4 grid on GAN-trained textures). v4 has v3's state dict layout and
     a locked v4 model warm-starts from v3 weights.
 
+    `head_zero_sum` (experiment): zero-sum, bias-free Haar detail output kernels in the sub-pixel head, so
+    the mean of its non-negative gated features can't stamp a fixed 2x2 pattern (the GAN grid). Same
+    state dict layout; a checkpoint must be loaded with the flag it was trained with.
+
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.
     """
     return FlashRelay(
-        scale=scale, use_check=use_check, arch_version=arch_version, v2_ablate=v2_ablate, qk_gain=qk_gain
+        scale=scale,
+        use_check=use_check,
+        arch_version=arch_version,
+        v2_ablate=v2_ablate,
+        qk_gain=qk_gain,
+        head_zero_sum=head_zero_sum,
     )
 
 

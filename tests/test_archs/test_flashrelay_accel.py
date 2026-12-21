@@ -111,3 +111,20 @@ def test_flashrelay_v4_warm_starts_from_v3() -> None:
         assert cfg.arch_version == 4
         torch.testing.assert_close(cfg.eval()(x), y4, rtol=0, atol=0)
         torch.testing.assert_close(FlashRelay.from_state_dict(sd).eval()(x), y4, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("arch_version", [2, 3])
+def test_flashrelay_head_zero_sum_has_no_fixed_subpixel_pattern(arch_version: int) -> None:
+    """With head_zero_sum, a constant head input gives the same value on all four sub-pixels (no grid)."""
+    torch.manual_seed(0)
+    m = flashrelay(scale=2, arch_version=arch_version, head_zero_sum=True).eval()
+    with torch.no_grad():
+        for p in m.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+        head = m.phase_head
+        x = torch.ones(1, head.in_conv.in_channels, 12, 12)
+        out = head(x[:, :32], x[:, 32:48], x[:, 48:])[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
+        torch.testing.assert_close(out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5)
+        m.phase_head.zero_sum = False
+        out = head(x[:, :32], x[:, 32:48], x[:, 48:])[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
+        assert (out - out.mean(2, keepdim=True)).abs().max() > 1e-3

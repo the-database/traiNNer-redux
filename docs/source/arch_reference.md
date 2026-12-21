@@ -845,6 +845,7 @@ use_check: false
 arch_version: ~
 v2_ablate: []
 qk_gain: false
+head_zero_sum: false
 ```
 ### FlexNet
 #### flexnet
