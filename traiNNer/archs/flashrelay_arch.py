@@ -1302,11 +1302,11 @@ def _pu_detail_highpass(x: Tensor) -> Tensor:
     (3x3) mean of the part that differs between the 4 positions, so locally stationary features unpack
     to flat 2x2 blocks instead of a fixed lattice pattern. The 2x2 block mean is untouched."""
     b, c, h, w = x.shape
-    x5 = x.view(b, c // 4, 4, h, w)
+    x5 = x.reshape(b, c // 4, 4, h, w)
     dc = x5.mean(2, keepdim=True)
     det = (x5 - dc).reshape(b, c, h, w)
     det = det - F.avg_pool2d(det, 3, 1, 1, count_include_pad=False)
-    return (dc + det.view(b, c // 4, 4, h, w)).view(b, c, h, w)
+    return (dc + det.view(b, c // 4, 4, h, w)).reshape(b, c, h, w)
 
 
 class SideTappedPhaseHead(nn.Module):
