@@ -1842,7 +1842,7 @@ def detect_checkpoint_schema(state_dict: Mapping[str, Any]) -> tuple[int, bool, 
             raise ValueError("Corrupted _flashrelay_schema marker in checkpoint.")
         vals = [int(x) for x in raw.detach().cpu().reshape(-1).tolist()]
         ver, sg_f, wn_f = vals[0], bool(vals[1]), bool(vals[2])
-        if ver not in (1, 2, 3):
+        if ver not in (1, 2, 3, 4):
             raise ValueError(f"Unsupported FlashRelay checkpoint arch_version={ver}.")
         has_wn = any(k.endswith(".wn_gain") for k in state_dict)
         if wn_f == has_wn:
@@ -1885,8 +1885,8 @@ class FlashRelay(nn.Module):
             raise ValueError(f"FlashRelay currently supports scale=2, got {scale}.")
         self._arch_version_locked = arch_version is not None
         ver = 2 if arch_version is None else int(arch_version)
-        if ver not in (1, 2, 3):
-            raise ValueError(f"Unsupported FlashRelay arch_version={ver}; expected 1, 2, or 3.")
+        if ver not in (1, 2, 3, 4):
+            raise ValueError(f"Unsupported FlashRelay arch_version={ver}; expected 1, 2, 3, or 4.")
         self.scale = scale
         self.dim = 128
         self.unit = 4
@@ -1900,6 +1900,8 @@ class FlashRelay(nn.Module):
 
         is_v2 = self.arch_version >= 2
         is_v3 = self.arch_version >= 3
+        # v4 = v3 plus the exit tower on both PU2 origins (same parameters; v3 weights warm-start it)
+        self.dual_tower = self.arch_version >= 4
         self.tail_linear_blend = float(_V3_TAIL_LINEAR_BLEND) if is_v3 else 0.0
         self.rms_tail = is_v2  # RMS conditioning at the trunk/G5/tail sites of the top-level forward
         if is_v2:
@@ -2169,7 +2171,9 @@ class FlashRelay(nn.Module):
     def _match_checkpoint(self, state_dict: Mapping[str, Any], strict: bool = True) -> None:
         """Reconfigure this model to the checkpoint's version (unlocked models only) and fold state (always)."""
         ckpt_ver, sg_folded, wn_folded = detect_checkpoint_schema(state_dict)
-        if ckpt_ver != self.arch_version:
+        if ckpt_ver == 3 and self.arch_version == 4 and self._arch_version_locked:
+            pass  # warm start: v3 and v4 share the state dict layout; load_state_dict re-marks it as v4
+        elif ckpt_ver != self.arch_version:
             if self._arch_version_locked:
                 if strict:
                     raise ValueError(
@@ -2228,7 +2232,10 @@ class FlashRelay(nn.Module):
         )
         if strict or can_detect:
             self._match_checkpoint(state_dict, strict=strict)
-        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        out = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        if hasattr(self, "_flashrelay_schema"):
+            self._flashrelay_schema[0] = self.arch_version  # a v3 checkpoint loaded into v4 saves as v4
+        return out
 
     @torch.no_grad()
     def fold_for_export(self) -> FlashRelay:
@@ -2521,6 +2528,36 @@ class FlashRelay(nn.Module):
             ctx["g_f"] = g_state_f  # FP32 copy for the tail; RVSR passes the trunk output on unchanged
         return g_state
 
+    def _exit_tower(
+        self, ng: Tensor, k_32: Tensor, protect: bool, check: bool, lowp_dtype: torch.dtype, dtype: torch.dtype
+    ) -> Tensor:
+        """Exit refinement tower on one PixelUnshuffle-2 lattice: Haar of `k_32` mixed into `ng` -> 2 blocks."""
+        k00 = k_32[:, :, 0::2, 0::2]
+        k01 = k_32[:, :, 0::2, 1::2]
+        k10 = k_32[:, :, 1::2, 0::2]
+        k11 = k_32[:, :, 1::2, 1::2]
+        h_lr = 0.5 * torch.cat(
+            (k00 + k01 + k10 + k11, k00 - k01 + k10 - k11, k00 + k01 - k10 - k11, k00 - k01 - k10 + k11),
+            dim=1,
+        ).permute(0, 2, 3, 1)
+        nh = _ln_noaffine_fp32(h_lr)
+        pi_nh = nh[..., self.perm_idx] * self.perm_sgn
+        src_f = _SQRT_7_8 * ng + _SQRT_1_8 * pi_nh
+
+        if protect:
+            with torch.amp.autocast(device_type=k_32.device.type, enabled=False):
+                p1 = _run_selective_ckpt(self.priv_block, src_f) if check else self.priv_block(src_f)
+            p1_lowp = p1.to(lowp_dtype)
+            p_out = _run_selective_ckpt(self.priv_block_2, p1_lowp) if check else self.priv_block_2(p1_lowp)
+            return self.priv_proj(p_out - src_f.to(lowp_dtype))
+        src = src_f.to(dtype)
+        if check:
+            p1 = _run_selective_ckpt(self.priv_block, src)
+            p_out = _run_selective_ckpt(self.priv_block_2, p1)
+        else:
+            p_out = self.priv_block_2(self.priv_block(src))
+        return self.priv_proj(p_out - src)
+
     def _tail(self, g_state: Tensor, first: Tensor, ctx: dict[str, Any]) -> Tensor:
         """Dual-origin tail, 2-block exit refinement tower, and Haar detail head."""
         check = self._check()
@@ -2556,33 +2593,17 @@ class FlashRelay(nn.Module):
 
         ng = _ln_noaffine_fp32(g_state_f if g_state_f is not None else g_state)
         k_32 = torch.cat((t_act[:, :16], p_bar[:, :8], full[:, :8]), dim=1)
-        k00 = k_32[:, :, 0::2, 0::2]
-        k01 = k_32[:, :, 0::2, 1::2]
-        k10 = k_32[:, :, 1::2, 0::2]
-        k11 = k_32[:, :, 1::2, 1::2]
-        h_lr = 0.5 * torch.cat(
-            (k00 + k01 + k10 + k11, k00 - k01 + k10 - k11, k00 + k01 - k10 - k11, k00 - k01 - k10 + k11),
-            dim=1,
-        ).permute(0, 2, 3, 1)
-        nh = _ln_noaffine_fp32(h_lr)
-        pi_nh = nh[..., self.perm_idx] * self.perm_sgn
-        src_f = _SQRT_7_8 * ng + _SQRT_1_8 * pi_nh
-
-        if protect:
-            with torch.amp.autocast(device_type=x.device.type, enabled=False):
-                p1 = _run_selective_ckpt(self.priv_block, src_f) if check else self.priv_block(src_f)
-            p1_lowp = p1.to(lowp_dtype)
-            p_out = _run_selective_ckpt(self.priv_block_2, p1_lowp) if check else self.priv_block_2(p1_lowp)
-            dv_pu = self.priv_proj(p_out - src_f.to(lowp_dtype))
-        else:
-            src = src_f.to(g_state.dtype)
-            if check:
-                p1 = _run_selective_ckpt(self.priv_block, src)
-                p_out = _run_selective_ckpt(self.priv_block_2, p1)
-            else:
-                p_out = self.priv_block_2(self.priv_block(src))
-            dv_pu = self.priv_proj(p_out - src)
-        t_prime = t_act + 0.125 * F.pixel_shuffle(dv_pu.permute(0, 3, 1, 2), 2)
+        dv_pu = self._exit_tower(ng, k_32, protect, check, lowp_dtype, g_state.dtype)
+        d_0 = F.pixel_shuffle(dv_pu.permute(0, 3, 1, 2), 2)
+        if self.dual_tower:
+            # v4: the tower also runs on the origin-(1,1) lattice (side stream + shifted Haar), and the two are
+            # averaged like the main tail, so its detail is not tied to one PixelUnshuffle phase.
+            ns = _ln_noaffine_fp32(s_state)
+            k_32_11 = F.pad(k_32[:, :, 1:, 1:], (0, 1, 0, 1), mode="replicate")
+            dv_11 = self._exit_tower(ns, k_32_11, protect, check, lowp_dtype, g_state.dtype)
+            d_1 = _unpack_origin11_fill(dv_11.permute(0, 3, 1, 2), d_0)
+            d_0 = 0.5 * (d_0 + d_1)
+        t_prime = t_act + 0.125 * d_0
         out = self.tail_last(t_act) + self.phase_head(t_prime, full, p_bar)
 
         out = F.pixel_shuffle(out, self.scale)[:, :, : h * self.scale, : w * self.scale]
@@ -2623,6 +2644,11 @@ def flashrelay(
     qk_gain: bool = False,
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
+
+    `arch_version`: None builds v2 and follows the checkpoint's version on load; 1-4 fixes it. v4 is v3
+    with the exit refinement tower run on both PU2 origins and averaged (v3 runs it on origin (0,0)
+    only, which leaves a period-2/4 grid on GAN-trained textures). v4 has v3's state dict layout and
+    a locked v4 model warm-starts from v3 weights.
 
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.

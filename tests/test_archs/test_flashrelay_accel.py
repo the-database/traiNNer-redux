@@ -23,7 +23,7 @@ def _train_step(model: torch.nn.Module) -> None:
     assert grads and all(torch.isfinite(g).all() for g in grads)
 
 
-@pytest.mark.parametrize("arch_version", [1, 2, 3])
+@pytest.mark.parametrize("arch_version", [1, 2, 3, 4])
 def test_flashrelay_bf16_train_step(arch_version: int) -> None:
     torch.manual_seed(0)
     _train_step(flashrelay(scale=2, arch_version=arch_version))
@@ -86,3 +86,28 @@ def test_flashrelay_v3_loads_and_folds() -> None:
         torch.testing.assert_close(
             FlashRelay.from_state_dict(folded.state_dict()).eval()(x), y, rtol=0, atol=0
         )
+
+
+def test_flashrelay_v4_warm_starts_from_v3() -> None:
+    """A locked v4 model loads v3 weights, saves as v4, and its two-origin exit tower changes the output."""
+    from traiNNer.archs.flashrelay_arch import FlashRelay, flashrelay
+
+    torch.manual_seed(0)
+    v3 = flashrelay(scale=2, arch_version=3).eval()
+    with torch.no_grad():
+        for p in v3.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+    x = torch.rand(1, 3, 64, 64)
+    v4 = flashrelay(scale=2, arch_version=4)
+    v4.load_state_dict(v4.map_state_dict(v3.state_dict()))
+    assert v4.arch_version == 4 and v4.dual_tower
+    sd = v4.state_dict()
+    assert sd["_flashrelay_schema"].tolist() == [4, 0, 0]
+    with torch.no_grad():
+        y4 = v4.eval()(x)
+        assert not torch.allclose(y4, v3(x))
+        cfg = flashrelay(scale=2)
+        cfg.load_state_dict(cfg.map_state_dict(sd))
+        assert cfg.arch_version == 4
+        torch.testing.assert_close(cfg.eval()(x), y4, rtol=0, atol=0)
+        torch.testing.assert_close(FlashRelay.from_state_dict(sd).eval()(x), y4, rtol=0, atol=0)

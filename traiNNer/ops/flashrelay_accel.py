@@ -1096,6 +1096,58 @@ def trunk(model: Any, first: Tensor, ctx: dict[str, Any], check: bool, helpers: 
     return g_state
 
 
+def _exit_tower(
+    model: Any, ng: Tensor, k_32: Tensor, protect: bool, check: bool, lowp_dtype: torch.dtype, dtype: torch.dtype, helpers: Any
+) -> Tensor:
+    """`FlashRelay._exit_tower`: the 2-block exit refinement tower on one PixelUnshuffle-2 lattice."""
+    amp_bound = float(helpers._AMP_BOUND)
+    k00 = k_32[:, :, 0::2, 0::2]
+    k01 = k_32[:, :, 0::2, 1::2]
+    k10 = k_32[:, :, 1::2, 0::2]
+    k11 = k_32[:, :, 1::2, 1::2]
+    h_lr = 0.5 * torch.cat(
+        (k00 + k01 + k10 + k11, k00 - k01 + k10 - k11, k00 + k01 - k10 - k11, k00 - k01 - k10 + k11),
+        dim=1,
+    ).permute(0, 2, 3, 1)
+    nh = helpers._ln_noaffine_fp32(h_lr)
+    if nh.is_cuda and nh.dtype == torch.float32 and nh.shape[-1] == 128:
+        pi_nh = fops.signed_permute128(nh, model.perm_idx, _get_inv_perm(model.perm_idx), model.perm_sgn.float())
+    else:
+        pi_nh = nh[..., model.perm_idx] * model.perm_sgn
+    src_f = helpers._SQRT_7_8 * ng + helpers._SQRT_1_8 * pi_nh
+
+    if protect:
+        p1 = _fp32_bifocal_block(model.priv_block, src_f, check)
+        p1_lowp = p1.to(lowp_dtype)
+        if check:
+            p_out = _run_selective_ckpt(
+                partial(_fast_bifocal_block, model.priv_block_2, amp_bound=amp_bound, helpers=helpers), p1_lowp
+            )
+        else:
+            p_out = _fast_bifocal_block(model.priv_block_2, p1_lowp, amp_bound, helpers)
+        return model.priv_proj(p_out - src_f.to(lowp_dtype))
+    else:
+        src = src_f.to(dtype)
+        if check:
+            p1 = _run_selective_ckpt(
+                partial(_fast_bifocal_block, model.priv_block, amp_bound=amp_bound, helpers=helpers), src
+            )
+            p_out = _run_selective_ckpt(
+                partial(_fast_bifocal_block, model.priv_block_2, amp_bound=amp_bound, helpers=helpers), p1
+            )
+        else:
+            z1, f1 = _fast_bifocal_block_body(
+                model.priv_block, src, _fast_ln128(model.priv_block.norm1, src), amp_bound, helpers
+            )
+            w_p2, w_gain_p2 = _ln_weight_and_gain(model.priv_block_2.norm1)
+            p1, y2 = fops.res_ln128_gain(
+                z1, f1, w_p2, model.priv_block_2.norm1.bias, w_gain_p2, float(model.priv_block_2.norm1.eps)
+            )
+            z2, f2 = _fast_bifocal_block_body(model.priv_block_2, p1, y2, amp_bound, helpers)
+            p_out = z2 + f2
+        return model.priv_proj(p_out - src)
+
+
 def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check: bool, helpers: Any) -> Tensor:
     """`FlashRelay._tail`: the dual-origin tail, exit tower and Haar head."""
     x, h, w, full = ctx["x"], ctx["h"], ctx["w"], ctx["full"]
@@ -1131,52 +1183,14 @@ def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check:
 
     ng = helpers._ln_noaffine_fp32(g_state_f if g_state_f is not None else g_state)
     k_32 = torch.cat((t_act[:, :16], p_bar[:, :8], full[:, :8]), dim=1)
-    k00 = k_32[:, :, 0::2, 0::2]
-    k01 = k_32[:, :, 0::2, 1::2]
-    k10 = k_32[:, :, 1::2, 0::2]
-    k11 = k_32[:, :, 1::2, 1::2]
-    h_lr = 0.5 * torch.cat(
-        (k00 + k01 + k10 + k11, k00 - k01 + k10 - k11, k00 + k01 - k10 - k11, k00 - k01 - k10 + k11),
-        dim=1,
-    ).permute(0, 2, 3, 1)
-    nh = helpers._ln_noaffine_fp32(h_lr)
-    if nh.is_cuda and nh.dtype == torch.float32 and nh.shape[-1] == 128:
-        pi_nh = fops.signed_permute128(nh, model.perm_idx, _get_inv_perm(model.perm_idx), model.perm_sgn.float())
-    else:
-        pi_nh = nh[..., model.perm_idx] * model.perm_sgn
-    src_f = helpers._SQRT_7_8 * ng + helpers._SQRT_1_8 * pi_nh
-
-    if protect:
-        p1 = _fp32_bifocal_block(model.priv_block, src_f, check)
-        p1_lowp = p1.to(lowp_dtype)
-        if check:
-            p_out = _run_selective_ckpt(
-                partial(_fast_bifocal_block, model.priv_block_2, amp_bound=amp_bound, helpers=helpers), p1_lowp
-            )
-        else:
-            p_out = _fast_bifocal_block(model.priv_block_2, p1_lowp, amp_bound, helpers)
-        dv_pu = model.priv_proj(p_out - src_f.to(lowp_dtype))
-    else:
-        src = src_f.to(g_state.dtype)
-        if check:
-            p1 = _run_selective_ckpt(
-                partial(_fast_bifocal_block, model.priv_block, amp_bound=amp_bound, helpers=helpers), src
-            )
-            p_out = _run_selective_ckpt(
-                partial(_fast_bifocal_block, model.priv_block_2, amp_bound=amp_bound, helpers=helpers), p1
-            )
-        else:
-            z1, f1 = _fast_bifocal_block_body(
-                model.priv_block, src, _fast_ln128(model.priv_block.norm1, src), amp_bound, helpers
-            )
-            w_p2, w_gain_p2 = _ln_weight_and_gain(model.priv_block_2.norm1)
-            p1, y2 = fops.res_ln128_gain(
-                z1, f1, w_p2, model.priv_block_2.norm1.bias, w_gain_p2, float(model.priv_block_2.norm1.eps)
-            )
-            z2, f2 = _fast_bifocal_block_body(model.priv_block_2, p1, y2, amp_bound, helpers)
-            p_out = z2 + f2
-        dv_pu = model.priv_proj(p_out - src)
-    t_prime = t_act + 0.125 * F.pixel_shuffle(dv_pu.permute(0, 3, 1, 2), 2)
+    dv_pu = _exit_tower(model, ng, k_32, protect, check, lowp_dtype, g_state.dtype, helpers)
+    d_0 = F.pixel_shuffle(dv_pu.permute(0, 3, 1, 2), 2)
+    if getattr(model, "dual_tower", False):
+        ns = helpers._ln_noaffine_fp32(s_state)
+        k_32_11 = F.pad(k_32[:, :, 1:, 1:], (0, 1, 0, 1), mode="replicate")
+        dv_11 = _exit_tower(model, ns, k_32_11, protect, check, lowp_dtype, g_state.dtype, helpers)
+        d_0 = 0.5 * (d_0 + helpers._unpack_origin11_fill(dv_11.permute(0, 3, 1, 2), d_0))
+    t_prime = t_act + 0.125 * d_0
     out = model.tail_last(t_act) + model.phase_head(t_prime, full, p_bar)
 
     out = F.pixel_shuffle(out, model.scale)[:, :, : h * model.scale, : w * model.scale]
