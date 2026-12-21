@@ -1297,6 +1297,18 @@ def _zero_sum_subpixel_detail(w: Tensor, b: Tensor | None) -> tuple[Tensor, Tens
     return w_out, b_out
 
 
+def _pu_detail_highpass(x: Tensor) -> Tensor:
+    """For an NCHW tensor about to be pixel-shuffled by 2 (channel = c * 4 + position): remove the local
+    (3x3) mean of the part that differs between the 4 positions, so locally stationary features unpack
+    to flat 2x2 blocks instead of a fixed lattice pattern. The 2x2 block mean is untouched."""
+    b, c, h, w = x.shape
+    x5 = x.view(b, c // 4, 4, h, w)
+    dc = x5.mean(2, keepdim=True)
+    det = (x5 - dc).reshape(b, c, h, w)
+    det = det - F.avg_pool2d(det, 3, 1, 1, count_include_pad=False)
+    return (dc + det.view(b, c // 4, 4, h, w)).view(b, c, h, w)
+
+
 class SideTappedPhaseHead(nn.Module):
     """Sub-pixel detail head combining dual-origin side taps and exit-tower features.
 
@@ -1323,6 +1335,7 @@ class SideTappedPhaseHead(nn.Module):
         # experimental: zero-sum 3x3 kernels and no bias on the Haar detail outputs, so a locally constant
         # input (the mean of the non-negative gated features) cannot stamp a fixed sub-pixel pattern
         self.zero_sum = False
+        self.pu_zero_sum = False  # experimental: _pu_detail_highpass on the side taps
         self.side_tap = nn.Conv2d(dim, 64, 3, padding=1)
         self.in_conv = nn.Conv2d(tail_mid_ch + stem_ch + 16, 2 * hid, 3, padding=1)
         self.gate_norm = LayerNorm32(hid)
@@ -1357,10 +1370,12 @@ class SideTappedPhaseHead(nn.Module):
             self.out_conv = nn.Conv2d(hid, 9, 3, padding=1)
 
     def tap_origin0(self, x_bhwc: Tensor) -> Tensor:
-        return F.pixel_shuffle(self.side_tap(x_bhwc.permute(0, 3, 1, 2)), 2)
+        p = self.side_tap(x_bhwc.permute(0, 3, 1, 2))
+        return F.pixel_shuffle(_pu_detail_highpass(p) if self.pu_zero_sum else p, 2)
 
     def tap_origin11_fill(self, s_bhwc: Tensor, p0_lr: Tensor) -> Tensor:
-        return _unpack_origin11_fill(self.side_tap(s_bhwc.permute(0, 3, 1, 2)), p0_lr)
+        p = self.side_tap(s_bhwc.permute(0, 3, 1, 2))
+        return _unpack_origin11_fill(_pu_detail_highpass(p) if self.pu_zero_sum else p, p0_lr)
 
     def effective_gate_dw(self) -> tuple[Tensor, Tensor]:
         if not self.split_chroma:
@@ -1910,6 +1925,7 @@ class FlashRelay(nn.Module):
         qk_gain: bool = False,
         head_zero_sum: bool = False,
         tail_zero_sum: bool = False,
+        pu_zero_sum: bool = False,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2054,7 +2070,11 @@ class FlashRelay(nn.Module):
             self.gain_counts = _apply_slow_gains(self, gain=_SLOW_GAIN, scale_weights=True)
         self.phase_head.zero_sum = bool(head_zero_sum)
         self.tail_zero_sum = bool(tail_zero_sum)
-        self._init_args = (scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum))
+        self.pu_zero_sum = bool(pu_zero_sum)
+        self.phase_head.pu_zero_sum = self.pu_zero_sum
+        self._init_args = (
+            scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum), self.pu_zero_sum
+        )
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
         self.rvsr_ctx: dict[str, Any] = {}  # RVSR: the stem's per-frame context
 
@@ -2218,9 +2238,9 @@ class FlashRelay(nn.Module):
                 self._adapt_to_legacy_v1(slow_gains_folded=sg_folded, wn_folded=wn_folded)
                 return
             # other version changes (to or from v3) rebuild the modules; traiNNer builds optimizers after loading
-            scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum = self._init_args
+            scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum, pu_zero_sum = self._init_args
             dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum)
+            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum)
             self._arch_version_locked = False
             self.to(dev)
         if sg_folded:  # both folds are idempotent
@@ -2607,9 +2627,9 @@ class FlashRelay(nn.Module):
         g_in = _rms_cond_nhwc(g_state) if is_v2 else g_state
         body = self.conv_after(g_in.permute(0, 3, 1, 2)) + first
         body_in = _rms_cond_nchw(body) if is_v2 else body
-        up_0 = F.pixel_shuffle(self.tail_unpack(body_in), 2)
+        up_0 = F.pixel_shuffle(self.pu_hp(self.tail_unpack(body_in)), 2)
         s_in = _rms_cond_nhwc(s_state) if is_v2 else s_state
-        up_1 = _unpack_origin11_fill(self.side_unpack(s_in).permute(0, 3, 1, 2), up_0)
+        up_1 = _unpack_origin11_fill(self.pu_hp(self.side_unpack(s_in).permute(0, 3, 1, 2)), up_0)
         raw_0 = self.tail_mix(torch.cat((up_0, full), dim=1))
         raw_1 = self.tail_mix(torch.cat((up_1, full), dim=1))
         if self.tail_origin_bias is not None:
@@ -2627,14 +2647,14 @@ class FlashRelay(nn.Module):
         ng = _ln_noaffine_fp32(g_state_f if g_state_f is not None else g_state)
         k_32 = torch.cat((t_act[:, :16], p_bar[:, :8], full[:, :8]), dim=1)
         dv_pu = self._exit_tower(ng, k_32, protect, check, lowp_dtype, g_state.dtype)
-        d_0 = F.pixel_shuffle(dv_pu.permute(0, 3, 1, 2), 2)
+        d_0 = F.pixel_shuffle(self.pu_hp(dv_pu.permute(0, 3, 1, 2)), 2)
         if self.dual_tower:
             # v4: the tower also runs on the origin-(1,1) lattice (side stream + shifted Haar), and the two are
             # averaged like the main tail, so its detail is not tied to one PixelUnshuffle phase.
             ns = _ln_noaffine_fp32(s_state)
             k_32_11 = F.pad(k_32[:, :, 1:, 1:], (0, 1, 0, 1), mode="replicate")
             dv_11 = self._exit_tower(ns, k_32_11, protect, check, lowp_dtype, g_state.dtype)
-            d_1 = _unpack_origin11_fill(dv_11.permute(0, 3, 1, 2), d_0)
+            d_1 = _unpack_origin11_fill(self.pu_hp(dv_11.permute(0, 3, 1, 2)), d_0)
             d_0 = 0.5 * (d_0 + d_1)
         t_prime = t_act + 0.125 * d_0
         out = self.tail_out(t_act) + self.phase_head(t_prime, full, p_bar)
@@ -2643,6 +2663,9 @@ class FlashRelay(nn.Module):
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             base = F.interpolate(x.float(), scale_factor=self.scale, mode="bicubic", align_corners=False)
         return (out.float() + base.float()).to(x.dtype)
+
+    def pu_hp(self, x: Tensor) -> Tensor:
+        return _pu_detail_highpass(x) if self.pu_zero_sum else x
 
     def tail_out(self, t_act: Tensor) -> Tensor:
         if not self.tail_zero_sum:
@@ -2683,6 +2706,7 @@ def flashrelay(
     qk_gain: bool = False,
     head_zero_sum: bool = False,
     tail_zero_sum: bool = False,
+    pu_zero_sum: bool = False,
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
 
@@ -2698,6 +2722,10 @@ def flashrelay(
     `tail_zero_sum` (experiment): the same constraint on the main tail output conv (its per-sub-pixel
     detail; the 2x2 block mean stays free), the other path into the final pixel_shuffle.
 
+    `pu_zero_sum` (experiment): the same idea one lattice down, on every PU2-to-LR unpack in the tail
+    (main and side unpack, side taps, exit tower): the per-position part loses its local mean, so
+    stationary features can't stamp a fixed period-2 LR (period-4 output) pattern.
+
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.
     """
@@ -2709,6 +2737,7 @@ def flashrelay(
         qk_gain=qk_gain,
         head_zero_sum=head_zero_sum,
         tail_zero_sum=tail_zero_sum,
+        pu_zero_sum=pu_zero_sum,
     )
 
 

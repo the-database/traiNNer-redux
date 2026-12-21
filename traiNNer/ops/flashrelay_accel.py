@@ -1162,9 +1162,9 @@ def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check:
     g_in = _fast_rms_cond(g_state, 3, helpers) if is_v2 else g_state
     body = _fast_conv2d_nhwc(model.conv_after, g_in).permute(0, 3, 1, 2) + first
     body_in = _fast_rms_cond(body, 1, helpers) if is_v2 else body
-    up_0 = F.pixel_shuffle(model.tail_unpack(body_in), 2)
+    up_0 = F.pixel_shuffle(model.pu_hp(model.tail_unpack(body_in)), 2)
     s_in = _fast_rms_cond(s_state, 3, helpers) if is_v2 else s_state
-    up_1 = helpers._unpack_origin11_fill(model.side_unpack(s_in).permute(0, 3, 1, 2), up_0)
+    up_1 = helpers._unpack_origin11_fill(model.pu_hp(model.side_unpack(s_in).permute(0, 3, 1, 2)), up_0)
     raw_0 = model.tail_mix(torch.cat((up_0, full), dim=1))
     raw_1 = model.tail_mix(torch.cat((up_1, full), dim=1))
     ob = getattr(model, "tail_origin_bias", None)
@@ -1184,12 +1184,12 @@ def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check:
     ng = helpers._ln_noaffine_fp32(g_state_f if g_state_f is not None else g_state)
     k_32 = torch.cat((t_act[:, :16], p_bar[:, :8], full[:, :8]), dim=1)
     dv_pu = _exit_tower(model, ng, k_32, protect, check, lowp_dtype, g_state.dtype, helpers)
-    d_0 = F.pixel_shuffle(dv_pu.permute(0, 3, 1, 2), 2)
+    d_0 = F.pixel_shuffle(model.pu_hp(dv_pu.permute(0, 3, 1, 2)), 2)
     if getattr(model, "dual_tower", False):
         ns = helpers._ln_noaffine_fp32(s_state)
         k_32_11 = F.pad(k_32[:, :, 1:, 1:], (0, 1, 0, 1), mode="replicate")
         dv_11 = _exit_tower(model, ns, k_32_11, protect, check, lowp_dtype, g_state.dtype, helpers)
-        d_0 = 0.5 * (d_0 + helpers._unpack_origin11_fill(dv_11.permute(0, 3, 1, 2), d_0))
+        d_0 = 0.5 * (d_0 + helpers._unpack_origin11_fill(model.pu_hp(dv_11.permute(0, 3, 1, 2)), d_0))
     t_prime = t_act + 0.125 * d_0
     out = model.tail_out(t_act) + model.phase_head(t_prime, full, p_bar)
 

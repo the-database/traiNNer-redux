@@ -146,3 +146,21 @@ def test_flashrelay_tail_zero_sum_has_no_fixed_subpixel_pattern() -> None:
         m.tail_zero_sum = False
         out = m.tail_out(x)[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
         assert (out - out.mean(2, keepdim=True)).abs().max() > 1e-3
+
+
+def test_flashrelay_pu_zero_sum_highpass() -> None:
+    """The PU2 unpack high-pass turns a constant per-position pattern into flat 2x2 blocks and keeps the
+    block mean."""
+    import torch.nn.functional as F
+    from traiNNer.archs.flashrelay_arch import _pu_detail_highpass
+
+    torch.manual_seed(0)
+    x = torch.randn(1, 8, 1, 1).expand(1, 8, 9, 9).contiguous()
+    y = F.pixel_shuffle(_pu_detail_highpass(x), 2)[..., 6:-6, 6:-6].reshape(1, 2, 3, 2, 3, 2)
+    ref = F.pixel_shuffle(x, 2)[..., 6:-6, 6:-6].reshape(1, 2, 3, 2, 3, 2)
+    blk = y.mean((3, 5), keepdim=True)
+    torch.testing.assert_close(y, blk.expand_as(y), rtol=0, atol=1e-6)
+    torch.testing.assert_close(blk, ref.mean((3, 5), keepdim=True), rtol=0, atol=1e-6)
+    m = flashrelay(scale=2, arch_version=3, head_zero_sum=True, tail_zero_sum=True, pu_zero_sum=True).eval()
+    with torch.no_grad():
+        assert m(torch.rand(1, 3, 32, 32)).shape == (1, 3, 64, 64)
