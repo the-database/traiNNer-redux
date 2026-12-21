@@ -1191,7 +1191,7 @@ def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check:
         dv_11 = _exit_tower(model, ns, k_32_11, protect, check, lowp_dtype, g_state.dtype, helpers)
         d_0 = 0.5 * (d_0 + helpers._unpack_origin11_fill(dv_11.permute(0, 3, 1, 2), d_0))
     t_prime = t_act + 0.125 * d_0
-    out = model.tail_last(t_act) + model.phase_head(t_prime, full, p_bar)
+    out = model.tail_out(t_act) + model.phase_head(t_prime, full, p_bar)
 
     out = F.pixel_shuffle(out, model.scale)[:, :, : h * model.scale, : w * model.scale]
     with torch.amp.autocast(device_type=x.device.type, enabled=False):

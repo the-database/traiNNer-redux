@@ -128,3 +128,21 @@ def test_flashrelay_head_zero_sum_has_no_fixed_subpixel_pattern(arch_version: in
         m.phase_head.zero_sum = False
         out = head(x[:, :32], x[:, 32:48], x[:, 48:])[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
         assert (out - out.mean(2, keepdim=True)).abs().max() > 1e-3
+
+
+def test_flashrelay_tail_zero_sum_has_no_fixed_subpixel_pattern() -> None:
+    """With tail_zero_sum, a constant tail input gives the same value on all four sub-pixels; the block mean
+    still follows the input."""
+    torch.manual_seed(0)
+    m = flashrelay(scale=2, arch_version=3, tail_zero_sum=True).eval()
+    with torch.no_grad():
+        m.tail_last.weight.normal_(0, 0.05)
+        m.tail_last.bias.normal_(0, 0.05)
+        x = torch.ones(1, 32, 12, 12)
+        out = m.tail_out(x)[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
+        torch.testing.assert_close(out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5)
+        ref = m.tail_last(x)[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
+        torch.testing.assert_close(out.mean(2), ref.mean(2), rtol=0, atol=1e-5)
+        m.tail_zero_sum = False
+        out = m.tail_out(x)[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
+        assert (out - out.mean(2, keepdim=True)).abs().max() > 1e-3

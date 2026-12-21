@@ -1284,6 +1284,19 @@ class RegionalFlashATD(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _zero_sum_subpixel_detail(w: Tensor, b: Tensor | None) -> tuple[Tensor, Tensor | None]:
+    """Project a conv feeding a 2x2 pixel_shuffle (out channel = rgb * 4 + sub-pixel) so the part that
+    differs between the 4 sub-pixels has zero-sum 3x3 kernels and no bias: a locally constant input then
+    gives the same value at all 4 sub-pixels (no fixed sub-pixel pattern). The block mean is unconstrained."""
+    co, ci, kh, kw = w.shape
+    w5 = w.view(co // 4, 4, ci, kh, kw)
+    dc = w5.mean(1, keepdim=True)
+    det = w5 - dc
+    w_out = (dc + det - det.mean((3, 4), keepdim=True)).reshape(co, ci, kh, kw)
+    b_out = None if b is None else b.view(co // 4, 4).mean(1, keepdim=True).expand(co // 4, 4).reshape(co)
+    return w_out, b_out
+
+
 class SideTappedPhaseHead(nn.Module):
     """Sub-pixel detail head combining dual-origin side taps and exit-tower features.
 
@@ -1896,6 +1909,7 @@ class FlashRelay(nn.Module):
         v2_ablate: Sequence[str] = (),
         qk_gain: bool = False,
         head_zero_sum: bool = False,
+        tail_zero_sum: bool = False,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2039,7 +2053,8 @@ class FlashRelay(nn.Module):
         else:
             self.gain_counts = _apply_slow_gains(self, gain=_SLOW_GAIN, scale_weights=True)
         self.phase_head.zero_sum = bool(head_zero_sum)
-        self._init_args = (scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum))
+        self.tail_zero_sum = bool(tail_zero_sum)
+        self._init_args = (scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum))
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
         self.rvsr_ctx: dict[str, Any] = {}  # RVSR: the stem's per-frame context
 
@@ -2203,9 +2218,9 @@ class FlashRelay(nn.Module):
                 self._adapt_to_legacy_v1(slow_gains_folded=sg_folded, wn_folded=wn_folded)
                 return
             # other version changes (to or from v3) rebuild the modules; traiNNer builds optimizers after loading
-            scale, use_check, v2_ablate, qk_gain, head_zero_sum = self._init_args
+            scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum = self._init_args
             dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum)
+            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum)
             self._arch_version_locked = False
             self.to(dev)
         if sg_folded:  # both folds are idempotent
@@ -2622,12 +2637,18 @@ class FlashRelay(nn.Module):
             d_1 = _unpack_origin11_fill(dv_11.permute(0, 3, 1, 2), d_0)
             d_0 = 0.5 * (d_0 + d_1)
         t_prime = t_act + 0.125 * d_0
-        out = self.tail_last(t_act) + self.phase_head(t_prime, full, p_bar)
+        out = self.tail_out(t_act) + self.phase_head(t_prime, full, p_bar)
 
         out = F.pixel_shuffle(out, self.scale)[:, :, : h * self.scale, : w * self.scale]
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             base = F.interpolate(x.float(), scale_factor=self.scale, mode="bicubic", align_corners=False)
         return (out.float() + base.float()).to(x.dtype)
+
+    def tail_out(self, t_act: Tensor) -> Tensor:
+        if not self.tail_zero_sum:
+            return self.tail_last(t_act)
+        w, b = _zero_sum_subpixel_detail(self.tail_last.weight, self.tail_last.bias)
+        return F.conv2d(t_act, w, b, padding=1)
 
     # RVSR backbone interface: the recurrent memory is fused into the shallow trunk features.
     @property
@@ -2661,6 +2682,7 @@ def flashrelay(
     v2_ablate: Sequence[str] = (),
     qk_gain: bool = False,
     head_zero_sum: bool = False,
+    tail_zero_sum: bool = False,
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
 
@@ -2673,6 +2695,9 @@ def flashrelay(
     the mean of its non-negative gated features can't stamp a fixed 2x2 pattern (the GAN grid). Same
     state dict layout; a checkpoint must be loaded with the flag it was trained with.
 
+    `tail_zero_sum` (experiment): the same constraint on the main tail output conv (its per-sub-pixel
+    detail; the 2x2 block mean stays free), the other path into the final pixel_shuffle.
+
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.
     """
@@ -2683,6 +2708,7 @@ def flashrelay(
         v2_ablate=v2_ablate,
         qk_gain=qk_gain,
         head_zero_sum=head_zero_sum,
+        tail_zero_sum=tail_zero_sum,
     )
 
 
