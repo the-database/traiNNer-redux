@@ -421,17 +421,17 @@ def tail(
 
     body = model.conv_after((rms(g) if v2 else g).permute(0, 3, 1, 2)) + first
     body_in = _fast_rms_cond(body, 1, helpers) if v2 else body
-    up_0 = F.pixel_shuffle(model.tail_unpack(body_in), 2)
+    up_0 = F.pixel_shuffle(model.pu_hp(model.tail_unpack(body_in)), 2)
     t_0 = F.gelu(model.tail_mix(torch.cat((up_0, full), dim=1)))
     up_1 = helpers._unpack_origin11_fill(
-        _linear(model.side_unpack, rms(s) if v2 else s).permute(0, 3, 1, 2), up_0
+        model.pu_hp(_linear(model.side_unpack, rms(s) if v2 else s).permute(0, 3, 1, 2)), up_0
     )
     t_1 = F.gelu(model.tail_mix(torch.cat((up_1, full), dim=1)))
     t_act = 0.5 * (t_0 + t_1)
 
-    p_0 = F.pixel_shuffle(model.phase_head.side_tap(x_mid.permute(0, 3, 1, 2)), 2)
+    p_0 = F.pixel_shuffle(model.pu_hp(model.phase_head.side_tap(x_mid.permute(0, 3, 1, 2))), 2)
     p_1 = helpers._unpack_origin11_fill(
-        model.phase_head.side_tap(s_mid.permute(0, 3, 1, 2)), p_0
+        model.pu_hp(model.phase_head.side_tap(s_mid.permute(0, 3, 1, 2))), p_0
     )
     p_bar = 0.5 * (p_0 + p_1)
 
@@ -457,8 +457,8 @@ def tail(
         ).to(g.dtype)
         p_out = _blocks(model.exit_blocks, src, amp_bound, helpers)
         dv = _tlin(p_out - src, model.exit_proj.weight)
-        t_prime = t_act + 0.125 * F.pixel_shuffle(dv.permute(0, 3, 1, 2), 2)
-    out = model.tail_last(t_act) + model.phase_head(t_prime, full, p_bar)
+        t_prime = t_act + 0.125 * F.pixel_shuffle(model.pu_hp(dv.permute(0, 3, 1, 2)), 2)
+    out = model.tail_out(t_act) + model.phase_head(t_prime, full, p_bar)
     out = F.pixel_shuffle(out, 2)[:, :, : 2 * h, : 2 * w]
     with torch.autocast(device_type=x.device.type, enabled=False):
         base = F.interpolate(

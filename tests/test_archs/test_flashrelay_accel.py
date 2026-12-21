@@ -164,3 +164,21 @@ def test_flashrelay_pu_zero_sum_highpass() -> None:
     m = flashrelay(scale=2, arch_version=3, head_zero_sum=True, tail_zero_sum=True, pu_zero_sum=True).eval()
     with torch.no_grad():
         assert m(torch.rand(1, 3, 32, 32)).shape == (1, 3, 64, 64)
+
+
+def test_flashrelay_tiny_grid_fix_has_no_fixed_subpixel_pattern() -> None:
+    """FR tiny's grid_fix: a constant tail/head input gives the same value on all four sub-pixels."""
+    torch.manual_seed(0)
+    m = flashrelay_tiny(scale=2, grid_fix=True).eval()
+    with torch.no_grad():
+        for p in m.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+        x = torch.ones(1, m.tail_last.in_channels, 12, 12)
+        out = m.tail_out(x)[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
+        torch.testing.assert_close(out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5)
+        head = m.phase_head
+        xh = torch.ones(1, head.in_conv.in_channels, 12, 12)
+        c = m.tail_last.in_channels
+        out = head(xh[:, :c], xh[:, c : c + 16], xh[:, c + 16 :])[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
+        torch.testing.assert_close(out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5)
+        assert m(torch.rand(1, 3, 32, 32)).shape == (1, 3, 64, 64)

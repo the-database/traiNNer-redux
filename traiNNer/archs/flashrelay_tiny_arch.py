@@ -611,6 +611,31 @@ class Group(nn.Module):
         return x + _nhwc_conv(self.conv, _rms_cond_nhwc(x) if self.rms_cond else x)
 
 
+def _zero_sum_subpixel_detail(w: Tensor, b: Tensor | None) -> tuple[Tensor, Tensor | None]:
+    """Project a conv feeding a 2x2 pixel_shuffle (out channel = c * 4 + position) so the part that
+    differs between the 4 positions has zero-sum kernels and no bias: a locally constant input gives
+    the same value at all 4 positions. The block mean is unconstrained."""
+    co, ci, kh, kw = w.shape
+    w5 = w.view(co // 4, 4, ci, kh, kw)
+    dc = w5.mean(1, keepdim=True)
+    det = w5 - dc
+    w_out = (dc + det - det.mean((3, 4), keepdim=True)).reshape(co, ci, kh, kw)
+    b_out = None if b is None else b.view(co // 4, 4).mean(1, keepdim=True).expand(co // 4, 4).reshape(co)
+    return w_out, b_out
+
+
+def _pu_detail_highpass(x: Tensor) -> Tensor:
+    """For an NCHW tensor about to be pixel-shuffled by 2 (channel = c * 4 + position): remove the local
+    (3x3) mean of the part that differs between the 4 positions, so locally stationary features unpack
+    to flat 2x2 blocks instead of a fixed lattice pattern. The 2x2 block mean is untouched."""
+    b, c, h, w = x.shape
+    x5 = x.reshape(b, c // 4, 4, h, w)
+    dc = x5.mean(2, keepdim=True)
+    det = (x5 - dc).reshape(b, c, h, w)
+    det = det - F.avg_pool2d(det, 3, 1, 1, count_include_pad=False)
+    return (dc + det.view(b, c // 4, 4, h, w)).reshape(b, c, h, w)
+
+
 class PhaseHead(nn.Module):
     """Zero-DC Haar detail head over the tail, the stem and dual-origin side taps."""
 
@@ -622,13 +647,19 @@ class PhaseHead(nn.Module):
         self.gate_dw = nn.Conv2d(hid, hid, 3, padding=1, groups=hid)
         self.out_conv = nn.Conv2d(hid, 9, 3, padding=1)
         self.hid = hid
+        self.zero_sum = False  # grid fix: zero-sum, bias-free Haar detail kernels
 
     def forward(self, t_act: Tensor, stem: Tensor, p_lr: Tensor) -> Tensor:
         a, g = self.in_conv(torch.cat((t_act, stem, p_lr), dim=1)).split(
             (self.hid, self.hid), dim=1
         )
         g = self.gate_dw(self.gate_norm(g.permute(0, 2, 3, 1)).permute(0, 3, 1, 2))
-        d = self.out_conv(F.gelu(a) * torch.sigmoid(g))
+        v = F.gelu(a) * torch.sigmoid(g)
+        if self.zero_sum:
+            w9 = self.out_conv.weight
+            d = F.conv2d(v, w9 - w9.mean((2, 3), keepdim=True), None, padding=1)
+        else:
+            d = self.out_conv(v)
         b, _, h, w = d.shape
         dh, dv, dd = d.view(b, 3, 3, h, w).unbind(2)
         p = (dh + dv + dd, -dh + dv - dd, dh - dv - dd, -dh - dv + dd)
@@ -651,6 +682,7 @@ class FlashRelayTiny(nn.Module):
         qk_gain: bool = False,
         rvsr_fuse_all: bool = False,
         rvsr_early: int = 0,
+        grid_fix: bool = False,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -787,6 +819,8 @@ class FlashRelayTiny(nn.Module):
         # path downstream sees it, not only the trunk. Small random init: near the SISR model at
         # the start, but not the zero init that left `rvsr_fuse_all`'s convs barely trained.
         self.rvsr_early = rvsr_early
+        self.grid_fix = bool(grid_fix)
+        self.phase_head.zero_sum = self.grid_fix
         if rvsr_early:
             self.rvsr_early_in = nn.Conv2d(rvsr_early, 19, 3, padding=1)
             with torch.no_grad():
@@ -1196,16 +1230,16 @@ class FlashRelayTiny(nn.Module):
         g_in = _rms_cond_nhwc(g) if v2 else g
         body = self.conv_after(g_in.permute(0, 3, 1, 2)) + first
         body_in = _rms_cond_nchw(body) if v2 else body
-        up_0 = F.pixel_shuffle(self.tail_unpack(body_in), 2)
+        up_0 = F.pixel_shuffle(self.pu_hp(self.tail_unpack(body_in)), 2)
         t_0 = F.gelu(self.tail_mix(torch.cat((up_0, full), dim=1)))
         s_in = _rms_cond_nhwc(s) if v2 else s
-        up_1 = _unpack_origin11_fill(self.side_unpack(s_in).permute(0, 3, 1, 2), up_0)
+        up_1 = _unpack_origin11_fill(self.pu_hp(self.side_unpack(s_in).permute(0, 3, 1, 2)), up_0)
         t_1 = F.gelu(self.tail_mix(torch.cat((up_1, full), dim=1)))
         t_act = 0.5 * (t_0 + t_1)
 
-        p_0 = F.pixel_shuffle(self.phase_head.side_tap(x_mid.permute(0, 3, 1, 2)), 2)
+        p_0 = F.pixel_shuffle(self.pu_hp(self.phase_head.side_tap(x_mid.permute(0, 3, 1, 2))), 2)
         p_1 = _unpack_origin11_fill(
-            self.phase_head.side_tap(s_mid.permute(0, 3, 1, 2)), p_0
+            self.pu_hp(self.phase_head.side_tap(s_mid.permute(0, 3, 1, 2))), p_0
         )
         p_bar = 0.5 * (p_0 + p_1)
 
@@ -1233,15 +1267,24 @@ class FlashRelayTiny(nn.Module):
             for blk in self.exit_blocks:
                 p_out = blk(p_out)
             t_prime = t_act + 0.125 * F.pixel_shuffle(
-                self.exit_proj(p_out - src).permute(0, 3, 1, 2), 2
+                self.pu_hp(self.exit_proj(p_out - src).permute(0, 3, 1, 2)), 2
             )
-        out = self.tail_last(t_act) + self.phase_head(t_prime, full, p_bar)
+        out = self.tail_out(t_act) + self.phase_head(t_prime, full, p_bar)
         out = F.pixel_shuffle(out, 2)[:, :, : 2 * h, : 2 * w]
         with torch.autocast(device_type=x.device.type, enabled=False):
             base = F.interpolate(
                 x.float(), scale_factor=2, mode="bicubic", align_corners=False
             )
         return (out.float() + base).to(x.dtype)
+
+    def pu_hp(self, x: Tensor) -> Tensor:
+        return _pu_detail_highpass(x) if self.grid_fix else x
+
+    def tail_out(self, t_act: Tensor) -> Tensor:
+        if not self.grid_fix:
+            return self.tail_last(t_act)
+        w, b = _zero_sum_subpixel_detail(self.tail_last.weight, self.tail_last.bias)
+        return F.conv2d(t_act, w, b, padding=1)
 
     # RVSR backbone interface: the recurrent memory is fused into the shallow trunk features.
     @property
@@ -1352,13 +1395,16 @@ def flashrelay_tiny(
     qk_gain: bool = False,
     rvsr_fuse_all: bool = False,
     rvsr_early: int = 0,
+    grid_fix: bool = False,
 ) -> FlashRelayTiny:
     """`arch_version`: None builds v2 and switches to v1 when a v1 checkpoint is loaded; 1 or 2 fixes it.
     `v2_ablate`: v2 parts reverted to their v1 form; None is FR tiny's default ("v2 lite": spectral,
     ln, wn), [] is full upstream v2. `rvsr_fuse_all` (experimental, as an RVSR backbone only): the
     recurrent memory also reaches the full-resolution stem and the side stream. `rvsr_early`
     (experimental, as an RVSR backbone only; the wrapper's hidden channels): the memory is added to
-    the stem's input features, so every path sees it."""
+    the stem's input features, so every path sees it. `grid_fix` (experimental): every 2x2 unpack in the
+    tail (sub-pixel output head and tail conv, and the PU2-to-LR unpacks) can't turn locally stationary
+    features into a fixed lattice pattern, which GAN training otherwise grows into a texture grid."""
     return FlashRelayTiny(
         scale,
         dim,
@@ -1373,4 +1419,5 @@ def flashrelay_tiny(
         qk_gain,
         rvsr_fuse_all,
         rvsr_early,
+        grid_fix,
     )
