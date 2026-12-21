@@ -50,6 +50,7 @@ from traiNNer.utils.logger import clickable_file_path
 from traiNNer.utils.misc import (
     free_space_gb_str,
     loss_type_to_label,
+    prune_resume_points,
     set_random_seed,
 )
 from traiNNer.utils.options import (
@@ -425,6 +426,7 @@ def train_pipeline(root_path: str) -> None:
 
     assert opt.train is not None
     assert opt.logger is not None
+    keep_resume_freq = opt.logger.keep_resume_freq
     assert opt.manual_seed is not None
     assert opt.rank is not None
     assert opt.path.experiments_root is not None
@@ -638,6 +640,15 @@ def train_pipeline(root_path: str) -> None:
         if opt.dist and any_rank(False):
             raise RuntimeError(
                 f"A checkpoint write failed on another rank at update {step}."
+            )
+        if not state_only and step != -1 and keep_resume_freq is not None:
+            assert opt.path.training_states is not None
+            assert opt.path.resume_models is not None
+            prune_resume_points(
+                opt.path.training_states,
+                opt.path.resume_models,
+                step,
+                keep_resume_freq,
             )
 
     def validate(step: int, what: str = "validation") -> None:

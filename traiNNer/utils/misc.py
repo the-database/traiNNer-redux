@@ -259,6 +259,44 @@ def free_space_gb_str() -> str:
     return f"{shutil.disk_usage(__file__).free / (1 << 30):,.2f} GB"
 
 
+_RESUME_WEIGHTS = re.compile(r"^(?P<label>.+)_(?P<iter>\d+)\.(?:safetensors|pth)$")
+_RESUME_STATE = re.compile(r"^(?P<iter>\d+)\.state$")
+
+
+@master_only
+def prune_resume_points(
+    training_states: str, resume_models: str, current_iter: int, keep_freq: int
+) -> list[str]:
+    """Delete resume points older than ``current_iter`` unless their update is a
+    multiple of ``keep_freq`` (0 keeps none of them).
+
+    A resume point is ``training_states/<iter>.state`` plus the
+    ``resume_models/<label>_<iter>`` weights. The newest one, ``current_iter``,
+    is never deleted, and neither are the weights in ``models/`` or the
+    ``*_latest`` files. Returns the deleted paths.
+    """
+
+    def prunable(it: int) -> bool:
+        return it < current_iter and (keep_freq == 0 or it % keep_freq != 0)
+
+    deleted = []
+    for folder, pattern in (
+        (training_states, _RESUME_STATE),
+        (resume_models, _RESUME_WEIGHTS),
+    ):
+        if not osp.isdir(folder):
+            continue
+        for entry in os.scandir(folder):
+            m = pattern.match(entry.name)
+            if m and entry.is_file() and prunable(int(m["iter"])):
+                try:
+                    os.remove(entry.path)
+                    deleted.append(entry.path)
+                except OSError as e:
+                    print(f"Couldn't delete old resume file {entry.path}: {e}")
+    return deleted
+
+
 # https://github.com/jpvanhal/inflection/blob/88eefaacf7d0caaa701af7c8ab2d0ab3f17086f1/inflection/__init__.py#L400
 def underscore(word: str) -> str:
     """

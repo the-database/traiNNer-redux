@@ -669,7 +669,21 @@ class LogOptions(StrictStruct):
         Literal["safetensors", "pth"],
         Meta(description="Format to save model checkpoints."),
     ] = "safetensors"
+    keep_resume_freq: Annotated[
+        int | None,
+        Meta(
+            description="Delete old resume points to save disk space. After each save, the training states and resume weights (`resume_models/`) of earlier updates are deleted unless their update is a multiple of this. The newest resume point and every EMA or generator weight in `models/` are always kept. 0 keeps only the newest resume point. Must be a multiple of `save_checkpoint_freq`. Leave empty to keep every resume point."
+        ),
+    ] = None
     wandb: WandbOptions | None = None
+
+    def __post_init__(self) -> None:
+        k = self.keep_resume_freq
+        if k is not None and (k < 0 or (k > 0 and k % self.save_checkpoint_freq != 0)):
+            raise ValueError(
+                f"keep_resume_freq ({k}) must be 0 or a multiple of "
+                f"save_checkpoint_freq ({self.save_checkpoint_freq})."
+            )
 
 
 class ReduxOptions(StrictStruct):

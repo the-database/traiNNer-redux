@@ -746,4 +746,9 @@
   Format to save model checkpoints.
 
   Options: safetensors, pth
+### keep_resume_freq
+
+  Delete old resume points to save disk space. After each save, the training states and resume weights (`resume_models/`) of earlier updates are deleted unless their update is a multiple of this. The newest resume point and every EMA or generator weight in `models/` are always kept. 0 keeps only the newest resume point. Must be a multiple of `save_checkpoint_freq`. Leave empty to keep every resume point.
+
+  Type: int
 
