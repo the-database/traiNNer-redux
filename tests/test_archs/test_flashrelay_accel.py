@@ -1,5 +1,7 @@
 """FlashRelay's CUDA bf16 training path (the accel ops), for full FlashRelay and FlashRelay tiny."""
 
+from typing import Any
+
 import pytest
 import torch
 from traiNNer.archs.flashrelay_arch import flashrelay
@@ -308,6 +310,98 @@ def test_flashrelay_chan_gate_init_is_for_training_from_scratch() -> None:
     m.load_state_dict(m.state_dict(), strict=True)
     with pytest.raises(ValueError, match="from scratch"):
         m.load_state_dict(flashrelay(scale=2, arch_version=3).state_dict())
+
+
+_SWAP = [[0, 1, 2, 3], [0, 1, 2], [2, 3, 4, 5], [0, 1, 2], [3, 4, 5, 6]]
+
+
+def _swapped(**kw: Any) -> Any:
+    return flashrelay(
+        scale=2,
+        arch_version=3,
+        chan_blocks=2,
+        chan_gate_init=1.0,
+        trunk_keep=_SWAP,
+        **kw,
+    )
+
+
+def test_flashrelay_trunk_keep_swaps_blocks_for_channel_blocks() -> None:
+    full = flashrelay(scale=2, arch_version=3)
+    every = flashrelay(
+        scale=2, arch_version=3, trunk_keep=[range(len(g.blocks)) for g in full.groups]
+    )
+    every.load_state_dict(full.state_dict(), strict=True)
+    m = _swapped()
+    assert [len(g.blocks) for g in m.groups] == [4, 3, 4, 3, 4]
+    assert [list(g.chan) for g in m.groups] == [
+        ["1", "3"],
+        ["0", "2"],
+        ["1", "3"],
+        ["0", "2"],
+        ["1", "3"],
+    ]
+    assert [g.iet_roles for g in m.groups] == [
+        {},
+        {},
+        {0: "seed", 1: "reuse", 3: "explore"},
+        {},
+        {1: "seed", 3: "explore"},
+    ]
+    assert m.groups[1].blocks[2].smooth_q_gate is not None
+    for new, old in enumerate(_SWAP[4]):
+        a, b = m.groups[4].blocks[new], full.groups[4].blocks[old]
+        assert (a.n_near, a.near_shift, a.far_shift) == (
+            b.n_near,
+            b.near_shift,
+            b.far_shift,
+        )
+    m.load_state_dict(_swapped().state_dict(), strict=True)
+    for bad in (
+        [[0, 1, 2]],
+        [[0, 1], *_SWAP[1:]],
+        [*_SWAP[:2], [3, 4, 5], *_SWAP[3:]],
+        [[0, 2, 1], *_SWAP[1:]],
+    ):
+        with pytest.raises(ValueError, match="trunk_keep"):
+            flashrelay(scale=2, arch_version=3, trunk_keep=bad)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_flashrelay_trunk_keep_accel_matches_the_reference() -> None:
+    from traiNNer.ops import flashrelay_accel as accel
+
+    if not accel.ensure_loaded(allow_jit=False):
+        pytest.skip("FlashRelay CUDA kernels not built")
+    torch.manual_seed(0)
+    m = _swapped(grid_fix=15, grid_fix_pu=7).cuda().train()
+    with torch.no_grad():  # the initial network outputs plain bicubic
+        for p in m.parameters():
+            p.add_(torch.randn_like(p) * 0.01)
+    x = torch.rand(2, 3, 128, 128, device="cuda")
+    res = []
+    for ready, amp in ((False, False), (False, True), (True, True)):
+        m._cuda_accel_ready = ready  # noqa: SLF001
+        m.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+            y = m(x)
+        (y.float() - 0.5).square().mean().backward()
+        res.append(
+            (
+                y.detach().float(),
+                torch.cat(
+                    [
+                        p.grad.float().flatten()
+                        for p in m.parameters()
+                        if p.grad is not None
+                    ]
+                ),
+            )
+        )
+    (y0, g0), (y1, g1), (y2, g2) = res
+    assert g0.numel() == g1.numel() == g2.numel()
+    assert (y2 - y0).norm() <= 1.5 * (y1 - y0).norm() + 1e-3 * y0.norm()
+    assert (g2 - g0).norm() <= 1.5 * (g1 - g0).norm() + 1e-2 * g0.norm()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

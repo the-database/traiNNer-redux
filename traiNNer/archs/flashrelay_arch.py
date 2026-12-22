@@ -1059,6 +1059,34 @@ def _run_iet_block_ckpt(
     return out, out_seed_state, tile_ids
 
 
+def _trunk_layout(
+    keep: Sequence[Sequence[int]],
+) -> tuple[
+    tuple[tuple[tuple[int, int, bool], ...], ...], dict[int, dict[int, str]], dict[tuple[int, int], int]
+]:
+    """Trunk block specs, Flash-IET roles and smooth-Q heads of the kept blocks, renumbered; empty = all."""
+    if not keep:
+        return _TRUNK_SPECS, _TRUNK_IET_ROLES, _V3_SMOOTH_Q_SPECS
+    if len(keep) != len(_TRUNK_SPECS):
+        raise ValueError(f"FlashRelay: trunk_keep needs {len(_TRUNK_SPECS)} groups, got {len(keep)}")
+    specs: list[tuple[tuple[int, int, bool], ...]] = []
+    roles: dict[int, dict[int, str]] = {}
+    smooth_q: dict[tuple[int, int], int] = {}
+    for gi, (group, full) in enumerate(zip(keep, _TRUNK_SPECS, strict=True)):
+        ids = [int(i) for i in group]
+        if not ids or ids != sorted(set(ids)) or ids[0] < 0 or ids[-1] >= len(full):
+            raise ValueError(f"FlashRelay: trunk_keep[{gi}] must be increasing indices in 0-{len(full) - 1}, got {ids}")
+        if gi in _TRUNK_MID_CONV and len(ids) < 3:
+            raise ValueError(f"FlashRelay: trunk_keep[{gi}] needs at least 3 blocks (the group's middle conv)")
+        got = {new: _TRUNK_IET_ROLES.get(gi, {})[old] for new, old in enumerate(ids) if old in _TRUNK_IET_ROLES.get(gi, {})}
+        if got and next(iter(got.values())) != "seed":
+            raise ValueError(f"FlashRelay: trunk_keep[{gi}] keeps tile-routed blocks without their seed block")
+        specs.append(tuple(full[i] for i in ids))
+        roles[gi] = got
+        smooth_q.update({(gi, new): _V3_SMOOTH_Q_SPECS[gi, old] for new, old in enumerate(ids) if (gi, old) in _V3_SMOOTH_Q_SPECS})
+    return tuple(specs), roles, smooth_q
+
+
 # ---------------------------------------------------------------------------
 # 5. Residual Trunk Groups and Dual-Origin Crossing
 # ---------------------------------------------------------------------------
@@ -2090,6 +2118,7 @@ class FlashRelay(nn.Module):
         chan_attn: bool = False,
         chan_blocks: int = 0,
         chan_gate_init: float = 0.0,
+        trunk_keep: Sequence[Sequence[int]] = (),
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2126,7 +2155,8 @@ class FlashRelay(nn.Module):
         self.stem_full = nn.Conv2d(3, 16, 3, padding=1)
         self.stem_pack = nn.Conv2d((3 + 16) * 4, 128, 3, padding=1)
 
-        # 33-block trunk (G0-G4)
+        # 33-block trunk (G0-G4), or the blocks of it that `trunk_keep` lists
+        trunk_specs, trunk_roles, smooth_q = _trunk_layout(trunk_keep)
         self.groups = nn.ModuleList(
             [
                 FlashRelayGroup(
@@ -2134,16 +2164,16 @@ class FlashRelay(nn.Module):
                     dim=128,
                     ffn_dim=128,
                     mid_conv=(gi in _TRUNK_MID_CONV),
-                    iet_roles=_TRUNK_IET_ROLES.get(gi),
+                    iet_roles=trunk_roles.get(gi),
                     qk_norm=is_v2,
                     bounded_wn=is_v2,
                     pos_bound=is_v3,
                     rms_cond=is_v2,
                     smooth_q_blocks=(
-                        {bi: fh for (g_i, bi), fh in _V3_SMOOTH_Q_SPECS.items() if g_i == gi} if is_v3 else None
+                        {bi: fh for (g_i, bi), fh in smooth_q.items() if g_i == gi} if is_v3 else None
                     ),
                 )
-                for gi, specs in enumerate(_TRUNK_SPECS)
+                for gi, specs in enumerate(trunk_specs)
             ]
         )
 
@@ -2257,7 +2287,7 @@ class FlashRelay(nn.Module):
         self._init_args = (
             scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum), self.pu_zero_sum,
             self.grid_fix, int(grid_fix_pu), self.grid_fix_tent, self.grid_fix_out, bool(chan_attn),
-            int(chan_blocks), float(chan_gate_init),
+            int(chan_blocks), float(chan_gate_init), tuple(tuple(int(i) for i in g) for g in trunk_keep),
         )
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
         self.register_load_state_dict_pre_hook(_chan_attn_load_pre_hook)
@@ -2425,10 +2455,10 @@ class FlashRelay(nn.Module):
             # other version changes (to or from v3) rebuild the modules; traiNNer builds optimizers after loading
             (
                 scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum, pu_zero_sum, grid_fix, grid_fix_pu,
-                grid_fix_tent, grid_fix_out, chan_attn, chan_blocks, chan_gate_init,
+                grid_fix_tent, grid_fix_out, chan_attn, chan_blocks, chan_gate_init, trunk_keep,
             ) = self._init_args
             dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn, chan_blocks=chan_blocks, chan_gate_init=chan_gate_init)
+            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn, chan_blocks=chan_blocks, chan_gate_init=chan_gate_init, trunk_keep=trunk_keep)
             self._arch_version_locked = False
             self.to(dev)
         if sg_folded:  # both folds are idempotent
@@ -2922,6 +2952,7 @@ def flashrelay(
     chan_attn: bool = False,
     chan_blocks: int = 0,
     chan_gate_init: float = 0.0,
+    trunk_keep: Sequence[Sequence[int]] = (),
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
 
@@ -2960,6 +2991,10 @@ def flashrelay(
     of the five trunk groups, between the window blocks. Same loading and tiling notes as `chan_attn`. `chan_gate_init`: the blocks'
     starting residual gain, 0 to fine-tune a checkpoint without them, 1 to train from scratch.
 
+    `trunk_keep` (experiment): per trunk group, the indices of the standard blocks to build (empty = all 33), to
+    pay for channel blocks with window blocks. Kept blocks are renumbered, so checkpoints only load into the same
+    layout. `chan_blocks` are then spread over the kept blocks.
+
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.
     """
@@ -2979,6 +3014,7 @@ def flashrelay(
         chan_attn=chan_attn,
         chan_blocks=chan_blocks,
         chan_gate_init=chan_gate_init,
+        trunk_keep=trunk_keep,
     )
 
 
