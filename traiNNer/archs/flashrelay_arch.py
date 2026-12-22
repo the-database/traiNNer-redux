@@ -1298,8 +1298,10 @@ def _zero_sum_subpixel_detail(w: Tensor, b: Tensor | None) -> tuple[Tensor, Tens
 
 
 def _local_mean_removed(x: Tensor, k: int) -> Tensor:
-    """x minus its k x k local mean (borders: mean over the pixels inside the image)."""
-    return x - F.avg_pool2d(x, k, 1, k // 2, count_include_pad=False)
+    """x minus its k x k local mean (borders: mean over the pixels inside the image). Separable, so the
+    cost grows with k, not k^2."""
+    m = F.avg_pool2d(x, (1, k), 1, (0, k // 2), count_include_pad=False)
+    return x - F.avg_pool2d(m, (k, 1), 1, (k // 2, 0), count_include_pad=False)
 
 
 def _pu_detail_highpass(x: Tensor, k: int = 3) -> Tensor:
