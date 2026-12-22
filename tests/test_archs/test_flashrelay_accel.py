@@ -278,3 +278,26 @@ def test_flashrelay_chan_attn_loads_v3_weights_unchanged_and_sees_the_whole_imag
         far = t.clone()
         far[:, 7, 7] += 5 * torch.randn(128)
         assert (ca(far)[:, 0, 0] - ca(t)[:, 0, 0]).abs().max() > 1e-4
+
+
+def test_flashrelay_chan_blocks_load_v3_weights_unchanged_and_train() -> None:
+    torch.manual_seed(0)
+    base = flashrelay(scale=2, arch_version=3).eval()
+    with torch.no_grad():
+        for p in base.parameters():
+            p.add_(torch.randn_like(p) * 0.01)
+    m = flashrelay(scale=2, arch_version=3, chan_blocks=2).eval()
+    assert [list(g.chan) for g in m.groups] == [
+        [str(len(g.blocks) // 2 - 1), str(len(g.blocks) - 1)] for g in m.groups
+    ]
+    m.load_state_dict(base.state_dict(), strict=True)
+    x = torch.rand(1, 3, 64, 64)
+    with torch.no_grad():
+        torch.testing.assert_close(m(x), base(x), rtol=0, atol=0)
+    cb = m.groups[0].chan["2"]
+    with torch.no_grad():
+        for g in (cb.gate1, cb.gate2):
+            g.fill_(0.05)
+    m(x).square().mean().backward()
+    for n, p in cb.named_parameters():
+        assert p.grad is not None and p.grad.abs().sum() > 0, n

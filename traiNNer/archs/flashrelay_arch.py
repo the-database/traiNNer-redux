@@ -305,8 +305,9 @@ def _q_gain_load_pre_hook(module: nn.Module, state_dict: dict[str, Any], prefix:
 def _chan_attn_load_pre_hook(module: nn.Module, state_dict: dict[str, Any], prefix: str, *_args: Any) -> None:
     """A checkpoint without channel attention loads into a model with it at its zero-output init (the same
     function). The reverse fails the strict load on the extra keys."""
-    own = {n: p for n, p in module.named_parameters() if n.startswith("chan_attn.")}
-    if own and not any(k.startswith(prefix + "chan_attn.") for k in state_dict):
+    new = re.compile(r"chan_attn\.|groups\.\d+\.chan\.")
+    own = {n: p for n, p in module.named_parameters() if new.match(n)}
+    if own and not any(k.startswith(prefix) and new.match(k[len(prefix):]) for k in state_dict):
         for n, p in own.items():
             state_dict[prefix + n] = p.detach().clone()
 
@@ -1086,6 +1087,76 @@ class ImageChannelAttention(nn.Module):
         return x + self.proj(y).to(x.dtype)
 
 
+class _GramF32(torch.autograd.Function):
+    """q @ k for half-precision q, k with FP32 accumulation and result, without FP32 copies of q and k. The
+    FP32 gradient goes back as two half-precision products (its high and low halves)."""
+
+    @staticmethod
+    def forward(ctx: Any, q: Tensor, k: Tensor) -> Tensor:
+        ctx.save_for_backward(q, k)
+        return torch.bmm(q, k, out_dtype=torch.float32)
+
+    @staticmethod
+    def backward(ctx: Any, dg: Tensor) -> tuple[Tensor, Tensor]:
+        q, k = ctx.saved_tensors
+        hi = dg.to(q.dtype)
+        lo = (dg - hi.float()).to(q.dtype)
+        kt, qt = k.transpose(1, 2), q.transpose(1, 2)
+        f32 = torch.float32
+        dq = torch.bmm(hi, kt, out_dtype=f32) + torch.bmm(lo, kt, out_dtype=f32)
+        dk = torch.bmm(qt, hi, out_dtype=f32) + torch.bmm(qt, lo, out_dtype=f32)
+        return dq.to(q.dtype), dk.to(k.dtype)
+
+
+class ChannelBlock(nn.Module):
+    """DAT-style channel block (NHWC): channel self-attention over the whole image on its own q, k, v plus a
+    depthwise-conv branch gated by the attention output, then an FFN. Both residuals go through zero-init
+    per-channel gates, so it loads into a trained model as the identity. `GAIN` multiplies the gates and
+    the attention temperature: without it Adam barely moves them at fine-tune learning rates."""
+
+    GAIN = 10.0
+
+    def __init__(self, dim: int, num_heads: int = 4) -> None:
+        super().__init__()
+        self.nh = num_heads
+        self.norm1 = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, dim * 3, bias=False)
+        self.temp = nn.Parameter(torch.full((num_heads, 1, 1), 3.0 / self.GAIN))
+        self.proj = nn.Linear(dim, dim)
+        self.dw = nn.Conv2d(dim, dim, 3, padding=1, groups=dim)
+        self.sg = nn.Linear(dim, 1)
+        self.gate1 = nn.Parameter(torch.zeros(dim))
+        self.norm2 = nn.LayerNorm(dim)
+        self.ffn = SpatialGatedFFN(dim, dim)
+        self.gate2 = nn.Parameter(torch.zeros(dim))
+
+    def attend(self, y: Tensor) -> Tensor:
+        b, h, w, c = y.shape
+        n, nh, d = h * w, self.nh, c // self.nh
+        q, k, v = self.qkv(y).view(b, n, 3, nh, d).unbind(2)
+        q = q.permute(0, 2, 3, 1).reshape(b * nh, d, n)
+        k = k.transpose(1, 2).reshape(b * nh, n, d)
+        v = v.transpose(1, 2).reshape(b * nh, n, d)
+        f32 = torch.float32
+        with torch.amp.autocast(device_type=y.device.type, enabled=False):
+            # cosine similarity of the channels, with the norms and products accumulated in FP32
+            qn = torch.linalg.vector_norm(q, dim=2, keepdim=True, dtype=f32).clamp_min(1e-12)
+            kn = torch.linalg.vector_norm(k, dim=1, keepdim=True, dtype=f32).clamp_min(1e-12)
+            half = q.is_cuda and q.dtype in (torch.float16, torch.bfloat16)
+            gram = _GramF32.apply(q, k) if half else torch.bmm(q.float(), k.float())
+            sim = (gram / (qn * kn)).view(b, nh, d, d) * (self.temp.float() * self.GAIN)
+            attn = F.softmax(sim, dim=-1).view(b * nh, d, d)
+            out = torch.bmm(v, attn.transpose(1, 2).to(v.dtype))
+        return out.view(b, nh, n, d).transpose(1, 2).reshape(b, h, w, c)
+
+    def forward(self, x: Tensor) -> Tensor:
+        y = self.norm1(x)
+        a = self.attend(y)
+        conv = F.gelu(self.dw(y.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)) * torch.sigmoid(self.sg(a))
+        x = x + ((self.proj(a) + conv) * (self.gate1 * self.GAIN)).to(x.dtype)
+        return x + (self.ffn(self.norm2(x)) * (self.gate2 * self.GAIN)).to(x.dtype)
+
+
 class FlashRelayGroup(nn.Module):
     """Residual group combining dense bifocal blocks, Flash-IET chains, and 3x3 conv residuals."""
 
@@ -1127,6 +1198,7 @@ class FlashRelayGroup(nn.Module):
         self.mid_idx = 3 if mid_conv else -1
         self.mid_conv: nn.Conv2d | None = nn.Conv2d(dim, dim, 3, padding=1) if mid_conv else None
         self.conv = nn.Conv2d(dim, dim, 3, padding=1)
+        self.chan: nn.ModuleDict | None = None  # channel blocks by the index of the block they follow
 
     def forward(
         self,
@@ -1170,6 +1242,11 @@ class FlashRelayGroup(nn.Module):
                     x = x.to(lowp_dtype)
                 xc = _rms_cond_nhwc(x) if self.rms_cond else x
                 x = x + self.mid_conv(xc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+            if self.chan is not None and str(i) in self.chan:
+                if lowp_dtype is not None and x.dtype != lowp_dtype:
+                    x = x.to(lowp_dtype)
+                cb = self.chan[str(i)]
+                x = _run_selective_ckpt(cb, x) if use_check else cb(x)
         if fp32_conv:
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 xf = x.float()
@@ -2008,6 +2085,7 @@ class FlashRelay(nn.Module):
         grid_fix_tent: bool = False,
         grid_fix_out: int = 0,
         chan_attn: bool = False,
+        chan_blocks: int = 0,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2166,9 +2244,16 @@ class FlashRelay(nn.Module):
         self.grid_fix_out = int(grid_fix_out)
         # one after each trunk group, on the PU2 tokens
         self.chan_attn = nn.ModuleList(ImageChannelAttention(self.dim) for _ in self.groups) if chan_attn else None
+        if chan_blocks:  # spread over each group, the last one after its last block
+            for group in self.groups:
+                n = len(group.blocks)
+                group.chan = nn.ModuleDict(
+                    {str(n * (i + 1) // int(chan_blocks) - 1): ChannelBlock(self.dim) for i in range(int(chan_blocks))}
+                )
         self._init_args = (
             scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum), self.pu_zero_sum,
             self.grid_fix, int(grid_fix_pu), self.grid_fix_tent, self.grid_fix_out, bool(chan_attn),
+            int(chan_blocks),
         )
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
         self.register_load_state_dict_pre_hook(_chan_attn_load_pre_hook)
@@ -2336,10 +2421,10 @@ class FlashRelay(nn.Module):
             # other version changes (to or from v3) rebuild the modules; traiNNer builds optimizers after loading
             (
                 scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum, pu_zero_sum, grid_fix, grid_fix_pu,
-                grid_fix_tent, grid_fix_out, chan_attn,
+                grid_fix_tent, grid_fix_out, chan_attn, chan_blocks,
             ) = self._init_args
             dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn)
+            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn, chan_blocks=chan_blocks)
             self._arch_version_locked = False
             self.to(dev)
         if sg_folded:  # both folds are idempotent
@@ -2831,6 +2916,7 @@ def flashrelay(
     grid_fix_tent: bool = False,
     grid_fix_out: int = 0,
     chan_attn: bool = False,
+    chan_blocks: int = 0,
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
 
@@ -2865,6 +2951,9 @@ def flashrelay(
     trunk groups, with zero-output init (checkpoints without it load as the same function). It makes the
     output depend on the whole image, so tiled inference can differ from whole-image inference.
 
+    `chan_blocks` (experiment): that many full DAT-style channel blocks (attention, conv branch, FFN) in each
+    of the five trunk groups, between the window blocks. Same loading and tiling notes as `chan_attn`.
+
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.
     """
@@ -2882,6 +2971,7 @@ def flashrelay(
         grid_fix_tent=grid_fix_tent,
         grid_fix_out=grid_fix_out,
         chan_attn=chan_attn,
+        chan_blocks=chan_blocks,
     )
 
 

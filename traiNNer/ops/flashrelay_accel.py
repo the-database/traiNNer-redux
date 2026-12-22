@@ -805,6 +805,10 @@ def _run_group(
                     x = x.to(lowp_dtype)
                 xc = _fast_rms_cond(x, 3, helpers) if rms_cond else x
                 x = x + _fast_conv2d_nhwc(group.mid_conv, xc)
+            if group.chan is not None and str(i) in group.chan:
+                if lowp_dtype is not None and x.dtype != lowp_dtype:
+                    x = x.to(lowp_dtype)
+                x = _run_selective_ckpt(group.chan[str(i)], x)
         if fp32_conv:
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 xf = x.float()
@@ -858,6 +862,14 @@ def _run_group(
                 x = x.to(lowp_dtype)
             xc = _fast_rms_cond(x, 3, helpers) if rms_cond else x
             x = x + _fast_conv2d_nhwc(group.mid_conv, xc)
+        if group.chan is not None and str(i) in group.chan:
+            if prev_z is not None:
+                assert prev_d is not None
+                x = prev_z + prev_d
+                prev_z = prev_d = None
+            if lowp_dtype is not None and x.dtype != lowp_dtype:
+                x = x.to(lowp_dtype)
+            x = group.chan[str(i)](x)
     if prev_z is not None:
         assert prev_d is not None
         x = prev_z + prev_d

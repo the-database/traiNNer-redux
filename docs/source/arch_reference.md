@@ -853,6 +853,7 @@ grid_fix_pu: 0
 grid_fix_tent: false
 grid_fix_out: 0
 chan_attn: false
+chan_blocks: 0
 ```
 ### FlexNet
 #### flexnet
