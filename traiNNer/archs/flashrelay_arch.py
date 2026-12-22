@@ -1297,14 +1297,20 @@ def _zero_sum_subpixel_detail(w: Tensor, b: Tensor | None) -> tuple[Tensor, Tens
     return w_out, b_out
 
 
-def _local_mean_removed(x: Tensor, k: int) -> Tensor:
-    """x minus its k x k local mean (borders: mean over the pixels inside the image). Separable, so the
-    cost grows with k, not k^2."""
+def _box_mean(x: Tensor, k: int) -> Tensor:
     m = F.avg_pool2d(x, (1, k), 1, (0, k // 2), count_include_pad=False)
-    return x - F.avg_pool2d(m, (k, 1), 1, (k // 2, 0), count_include_pad=False)
+    return F.avg_pool2d(m, (k, 1), 1, (k // 2, 0), count_include_pad=False)
 
 
-def _pu_detail_highpass(x: Tensor, k: int = 3) -> Tensor:
+def _local_mean_removed(x: Tensor, k: int, tent: bool = False) -> Tensor:
+    """x minus its k x k local mean (borders: mean over the pixels inside the image). Separable, so the
+    cost grows with k, not k^2. `tent`: the mean is two box passes (a non-negative frequency response,
+    so no period is amplified)."""
+    m = _box_mean(x, k)
+    return x - (_box_mean(m, k) if tent else m)
+
+
+def _pu_detail_highpass(x: Tensor, k: int = 3, tent: bool = False) -> Tensor:
     """For an NCHW tensor about to be pixel-shuffled by 2 (channel = c * 4 + position): remove the local
     (3x3) mean of the part that differs between the 4 positions, so locally stationary features unpack
     to flat 2x2 blocks instead of a fixed lattice pattern. The 2x2 block mean is untouched."""
@@ -1312,7 +1318,7 @@ def _pu_detail_highpass(x: Tensor, k: int = 3) -> Tensor:
     x5 = x.reshape(b, c // 4, 4, h, w)
     dc = x5.mean(2, keepdim=True)
     det = (x5 - dc).reshape(b, c, h, w)
-    det = _local_mean_removed(det, k)
+    det = _local_mean_removed(det, k, tent)
     return (dc + det.view(b, c // 4, 4, h, w)).reshape(b, c, h, w)
 
 
@@ -1345,6 +1351,8 @@ class SideTappedPhaseHead(nn.Module):
         # grid fix (`grid_fix`): the Haar detail outputs see the gated features minus their k x k local
         # mean and have no bias, so stationary texture can't stamp a fixed 2x2 pattern (0 = off)
         self.mean_window = 0
+        self.pu_window = 0  # PU2 side taps (in PU2 tokens); 0 = mean_window
+        self.tent = False
         self.pu_zero_sum = False  # experimental: _pu_detail_highpass on the side taps
         self.side_tap = nn.Conv2d(dim, 64, 3, padding=1)
         self.in_conv = nn.Conv2d(tail_mid_ch + stem_ch + 16, 2 * hid, 3, padding=1)
@@ -1389,7 +1397,7 @@ class SideTappedPhaseHead(nn.Module):
 
     def _pu(self, p: Tensor) -> Tensor:
         if self.mean_window:
-            return _pu_detail_highpass(p, self.mean_window)
+            return _pu_detail_highpass(p, self.pu_window or self.mean_window, self.tent)
         return _pu_detail_highpass(p) if self.pu_zero_sum else p
 
     def effective_gate_dw(self) -> tuple[Tensor, Tensor]:
@@ -1469,7 +1477,7 @@ class SideTappedPhaseHead(nn.Module):
             v = F.gelu(a) * torch.sigmoid(self.gate_dw(b_ln))
             if self.mean_window:
                 w9 = self.out_conv.weight * float(getattr(self.out_conv, "w_gain", 1.0))
-                d = F.conv2d(_local_mean_removed(v, self.mean_window), w9, None, padding=1)
+                d = F.conv2d(_local_mean_removed(v, self.mean_window, self.tent), w9, None, padding=1)
             elif self.zero_sum:
                 w9 = self.out_conv.weight * float(getattr(self.out_conv, "w_gain", 1.0))
                 d = F.conv2d(v, w9 - w9.mean((2, 3), keepdim=True), None, padding=1)
@@ -1489,7 +1497,8 @@ class SideTappedPhaseHead(nn.Module):
         )
         if self.mean_window:  # luma and chroma Haar detail inputs; the chroma DC inputs (32:40) stay raw
             k = self.mean_window
-            v = torch.cat((_local_mean_removed(v[:, :32], k), v[:, 32:40], _local_mean_removed(v[:, 40:], k)), dim=1)
+            t = self.tent
+            v = torch.cat((_local_mean_removed(v[:, :32], k, t), v[:, 32:40], _local_mean_removed(v[:, 40:], k, t)), dim=1)
         w12, b12 = self.effective_haar_out()
         return F.conv2d(v, w12.to(v.dtype), b12.to(v.dtype), padding=1)
 
@@ -1949,6 +1958,8 @@ class FlashRelay(nn.Module):
         tail_zero_sum: bool = False,
         pu_zero_sum: bool = False,
         grid_fix: int = 0,
+        grid_fix_pu: int = 0,
+        grid_fix_tent: bool = False,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2095,13 +2106,18 @@ class FlashRelay(nn.Module):
         self.tail_zero_sum = bool(tail_zero_sum)
         self.pu_zero_sum = bool(pu_zero_sum)
         self.phase_head.pu_zero_sum = self.pu_zero_sum
-        if grid_fix and (grid_fix < 3 or grid_fix % 2 == 0):
-            raise ValueError(f"FlashRelay: grid_fix must be 0 or an odd window >= 3, got {grid_fix}")
+        for k in (grid_fix, grid_fix_pu):
+            if k and (k < 3 or k % 2 == 0):
+                raise ValueError(f"FlashRelay: grid_fix windows must be 0 or odd >= 3, got {k}")
         self.grid_fix = int(grid_fix)
+        self.grid_fix_pu = int(grid_fix_pu) or self.grid_fix
+        self.grid_fix_tent = bool(grid_fix_tent)
         self.phase_head.mean_window = self.grid_fix
+        self.phase_head.pu_window = self.grid_fix_pu
+        self.phase_head.tent = self.grid_fix_tent
         self._init_args = (
             scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum), self.pu_zero_sum,
-            self.grid_fix,
+            self.grid_fix, int(grid_fix_pu), self.grid_fix_tent,
         )
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
         self.rvsr_ctx: dict[str, Any] = {}  # RVSR: the stem's per-frame context
@@ -2266,9 +2282,12 @@ class FlashRelay(nn.Module):
                 self._adapt_to_legacy_v1(slow_gains_folded=sg_folded, wn_folded=wn_folded)
                 return
             # other version changes (to or from v3) rebuild the modules; traiNNer builds optimizers after loading
-            scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum, pu_zero_sum, grid_fix = self._init_args
+            (
+                scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum, pu_zero_sum, grid_fix, grid_fix_pu,
+                grid_fix_tent,
+            ) = self._init_args
             dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix)
+            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent)
             self._arch_version_locked = False
             self.to(dev)
         if sg_folded:  # both folds are idempotent
@@ -2694,7 +2713,7 @@ class FlashRelay(nn.Module):
 
     def pu_hp(self, x: Tensor) -> Tensor:
         if self.grid_fix:
-            return _pu_detail_highpass(x, self.grid_fix)
+            return _pu_detail_highpass(x, self.grid_fix_pu, self.grid_fix_tent)
         return _pu_detail_highpass(x) if self.pu_zero_sum else x
 
     def tail_out(self, t_act: Tensor) -> Tensor:
@@ -2709,7 +2728,7 @@ class FlashRelay(nn.Module):
             b_dc = b.view(co // 4, 4).mean(1, keepdim=True).expand(co // 4, 4).reshape(co)
             out = F.conv2d(t_act, w_dc.expand_as(w5).reshape(co, ci, kh, kw), b_dc, padding=1)
             det = (w5 - w_dc).reshape(co, ci, kh, kw)
-            return out + F.conv2d(_local_mean_removed(t_act, self.grid_fix), det, None, padding=1)
+            return out + F.conv2d(_local_mean_removed(t_act, self.grid_fix, self.grid_fix_tent), det, None, padding=1)
         if not self.tail_zero_sum:
             return self.tail_last(t_act)
         w, b = _zero_sum_subpixel_detail(self.tail_last.weight, self.tail_last.bias)
@@ -2750,6 +2769,8 @@ def flashrelay(
     tail_zero_sum: bool = False,
     pu_zero_sum: bool = False,
     grid_fix: int = 0,
+    grid_fix_pu: int = 0,
+    grid_fix_tent: bool = False,
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
 
@@ -2773,7 +2794,8 @@ def flashrelay(
     detail outputs (head and tail conv) and the per-position part of every PU2 unpack see their input
     minus its `grid_fix` x `grid_fix` local mean and have no bias, so stationary texture can't stamp a
     fixed pattern, while per-pixel structure inside the window still drives detail. Overrides the
-    three zero-sum flags.
+    three zero-sum flags. `grid_fix_pu`: the PU2 unpacks' window in PU2 tokens (one token = 2 LR px;
+    0 = the same number as `grid_fix`). `grid_fix_tent`: the local mean is two box passes.
 
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.
@@ -2788,6 +2810,8 @@ def flashrelay(
         tail_zero_sum=tail_zero_sum,
         pu_zero_sum=pu_zero_sum,
         grid_fix=grid_fix,
+        grid_fix_pu=grid_fix_pu,
+        grid_fix_tent=grid_fix_tent,
     )
 
 

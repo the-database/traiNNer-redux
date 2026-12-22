@@ -184,19 +184,19 @@ def test_flashrelay_tiny_grid_fix_has_no_fixed_subpixel_pattern() -> None:
         assert m(torch.rand(1, 3, 32, 32)).shape == (1, 3, 64, 64)
 
 
-@pytest.mark.parametrize("arch_version", [2, 3])
-def test_flashrelay_grid_fix_has_no_fixed_subpixel_pattern(arch_version: int) -> None:
+@pytest.mark.parametrize(("arch_version", "tent"), [(2, False), (3, False), (3, True)])
+def test_flashrelay_grid_fix_has_no_fixed_subpixel_pattern(arch_version: int, tent: bool) -> None:
     """grid_fix: a constant input to the head or the tail conv gives the same value on all four sub-pixels,
     and a non-constant one still gets per-sub-pixel detail."""
     torch.manual_seed(0)
-    m = flashrelay(scale=2, arch_version=arch_version, grid_fix=7).eval()
+    m = flashrelay(scale=2, arch_version=arch_version, grid_fix=7, grid_fix_pu=3, grid_fix_tent=tent).eval()
     with torch.no_grad():
         for p in m.parameters():
             p.add_(torch.randn_like(p) * 0.05)
         head = m.phase_head
-        x = torch.ones(1, head.in_conv.in_channels, 32, 32)
+        x = torch.ones(1, head.in_conv.in_channels, 40, 40)
         for out in (m.tail_out(x[:, :32]), head(x[:, :32], x[:, 32:48], x[:, 48:])):
-            out = out[..., 10:-10, 10:-10].reshape(1, 3, 4, 12, 12)
+            out = out[..., 14:-14, 14:-14].reshape(1, 3, 4, 12, 12)
             torch.testing.assert_close(out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5)
         out = m.tail_out(torch.randn(1, 32, 12, 12)).reshape(1, 3, 4, 12, 12)
         assert (out - out.mean(2, keepdim=True)).abs().max() > 1e-3

@@ -849,6 +849,8 @@ head_zero_sum: false
 tail_zero_sum: false
 pu_zero_sum: false
 grid_fix: 0
+grid_fix_pu: 0
+grid_fix_tent: false
 ```
 ### FlexNet
 #### flexnet
