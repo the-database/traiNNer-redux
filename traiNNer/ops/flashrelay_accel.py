@@ -767,6 +767,25 @@ def _fp32_iet_block(
         return helpers._run_iet_block(blk, xf, role, seed_state, reuse_ids)
 
 
+# DAT-style channel blocks (`chan_blocks`) on the fused kernels. False: `ChannelBlock.forward`.
+FUSE_CHAN_BLOCK = True
+
+
+def _fast_channel_block(cb: Any, x: Tensor) -> Tensor:
+    """`ChannelBlock.forward` on the fused LayerNorm, depthwise, FFN and linear-backward kernels."""
+    if not (
+        FUSE_CHAN_BLOCK and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and x.shape[-1] in (64, 128)
+    ):
+        return cb(x)
+    y = _fast_ln128(cb.norm1, x)
+    a = cb.attend(y)
+    conv = F.gelu(fops.dw3x3_mul_nhwc(y, torch.ones_like(y), cb.dw.weight, cb.dw.bias, 1.0))
+    conv = conv * torch.sigmoid(cb.sg(a))
+    x = x + ((_fast_linear(a, cb.proj.weight, cb.proj.bias) + conv) * (cb.gate1 * cb.gain)).to(x.dtype)
+    d = _fast_ffn(cb.ffn, _fast_ln128(cb.norm2, x))
+    return x + (d * (cb.gate2 * cb.gain)).to(x.dtype)
+
+
 def _run_group(
     group: Any,
     x: Tensor,
@@ -808,7 +827,7 @@ def _run_group(
             if group.chan is not None and str(i) in group.chan:
                 if lowp_dtype is not None and x.dtype != lowp_dtype:
                     x = x.to(lowp_dtype)
-                x = _run_selective_ckpt(group.chan[str(i)], x)
+                x = _run_selective_ckpt(partial(_fast_channel_block, group.chan[str(i)]), x)
         if fp32_conv:
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 xf = x.float()
@@ -869,7 +888,7 @@ def _run_group(
                 prev_z = prev_d = None
             if lowp_dtype is not None and x.dtype != lowp_dtype:
                 x = x.to(lowp_dtype)
-            x = group.chan[str(i)](x)
+            x = _fast_channel_block(group.chan[str(i)], x)
     if prev_z is not None:
         assert prev_d is not None
         x = prev_z + prev_d

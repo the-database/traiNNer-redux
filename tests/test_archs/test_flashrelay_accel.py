@@ -308,3 +308,32 @@ def test_flashrelay_chan_gate_init_is_for_training_from_scratch() -> None:
     m.load_state_dict(m.state_dict(), strict=True)
     with pytest.raises(ValueError, match="from scratch"):
         m.load_state_dict(flashrelay(scale=2, arch_version=3).state_dict())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_flashrelay_fused_channel_block_matches_the_module() -> None:
+    from traiNNer.archs.flashrelay_arch import ChannelBlock
+    from traiNNer.ops import flashrelay_accel as accel
+
+    if not accel.ensure_loaded(allow_jit=False):
+        pytest.skip("FlashRelay CUDA kernels not built")
+    torch.manual_seed(0)
+    cb = ChannelBlock(128, gate_init=1.0).cuda()
+    x = torch.randn(2, 24, 32, 128, device="cuda")
+    w = torch.randn_like(x)
+    res = []
+    for fused in (None, False, True):  # FP32 reference, bf16 module, bf16 fused
+        cb.zero_grad(set_to_none=True)
+        z = (x if fused is None else x.bfloat16()).requires_grad_()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=fused is not None):
+            y = accel._fast_channel_block(cb, z) if fused else cb(z)  # noqa: SLF001
+        (y.float() * w).sum().backward()
+        assert z.grad is not None
+        grads = [p.grad.float() for p in cb.parameters() if p.grad is not None]
+        assert len(grads) == len(list(cb.parameters()))
+        res.append([y.detach().float(), z.grad.float(), *grads])
+        x = x.detach()
+    ref, module, fast = res
+    for r, a, b in zip(ref, module, fast, strict=True):
+        base = (a - r).norm() / r.norm()
+        assert (b - r).norm() / r.norm() <= 1.5 * base + 5e-3
