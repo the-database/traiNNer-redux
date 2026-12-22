@@ -940,6 +940,8 @@ def trunk(model: Any, first: Tensor, ctx: dict[str, Any], check: bool, helpers: 
             fp32_conv=(protect and g_idx == 4),
             lowp_dtype=lowp_dtype if protect else None,
         )
+        if model.chan_attn is not None:
+            state = model.chan_attn[g_idx](state)
         if g_idx == 0:
             s_state = _fast_phase_crossing(model.cross_g0, s_state, state.to(lowp_dtype) if protect else state, helpers)
         elif g_idx == 2:
@@ -1196,4 +1198,4 @@ def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check:
     out = F.pixel_shuffle(out, model.scale)[:, :, : h * model.scale, : w * model.scale]
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
         base = F.interpolate(x.float(), scale_factor=model.scale, mode="bicubic", align_corners=False)
-    return (out.float() + base.float()).to(x.dtype)
+        return (model.out_hp(out.float()) + base.float()).to(x.dtype)

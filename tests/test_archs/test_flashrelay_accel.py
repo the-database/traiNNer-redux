@@ -110,11 +110,15 @@ def test_flashrelay_v4_warm_starts_from_v3() -> None:
         cfg.load_state_dict(cfg.map_state_dict(sd))
         assert cfg.arch_version == 4
         torch.testing.assert_close(cfg.eval()(x), y4, rtol=0, atol=0)
-        torch.testing.assert_close(FlashRelay.from_state_dict(sd).eval()(x), y4, rtol=0, atol=0)
+        torch.testing.assert_close(
+            FlashRelay.from_state_dict(sd).eval()(x), y4, rtol=0, atol=0
+        )
 
 
 @pytest.mark.parametrize("arch_version", [2, 3])
-def test_flashrelay_head_zero_sum_has_no_fixed_subpixel_pattern(arch_version: int) -> None:
+def test_flashrelay_head_zero_sum_has_no_fixed_subpixel_pattern(
+    arch_version: int,
+) -> None:
     """With head_zero_sum, a constant head input gives the same value on all four sub-pixels (no grid)."""
     torch.manual_seed(0)
     m = flashrelay(scale=2, arch_version=arch_version, head_zero_sum=True).eval()
@@ -123,10 +127,16 @@ def test_flashrelay_head_zero_sum_has_no_fixed_subpixel_pattern(arch_version: in
             p.add_(torch.randn_like(p) * 0.05)
         head = m.phase_head
         x = torch.ones(1, head.in_conv.in_channels, 12, 12)
-        out = head(x[:, :32], x[:, 32:48], x[:, 48:])[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
-        torch.testing.assert_close(out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5)
+        out = head(x[:, :32], x[:, 32:48], x[:, 48:])[..., 3:-3, 3:-3].reshape(
+            1, 3, 4, 6, 6
+        )
+        torch.testing.assert_close(
+            out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5
+        )
         m.phase_head.zero_sum = False
-        out = head(x[:, :32], x[:, 32:48], x[:, 48:])[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
+        out = head(x[:, :32], x[:, 32:48], x[:, 48:])[..., 3:-3, 3:-3].reshape(
+            1, 3, 4, 6, 6
+        )
         assert (out - out.mean(2, keepdim=True)).abs().max() > 1e-3
 
 
@@ -140,7 +150,9 @@ def test_flashrelay_tail_zero_sum_has_no_fixed_subpixel_pattern() -> None:
         m.tail_last.bias.normal_(0, 0.05)
         x = torch.ones(1, 32, 12, 12)
         out = m.tail_out(x)[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
-        torch.testing.assert_close(out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5)
+        torch.testing.assert_close(
+            out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5
+        )
         ref = m.tail_last(x)[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
         torch.testing.assert_close(out.mean(2), ref.mean(2), rtol=0, atol=1e-5)
         m.tail_zero_sum = False
@@ -151,17 +163,25 @@ def test_flashrelay_tail_zero_sum_has_no_fixed_subpixel_pattern() -> None:
 def test_flashrelay_pu_zero_sum_highpass() -> None:
     """The PU2 unpack high-pass turns a constant per-position pattern into flat 2x2 blocks and keeps the
     block mean."""
-    import torch.nn.functional as F
+    from torch.nn import functional
     from traiNNer.archs.flashrelay_arch import _pu_detail_highpass
 
     torch.manual_seed(0)
     x = torch.randn(1, 8, 1, 1).expand(1, 8, 9, 9).contiguous()
-    y = F.pixel_shuffle(_pu_detail_highpass(x), 2)[..., 6:-6, 6:-6].reshape(1, 2, 3, 2, 3, 2)
-    ref = F.pixel_shuffle(x, 2)[..., 6:-6, 6:-6].reshape(1, 2, 3, 2, 3, 2)
+    y = functional.pixel_shuffle(_pu_detail_highpass(x), 2)[..., 6:-6, 6:-6].reshape(
+        1, 2, 3, 2, 3, 2
+    )
+    ref = functional.pixel_shuffle(x, 2)[..., 6:-6, 6:-6].reshape(1, 2, 3, 2, 3, 2)
     blk = y.mean((3, 5), keepdim=True)
     torch.testing.assert_close(y, blk.expand_as(y), rtol=0, atol=1e-6)
     torch.testing.assert_close(blk, ref.mean((3, 5), keepdim=True), rtol=0, atol=1e-6)
-    m = flashrelay(scale=2, arch_version=3, head_zero_sum=True, tail_zero_sum=True, pu_zero_sum=True).eval()
+    m = flashrelay(
+        scale=2,
+        arch_version=3,
+        head_zero_sum=True,
+        tail_zero_sum=True,
+        pu_zero_sum=True,
+    ).eval()
     with torch.no_grad():
         assert m(torch.rand(1, 3, 32, 32)).shape == (1, 3, 64, 64)
 
@@ -175,29 +195,86 @@ def test_flashrelay_tiny_grid_fix_has_no_fixed_subpixel_pattern() -> None:
             p.add_(torch.randn_like(p) * 0.05)
         x = torch.ones(1, m.tail_last.in_channels, 12, 12)
         out = m.tail_out(x)[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
-        torch.testing.assert_close(out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5)
+        torch.testing.assert_close(
+            out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5
+        )
         head = m.phase_head
         xh = torch.ones(1, head.in_conv.in_channels, 12, 12)
         c = m.tail_last.in_channels
-        out = head(xh[:, :c], xh[:, c : c + 16], xh[:, c + 16 :])[..., 3:-3, 3:-3].reshape(1, 3, 4, 6, 6)
-        torch.testing.assert_close(out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5)
+        out = head(xh[:, :c], xh[:, c : c + 16], xh[:, c + 16 :])[
+            ..., 3:-3, 3:-3
+        ].reshape(1, 3, 4, 6, 6)
+        torch.testing.assert_close(
+            out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5
+        )
         assert m(torch.rand(1, 3, 32, 32)).shape == (1, 3, 64, 64)
 
 
 @pytest.mark.parametrize(("arch_version", "tent"), [(2, False), (3, False), (3, True)])
-def test_flashrelay_grid_fix_has_no_fixed_subpixel_pattern(arch_version: int, tent: bool) -> None:
+def test_flashrelay_grid_fix_has_no_fixed_subpixel_pattern(
+    arch_version: int, tent: bool
+) -> None:
     """grid_fix: a constant input to the head or the tail conv gives the same value on all four sub-pixels,
     and a non-constant one still gets per-sub-pixel detail."""
     torch.manual_seed(0)
-    m = flashrelay(scale=2, arch_version=arch_version, grid_fix=7, grid_fix_pu=3, grid_fix_tent=tent).eval()
+    m = flashrelay(
+        scale=2,
+        arch_version=arch_version,
+        grid_fix=7,
+        grid_fix_pu=3,
+        grid_fix_tent=tent,
+    ).eval()
     with torch.no_grad():
         for p in m.parameters():
             p.add_(torch.randn_like(p) * 0.05)
         head = m.phase_head
         x = torch.ones(1, head.in_conv.in_channels, 40, 40)
-        for out in (m.tail_out(x[:, :32]), head(x[:, :32], x[:, 32:48], x[:, 48:])):
-            out = out[..., 14:-14, 14:-14].reshape(1, 3, 4, 12, 12)
-            torch.testing.assert_close(out - out.mean(2, keepdim=True), torch.zeros_like(out), rtol=0, atol=1e-5)
+        for raw in (m.tail_out(x[:, :32]), head(x[:, :32], x[:, 32:48], x[:, 48:])):
+            out = raw[..., 14:-14, 14:-14].reshape(1, 3, 4, 12, 12)
+            torch.testing.assert_close(
+                out - out.mean(2, keepdim=True),
+                torch.zeros_like(out),
+                rtol=0,
+                atol=1e-5,
+            )
         out = m.tail_out(torch.randn(1, 32, 12, 12)).reshape(1, 3, 4, 12, 12)
         assert (out - out.mean(2, keepdim=True)).abs().max() > 1e-3
         assert m(torch.rand(1, 3, 32, 32)).shape == (1, 3, 64, 64)
+
+
+def test_flashrelay_grid_fix_out_removes_every_fixed_pattern() -> None:
+    """grid_fix_out: any period-4 pattern in the residual is removed; other content keeps its detail."""
+    m = flashrelay(scale=2, arch_version=3, grid_fix_out=7).eval()
+    r = torch.randn(1, 3, 4, 4).repeat(1, 1, 16, 16)
+    out = m.out_hp(r)
+    torch.testing.assert_close(
+        out, r.mean((2, 3), keepdim=True).expand_as(r), rtol=0, atol=1e-5
+    )
+    r = torch.randn(1, 3, 62, 66)
+    out = m.out_hp(r)
+    assert out.shape == r.shape
+    assert out.std() > 0.9 * r.std()
+    with torch.no_grad():
+        assert m(torch.rand(1, 3, 33, 31)).shape == (1, 3, 66, 62)
+
+
+def test_flashrelay_chan_attn_loads_v3_weights_unchanged_and_sees_the_whole_image() -> (
+    None
+):
+    torch.manual_seed(0)
+    base = flashrelay(scale=2, arch_version=3).eval()
+    with torch.no_grad():
+        for p in base.parameters():
+            p.add_(torch.randn_like(p) * 0.01)
+    m = flashrelay(scale=2, arch_version=3, chan_attn=True).eval()
+    assert m.map_state_dict(base.state_dict()).keys() == m.state_dict().keys()
+    m.load_state_dict(base.state_dict(), strict=True)
+    x = torch.rand(1, 3, 64, 64)
+    with torch.no_grad():
+        torch.testing.assert_close(m(x), base(x), rtol=0, atol=0)
+        ca = m.chan_attn[0]
+        ca.proj.weight.normal_()
+        t = torch.randn(1, 8, 8, 128)
+        far = t.clone()
+        far[:, 7, 7] += 5 * torch.randn(128)
+        assert (ca(far)[:, 0, 0] - ca(t)[:, 0, 0]).abs().max() > 1e-4

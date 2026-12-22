@@ -302,6 +302,15 @@ def _q_gain_load_pre_hook(module: nn.Module, state_dict: dict[str, Any], prefix:
             state_dict[prefix + n] = torch.zeros_like(p)
 
 
+def _chan_attn_load_pre_hook(module: nn.Module, state_dict: dict[str, Any], prefix: str, *_args: Any) -> None:
+    """A checkpoint without channel attention loads into a model with it at its zero-output init (the same
+    function). The reverse fails the strict load on the extra keys."""
+    own = {n: p for n, p in module.named_parameters() if n.startswith("chan_attn.")}
+    if own and not any(k.startswith(prefix + "chan_attn.") for k in state_dict):
+        for n, p in own.items():
+            state_dict[prefix + n] = p.detach().clone()
+
+
 def _pos_bound_gain(g: Tensor) -> Tensor:
     """Strictly positive smooth gain bound in (0.1, 2.5) with exact f(1)=1, f'(1)=1."""
     return _V3_GAIN_LO + _V3_GAIN_SPAN * torch.sigmoid((g - 1.0) * _V3_GAIN_INV_SLOPE + _V3_GAIN_BIAS)
@@ -1052,6 +1061,31 @@ def _run_iet_block_ckpt(
 # ---------------------------------------------------------------------------
 
 
+class ImageChannelAttention(nn.Module):
+    """Residual channel self-attention over the whole image (as in DAT): each head's channel-by-channel
+    attention comes from the features' covariance over all tokens, the image-wide context the windowed
+    blocks lack. NHWC; zero-output init. The covariance is accumulated in FP32."""
+
+    def __init__(self, dim: int, num_heads: int = 4) -> None:
+        super().__init__()
+        self.nh = num_heads
+        self.norm = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, dim * 3, bias=False)
+        self.temp = nn.Parameter(torch.full((num_heads, 1, 1), 2.0))
+        self.proj = nn.Linear(dim, dim)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, x: Tensor) -> Tensor:
+        b, h, w, c = x.shape
+        q, k, v = self.qkv(self.norm(x)).view(b, h * w, 3, self.nh, c // self.nh).permute(2, 0, 3, 4, 1).unbind(0)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            q, k = F.normalize(q.float(), dim=-1), F.normalize(k.float(), dim=-1)
+            attn = F.softmax((q @ k.transpose(-2, -1)) * self.temp.float(), dim=-1)
+        y = (attn.to(v.dtype) @ v).permute(0, 3, 1, 2).reshape(b, h, w, c)
+        return x + self.proj(y).to(x.dtype)
+
+
 class FlashRelayGroup(nn.Module):
     """Residual group combining dense bifocal blocks, Flash-IET chains, and 3x3 conv residuals."""
 
@@ -1320,6 +1354,18 @@ def _pu_detail_highpass(x: Tensor, k: int = 3, tent: bool = False) -> Tensor:
     det = (x5 - dc).reshape(b, c, h, w)
     det = _local_mean_removed(det, k, tent)
     return (dc + det.view(b, c // 4, 4, h, w)).reshape(b, c, h, w)
+
+
+def _output_detail_highpass(r: Tensor, k: int) -> Tensor:
+    """Grid fix on the x2 residual itself (NCHW output pixels): in each 4x4 cell (one PU2 token) the part
+    that differs between the 16 positions loses its k x k (cells) local mean, so no path inside the
+    network can leave a fixed output period-2 or period-4 pattern. The cell mean is untouched."""
+    _, _, h, w = r.shape
+    u = F.pixel_unshuffle(F.pad(r, (0, -w % 4, 0, -h % 4), mode="replicate"), 4)
+    b, c, hh, ww = u.shape
+    u5 = u.reshape(b, c // 16, 16, hh, ww)
+    det = (u5 - u5.mean(2, keepdim=True)).reshape(b, c, hh, ww)
+    return F.pixel_shuffle(u - _box_mean(det, k), 4)[:, :, :h, :w]
 
 
 class SideTappedPhaseHead(nn.Module):
@@ -1960,6 +2006,8 @@ class FlashRelay(nn.Module):
         grid_fix: int = 0,
         grid_fix_pu: int = 0,
         grid_fix_tent: bool = False,
+        grid_fix_out: int = 0,
+        chan_attn: bool = False,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2106,7 +2154,7 @@ class FlashRelay(nn.Module):
         self.tail_zero_sum = bool(tail_zero_sum)
         self.pu_zero_sum = bool(pu_zero_sum)
         self.phase_head.pu_zero_sum = self.pu_zero_sum
-        for k in (grid_fix, grid_fix_pu):
+        for k in (grid_fix, grid_fix_pu, grid_fix_out):
             if k and (k < 3 or k % 2 == 0):
                 raise ValueError(f"FlashRelay: grid_fix windows must be 0 or odd >= 3, got {k}")
         self.grid_fix = int(grid_fix)
@@ -2115,11 +2163,15 @@ class FlashRelay(nn.Module):
         self.phase_head.mean_window = self.grid_fix
         self.phase_head.pu_window = self.grid_fix_pu
         self.phase_head.tent = self.grid_fix_tent
+        self.grid_fix_out = int(grid_fix_out)
+        # one after each trunk group, on the PU2 tokens
+        self.chan_attn = nn.ModuleList(ImageChannelAttention(self.dim) for _ in self.groups) if chan_attn else None
         self._init_args = (
             scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum), self.pu_zero_sum,
-            self.grid_fix, int(grid_fix_pu), self.grid_fix_tent,
+            self.grid_fix, int(grid_fix_pu), self.grid_fix_tent, self.grid_fix_out, bool(chan_attn),
         )
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
+        self.register_load_state_dict_pre_hook(_chan_attn_load_pre_hook)
         self.rvsr_ctx: dict[str, Any] = {}  # RVSR: the stem's per-frame context
 
     _V2_PARTS = ("qk_norm", "rms_cond", "spectral", "ln", "wn")
@@ -2284,10 +2336,10 @@ class FlashRelay(nn.Module):
             # other version changes (to or from v3) rebuild the modules; traiNNer builds optimizers after loading
             (
                 scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum, pu_zero_sum, grid_fix, grid_fix_pu,
-                grid_fix_tent,
+                grid_fix_tent, grid_fix_out, chan_attn,
             ) = self._init_args
             dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent)
+            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn)
             self._arch_version_locked = False
             self.to(dev)
         if sg_folded:  # both folds are idempotent
@@ -2313,6 +2365,7 @@ class FlashRelay(nn.Module):
             state_dict = normalize_state_dict(state_dict)
         self._match_checkpoint(state_dict)
         sd = dict(state_dict)
+        _chan_attn_load_pre_hook(self, sd, "")
         _q_gain_load_pre_hook(self, sd, "")  # so traiNNer's strict key check sees the same keys
         return sd
 
@@ -2523,6 +2576,8 @@ class FlashRelay(nn.Module):
                 )
             else:
                 state = group(state, use_check=check)
+            if self.chan_attn is not None:
+                state = self.chan_attn[g_idx](state)
             if g_idx == 0:
                 s_state = self.cross_g0(s_state, state.to(lowp_dtype) if protect else state)
             elif g_idx == 2:
@@ -2709,7 +2764,10 @@ class FlashRelay(nn.Module):
         out = F.pixel_shuffle(out, self.scale)[:, :, : h * self.scale, : w * self.scale]
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             base = F.interpolate(x.float(), scale_factor=self.scale, mode="bicubic", align_corners=False)
-        return (out.float() + base.float()).to(x.dtype)
+            return (self.out_hp(out.float()) + base.float()).to(x.dtype)
+
+    def out_hp(self, r: Tensor) -> Tensor:
+        return _output_detail_highpass(r, self.grid_fix_out) if self.grid_fix_out else r
 
     def pu_hp(self, x: Tensor) -> Tensor:
         if self.grid_fix:
@@ -2771,6 +2829,8 @@ def flashrelay(
     grid_fix: int = 0,
     grid_fix_pu: int = 0,
     grid_fix_tent: bool = False,
+    grid_fix_out: int = 0,
+    chan_attn: bool = False,
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
 
@@ -2797,6 +2857,14 @@ def flashrelay(
     three zero-sum flags. `grid_fix_pu`: the PU2 unpacks' window in PU2 tokens (one token = 2 LR px;
     0 = the same number as `grid_fix`). `grid_fix_tent`: the local mean is two box passes.
 
+    `grid_fix_out` (experiment; an odd window in 4x4 output cells, 0 = off): one constraint on the output
+    residual instead of on every path: the part that differs between a cell's 16 positions loses its
+    local mean, so no fixed output period-2 or period-4 pattern can come from any path.
+
+    `chan_attn` (experiment): DAT-style channel self-attention over the whole image after each of the five
+    trunk groups, with zero-output init (checkpoints without it load as the same function). It makes the
+    output depend on the whole image, so tiled inference can differ from whole-image inference.
+
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.
     """
@@ -2812,6 +2880,8 @@ def flashrelay(
         grid_fix=grid_fix,
         grid_fix_pu=grid_fix_pu,
         grid_fix_tent=grid_fix_tent,
+        grid_fix_out=grid_fix_out,
+        chan_attn=chan_attn,
     )
 
 
