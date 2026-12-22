@@ -854,6 +854,7 @@ grid_fix_tent: false
 grid_fix_out: 0
 chan_attn: false
 chan_blocks: 0
+chan_gate_init: 0.0
 ```
 ### FlexNet
 #### flexnet

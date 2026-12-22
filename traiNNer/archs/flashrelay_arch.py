@@ -308,6 +308,8 @@ def _chan_attn_load_pre_hook(module: nn.Module, state_dict: dict[str, Any], pref
     new = re.compile(r"chan_attn\.|groups\.\d+\.chan\.")
     own = {n: p for n, p in module.named_parameters() if new.match(n)}
     if own and not any(k.startswith(prefix) and new.match(k[len(prefix):]) for k in state_dict):
+        if any(isinstance(m, ChannelBlock) and m.gate_init for m in module.modules()):
+            raise ValueError("chan_gate_init > 0 is for training from scratch; this checkpoint has no channel blocks.")
         for n, p in own.items():
             state_dict[prefix + n] = p.detach().clone()
 
@@ -1110,25 +1112,26 @@ class _GramF32(torch.autograd.Function):
 
 class ChannelBlock(nn.Module):
     """DAT-style channel block (NHWC): channel self-attention over the whole image on its own q, k, v plus a
-    depthwise-conv branch gated by the attention output, then an FFN. Both residuals go through zero-init
-    per-channel gates, so it loads into a trained model as the identity. `GAIN` multiplies the gates and
-    the attention temperature: without it Adam barely moves them at fine-tune learning rates."""
+    depthwise-conv branch gated by the attention output, then an FFN. Both residuals go through
+    per-channel gates that start at `gate_init`. At 0 the block loads into a trained model as the identity,
+    and a gain on the gates and the attention temperature lets Adam move them at fine-tune learning rates.
+    From scratch, start them open: a trained trunk hardly recruits blocks that start closed."""
 
-    GAIN = 10.0
-
-    def __init__(self, dim: int, num_heads: int = 4) -> None:
+    def __init__(self, dim: int, num_heads: int = 4, gate_init: float = 0.0) -> None:
         super().__init__()
         self.nh = num_heads
+        self.gate_init = float(gate_init)
+        self.gain = 1.0 if gate_init else 10.0
         self.norm1 = nn.LayerNorm(dim)
         self.qkv = nn.Linear(dim, dim * 3, bias=False)
-        self.temp = nn.Parameter(torch.full((num_heads, 1, 1), 3.0 / self.GAIN))
+        self.temp = nn.Parameter(torch.full((num_heads, 1, 1), 3.0 / self.gain))
         self.proj = nn.Linear(dim, dim)
         self.dw = nn.Conv2d(dim, dim, 3, padding=1, groups=dim)
         self.sg = nn.Linear(dim, 1)
-        self.gate1 = nn.Parameter(torch.zeros(dim))
+        self.gate1 = nn.Parameter(torch.full((dim,), self.gate_init))
         self.norm2 = nn.LayerNorm(dim)
         self.ffn = SpatialGatedFFN(dim, dim)
-        self.gate2 = nn.Parameter(torch.zeros(dim))
+        self.gate2 = nn.Parameter(torch.full((dim,), self.gate_init))
 
     def attend(self, y: Tensor) -> Tensor:
         b, h, w, c = y.shape
@@ -1144,7 +1147,7 @@ class ChannelBlock(nn.Module):
             kn = torch.linalg.vector_norm(k, dim=1, keepdim=True, dtype=f32).clamp_min(1e-12)
             half = q.is_cuda and q.dtype in (torch.float16, torch.bfloat16)
             gram = _GramF32.apply(q, k) if half else torch.bmm(q.float(), k.float())
-            sim = (gram / (qn * kn)).view(b, nh, d, d) * (self.temp.float() * self.GAIN)
+            sim = (gram / (qn * kn)).view(b, nh, d, d) * (self.temp.float() * self.gain)
             attn = F.softmax(sim, dim=-1).view(b * nh, d, d)
             out = torch.bmm(v, attn.transpose(1, 2).to(v.dtype))
         return out.view(b, nh, n, d).transpose(1, 2).reshape(b, h, w, c)
@@ -1153,8 +1156,8 @@ class ChannelBlock(nn.Module):
         y = self.norm1(x)
         a = self.attend(y)
         conv = F.gelu(self.dw(y.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)) * torch.sigmoid(self.sg(a))
-        x = x + ((self.proj(a) + conv) * (self.gate1 * self.GAIN)).to(x.dtype)
-        return x + (self.ffn(self.norm2(x)) * (self.gate2 * self.GAIN)).to(x.dtype)
+        x = x + ((self.proj(a) + conv) * (self.gate1 * self.gain)).to(x.dtype)
+        return x + (self.ffn(self.norm2(x)) * (self.gate2 * self.gain)).to(x.dtype)
 
 
 class FlashRelayGroup(nn.Module):
@@ -2086,6 +2089,7 @@ class FlashRelay(nn.Module):
         grid_fix_out: int = 0,
         chan_attn: bool = False,
         chan_blocks: int = 0,
+        chan_gate_init: float = 0.0,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2248,12 +2252,12 @@ class FlashRelay(nn.Module):
             for group in self.groups:
                 n = len(group.blocks)
                 group.chan = nn.ModuleDict(
-                    {str(n * (i + 1) // int(chan_blocks) - 1): ChannelBlock(self.dim) for i in range(int(chan_blocks))}
+                    {str(n * (i + 1) // int(chan_blocks) - 1): ChannelBlock(self.dim, gate_init=chan_gate_init) for i in range(int(chan_blocks))}
                 )
         self._init_args = (
             scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum), self.pu_zero_sum,
             self.grid_fix, int(grid_fix_pu), self.grid_fix_tent, self.grid_fix_out, bool(chan_attn),
-            int(chan_blocks),
+            int(chan_blocks), float(chan_gate_init),
         )
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
         self.register_load_state_dict_pre_hook(_chan_attn_load_pre_hook)
@@ -2421,10 +2425,10 @@ class FlashRelay(nn.Module):
             # other version changes (to or from v3) rebuild the modules; traiNNer builds optimizers after loading
             (
                 scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum, pu_zero_sum, grid_fix, grid_fix_pu,
-                grid_fix_tent, grid_fix_out, chan_attn, chan_blocks,
+                grid_fix_tent, grid_fix_out, chan_attn, chan_blocks, chan_gate_init,
             ) = self._init_args
             dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn, chan_blocks=chan_blocks)
+            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn, chan_blocks=chan_blocks, chan_gate_init=chan_gate_init)
             self._arch_version_locked = False
             self.to(dev)
         if sg_folded:  # both folds are idempotent
@@ -2917,6 +2921,7 @@ def flashrelay(
     grid_fix_out: int = 0,
     chan_attn: bool = False,
     chan_blocks: int = 0,
+    chan_gate_init: float = 0.0,
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
 
@@ -2952,7 +2957,8 @@ def flashrelay(
     output depend on the whole image, so tiled inference can differ from whole-image inference.
 
     `chan_blocks` (experiment): that many full DAT-style channel blocks (attention, conv branch, FFN) in each
-    of the five trunk groups, between the window blocks. Same loading and tiling notes as `chan_attn`.
+    of the five trunk groups, between the window blocks. Same loading and tiling notes as `chan_attn`. `chan_gate_init`: the blocks'
+    starting residual gain, 0 to fine-tune a checkpoint without them, 1 to train from scratch.
 
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.
@@ -2972,6 +2978,7 @@ def flashrelay(
         grid_fix_out=grid_fix_out,
         chan_attn=chan_attn,
         chan_blocks=chan_blocks,
+        chan_gate_init=chan_gate_init,
     )
 
 

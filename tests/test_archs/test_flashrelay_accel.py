@@ -301,3 +301,10 @@ def test_flashrelay_chan_blocks_load_v3_weights_unchanged_and_train() -> None:
     m(x).square().mean().backward()
     for n, p in cb.named_parameters():
         assert p.grad is not None and p.grad.abs().sum() > 0, n
+
+
+def test_flashrelay_chan_gate_init_is_for_training_from_scratch() -> None:
+    m = flashrelay(scale=2, arch_version=3, chan_blocks=1, chan_gate_init=1.0)
+    m.load_state_dict(m.state_dict(), strict=True)
+    with pytest.raises(ValueError, match="from scratch"):
+        m.load_state_dict(flashrelay(scale=2, arch_version=3).state_dict())
