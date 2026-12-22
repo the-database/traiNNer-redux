@@ -115,6 +115,7 @@ REQUIRE_32_HW = {
     "escrealm_xl",
     "srformerv2",
     "temporalspanv2",
+    "tfdatv2",  # pads anything smaller at 1x, which breaks a dynamic-size ONNX export
 }
 REQUIRE_64_HW = {
     "cascadedgaze",
