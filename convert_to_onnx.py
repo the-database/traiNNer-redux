@@ -71,6 +71,9 @@ class VideoModelExportWrapper(torch.nn.Module):
         self.model = model
         self.num_frames = num_frames
         self.channels = channels
+        # A new module starts in training mode, and the legacy exporter applies
+        # the wrapper's mode to the model when it finishes.
+        self.training = model.training
 
     def forward(self, x: Tensor) -> Tensor:
         """
