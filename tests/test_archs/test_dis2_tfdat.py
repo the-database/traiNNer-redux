@@ -1,16 +1,22 @@
 import copy
+import importlib.util
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import msgspec
+import numpy as np
 import onnx
+import onnxruntime as ort
 import pytest
 import torch
 import torch.nn.functional as F  # noqa: N812
 from traiNNer.archs.dis2_arch import DIS2, ECB, SeqConv3x3, dis2_balanced, dis2_fast
 from traiNNer.archs.tfdat_arch import tfdat
-from traiNNer.archs.tfdatv2_arch import tfdatv2
+from traiNNer.archs.tfdatv2_arch import TFDATv2, tfdatv2
 from traiNNer.utils.redux_options import ReduxOptions
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize("factory", [dis2_fast, dis2_balanced])
@@ -296,6 +302,66 @@ def test_tfdatv2_forward_aux_annealing_and_deepcopy() -> None:
     assert y4d.shape == (1, 3, 32, 32)
 
 
+def _small_tfdatv2(scale: int) -> TFDATv2:
+    """Small, but with the default window size, which sets the size it pads to."""
+    torch.manual_seed(0)
+    return tfdatv2(
+        scale=scale,
+        embed_dim=24,
+        num_groups=1,
+        depth_per_group=2,
+        num_heads=2,
+        mid_dim=16,
+        flow_base_ch=8,
+    ).eval()
+
+
+def _load_converter() -> Any:
+    path = REPO_ROOT / "convert_to_onnx.py"
+    spec = importlib.util.spec_from_file_location("convert_to_onnx", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("scale", [1, 2, 4])
+def test_tfdatv2_dynamic_onnx_export(tmp_path: Path, scale: int) -> None:
+    """Traced at the size convert_to_onnx.py picks for a dynamic height and width. If
+    the model pads at that size, it also crops, and the crop hides the channel count."""
+    converter = _load_converter()
+    (n, t, c, h, w), _ = converter.parse_input_shape("1x5x3xHxW", "tfdatv2")
+    model = _small_tfdatv2(scale)
+    wrapped = converter.VideoModelExportWrapper(model, num_frames=t, channels=c).eval()
+    path = str(tmp_path / "tfdatv2.onnx")
+    axes = {2: "height", 3: "width"}
+    torch.onnx.export(
+        wrapped,
+        (torch.rand(n, t * c, h, w),),
+        path,
+        dynamo=False,
+        opset_version=18,
+        input_names=["input"],
+        output_names=["output"],
+        dynamic_axes={"input": axes, "output": axes},
+    )
+    channels = onnx.load(path).graph.output[0].type.tensor_type.shape.dim[1]
+    assert channels.dim_value == 3  # Vapourkit refuses an unresolved channel count
+
+    session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    for size in ((32, 64), (96, 64)):
+        x = torch.rand(n, t * c, *size)
+        got = session.run(None, {"input": x.numpy()})[0]
+        assert isinstance(got, np.ndarray)
+        with torch.no_grad():
+            np.testing.assert_allclose(got, model(x).numpy(), atol=1e-4)
+
+
+def test_tfdatv2_pads_and_crops_unaligned_sizes() -> None:
+    with torch.no_grad():
+        assert _small_tfdatv2(1)(torch.rand(1, 15, 16, 40)).shape == (1, 3, 16, 40)
+
+
 def test_tfdat_v1_rejects_v2_checkpoint() -> None:
     v1 = tfdat(
         scale=2,
@@ -322,7 +388,7 @@ def test_tfdat_v1_rejects_v2_checkpoint() -> None:
 
 
 def test_dis2_and_tfdatv2_templates_decode() -> None:
-    root = Path(__file__).resolve().parents[2] / "options/_templates"
+    root = REPO_ROOT / "options/_templates"
     dis2_templates = list(root.glob("**/DIS2/*.yml"))
     tfdatv2_templates = list(root.glob("**/TFDATv2/*.yml"))
     assert dis2_templates

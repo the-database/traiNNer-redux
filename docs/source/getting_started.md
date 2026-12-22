@@ -164,6 +164,8 @@ python convert_to_onnx.py -opt ./options/onnx/SPANPlus/2x_my_model.yml
 
 The converted onnx files will be saved to the `onnx` directory.
 
+A TFDATv2 model exported with a dynamic frame size (`shape: 1x5x3xHxW`) needs a frame height and width that are a multiple of 32 at 1x, 16 at 2x and 8 at 4x. Pad other sizes before running the model and crop the output.
+
 ### Next steps
 
 - [Training Guidelines](training_guidelines.md): how to train a perceptual model, with or without an existing pretrain.
