@@ -1,6 +1,6 @@
 import pytest
 import torch
-from traiNNer.ops.lq_noise import ColorNoise
+from traiNNer.ops.lq_noise import ColorNoise, RandomHalftone
 
 
 def _luma_std(d: torch.Tensor) -> torch.Tensor:
@@ -35,3 +35,26 @@ def test_color_noise_probability() -> None:
 def test_color_noise_rejects_bad_settings(prob: float, sigma: float) -> None:
     with pytest.raises(ValueError):
         ColorNoise(prob, sigma)
+
+
+def test_random_halftone_keeps_local_colour_and_varies() -> None:
+    torch.manual_seed(0)
+    gt = torch.tensor([0.8, 0.5, 0.4]).view(1, 3, 1, 1).expand(6, 3, 128, 128)
+    lq = torch.zeros(6, 3, 64, 64).to(memory_format=torch.channels_last)
+    y = RandomHalftone(1.0, 2)(lq, gt)
+    assert y.shape == lq.shape and y.is_contiguous(memory_format=torch.channels_last)
+    assert (y.mean((2, 3)) - gt[:, :, 0, 0]).abs().max() < 0.02
+    assert (y.std((2, 3)).amax(1) > 0.002).all()  # every sample got a pattern
+    assert not torch.equal(y[0], y[1])
+
+
+def test_random_halftone_picks_and_checks_shapes() -> None:
+    torch.manual_seed(0)
+    lq, gt = torch.rand(64, 3, 16, 16), torch.rand(64, 3, 32, 32)
+    assert torch.equal(RandomHalftone(0.0, 2)(lq, gt), lq)
+    changed = (RandomHalftone(0.3, 2)(lq, gt) != lq).flatten(1).any(1)
+    assert 0.1 < changed.float().mean() < 0.5
+    with pytest.raises(ValueError):
+        RandomHalftone(1.0, 4)(lq, gt)
+    with pytest.raises(ValueError):
+        RandomHalftone(1.5, 2)

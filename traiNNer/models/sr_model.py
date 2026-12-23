@@ -1147,6 +1147,8 @@ class SRModel(BaseModel):
         if self.current_iter != current_iter:
             self.set_current_iter(current_iter)
 
+        if self.lq_halftone is not None:
+            self.lq = self.lq_halftone(self.lq, self.gt)
         if self.lq_noise is not None:
             self.lq = self.lq_noise(self.lq)
 

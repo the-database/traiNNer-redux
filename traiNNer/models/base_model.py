@@ -29,7 +29,7 @@ from torch.utils.tensorboard.writer import SummaryWriter
 
 from traiNNer.metrics.net_cache import metric_net_cache
 from traiNNer.ops.batchaug import MOA_DEBUG_PATH, BatchAugment
-from traiNNer.ops.lq_noise import ColorNoise
+from traiNNer.ops.lq_noise import ColorNoise, RandomHalftone
 from traiNNer.optimizers import build_optimizer
 from traiNNer.schedulers.cosineannealingrestartlr_scheduler import (
     CosineAnnealingRestartLR,
@@ -172,6 +172,7 @@ class BaseModel:
         self.optimizers_schedule_free: list[bool] = []
         self.batch_augment = None
         self.lq_noise = None
+        self.lq_halftone = None
         self.log_dict: dict[str, float | Tensor] = {}
         self.l_g_gan_ema = torch.tensor(0.0, device=self.device)
         self.adaptive_d = False
@@ -1277,6 +1278,10 @@ class BaseModel:
         if self.opt.train.lq_noise_prob > 0:
             self.lq_noise = ColorNoise(
                 self.opt.train.lq_noise_prob, self.opt.train.lq_noise_sigma
+            ).to(self.device)
+        if self.opt.train.lq_halftone_prob > 0:
+            self.lq_halftone = RandomHalftone(
+                self.opt.train.lq_halftone_prob, self.opt.scale
             ).to(self.device)
         if self.opt.train.use_moa:
             self.batch_augment = BatchAugment(self.opt.scale, self.opt.train)

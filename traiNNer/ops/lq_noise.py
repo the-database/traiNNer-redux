@@ -1,5 +1,6 @@
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F  # noqa: N812
 
 from traiNNer.utils.diffjpeg import DiffJPEG
 
@@ -55,3 +56,91 @@ class ColorNoise(nn.Module):
             if lq.is_contiguous(memory_format=torch.channels_last)
             else torch.contiguous_format
         )
+
+
+class RandomHalftone(nn.Module):
+    """Replaces a random part of an LQ batch (RGB in [0, 1]) with a freshly printed-and-scanned look
+    of the GT: a CMYK halftone downscaled until its dots nearly vanish.
+
+    Per picked sample the dot spacing (0.6 to 1.3 LQ pixels), screen angle, sub-pixel offsets, black
+    generation and strength are random. As with offline halftone sets, the dots are drawn at a high
+    resolution (8x the LQ), downscaled, and the local average colour is matched to the GT's. Half of
+    the picked samples are then JPEG compressed at quality 75 to 100.
+    """
+
+    UP = 8
+
+    def __init__(self, prob: float, scale: int) -> None:
+        super().__init__()
+        if not 0 <= prob <= 1:
+            raise ValueError(f"lq_halftone_prob must be from 0 to 1, got {prob}")
+        self.prob = prob
+        self.scale = scale
+        self.jpeg = DiffJPEG(differentiable=False)
+        # paper-relative transmittance of the C, M, Y and K inks (Japan Color solids)
+        inks = [[0, 160, 233], [228, 0, 127], [255, 241, 0], [35, 24, 21]]
+        self.inks: Tensor
+        self.register_buffer("inks", torch.tensor(inks).float() / 255, False)
+        self.angles: Tensor
+        self.register_buffer("angles", torch.tensor([15.0, 45.0, 0.0, 75.0]), False)
+        # spot value below which a given share of the screen cell lies, so dots cover what they should
+        t = (torch.arange(256) + 0.5) / 256 * 2 * torch.pi
+        spot = (torch.cos(t)[:, None] + torch.cos(t)[None]).flatten().sort().values
+        self.cdf: Tensor
+        self.register_buffer("cdf", spot[::256].contiguous(), False)
+
+    @torch.no_grad()
+    def forward(self, lq: Tensor, gt: Tensor) -> Tensor:
+        n, c, h, w = lq.shape
+        if c != 3 or gt.shape != (n, 3, h * self.scale, w * self.scale):
+            raise ValueError(f"unexpected shapes: lq {lq.shape}, gt {gt.shape}")
+        pick = (torch.rand(n) < self.prob).nonzero().flatten().tolist()
+        if not pick:
+            return lq
+        out = lq.clone(memory_format=torch.preserve_format)
+        for i in pick:  # one at a time: the dots are drawn at 64x the LQ's pixel count
+            out[i] = self._halftone(gt[i : i + 1].float(), h, w)[0].to(lq.dtype)
+        return out
+
+    def _halftone(self, gt: Tensor, h: int, w: int) -> Tensor:
+        dev = gt.device
+
+        def u(lo: float, hi: float) -> Tensor:
+            return torch.empty((), device=dev).uniform_(lo, hi)
+
+        def resize(x: Tensor, size: tuple[int, int]) -> Tensor:
+            return F.interpolate(x, size, mode="bicubic", antialias=True)
+
+        size = (h * self.UP, w * self.UP)
+        big = resize(gt, size).clamp(0, 1)
+        cmy = 1 - big[0]
+        k = cmy.amin(0, keepdim=True) * u(0.3, 1)
+        ink = torch.cat(((cmy - k) / (1 - k).clamp(min=1e-3), k))
+        y = torch.arange(size[0], device=dev).float().view(1, -1, 1)
+        x = torch.arange(size[1], device=dev).float().view(1, 1, -1)
+        a = torch.deg2rad(self.angles + u(0, 90)).view(4, 1, 1)
+        freq = 2 * torch.pi / (u(0.6, 1.3) * self.UP)
+        off = torch.rand(2, 4, 1, 1, device=dev) * 2 * torch.pi
+        spot = torch.cos((x * a.cos() + y * a.sin()) * freq + off[0])
+        spot = spot + torch.cos((y * a.cos() - x * a.sin()) * freq + off[1])
+        level = self.cdf[(ink * 255).round().long().clamp(0, 255)]
+        dots = (spot < level).float()  # 4, H, W
+        dots = torch.where(ink < 1 / 510, 0.0, dots)
+        cover = 1 - dots[:, None] * (1 - self.inks.view(4, 3, 1, 1))
+        small = resize(cover.prod(0, keepdim=True), (h, w))
+        plain = resize(gt, (h, w))
+        d = small - plain
+        d = d - self._blur(d, 2.0)
+        res = (plain + d * u(0.2, 1)).clamp(0, 1)
+        if torch.rand(()) < 0.5:
+            res = self.jpeg(res, quality=u(75, 100).view(1)).clamp(0, 1)
+        return (res * 255).round() / 255
+
+    @staticmethod
+    def _blur(x: Tensor, sigma: float) -> Tensor:
+        r = min(int(3 * sigma), x.shape[-1] - 1, x.shape[-2] - 1)
+        t = torch.arange(-r, r + 1, device=x.device).float()
+        g = torch.exp(-(t**2) / (2 * sigma**2))
+        g = (g / g.sum()).expand(3, 1, -1)
+        x = F.pad(x, (r, r, r, r), mode="reflect")
+        return F.conv2d(F.conv2d(x, g[:, :, None], groups=3), g[..., None], groups=3)
