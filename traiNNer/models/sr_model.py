@@ -1147,6 +1147,9 @@ class SRModel(BaseModel):
         if self.current_iter != current_iter:
             self.set_current_iter(current_iter)
 
+        if self.lq_noise is not None:
+            self.lq = self.lq_noise(self.lq)
+
         n_samples = self.gt.shape[0]
 
         if self._cudagraph_new_update:

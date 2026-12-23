@@ -595,6 +595,19 @@ class TrainOptions(StrictStruct):
         ),
     ] = 100
 
+    lq_noise_prob: Annotated[
+        float,
+        Meta(
+            description="Chance for each LQ training image to get random colour noise (half of the time followed by JPEG compression), with the GT unchanged. Helps a restoration model remove noise its dataset doesn't contain. 0 turns it off."
+        ),
+    ] = 0
+    lq_noise_sigma: Annotated[
+        float,
+        Meta(
+            description="Upper limit of the strength of the `lq_noise_prob` noise: its luma standard deviation in 8-bit codes. The lower limit is 1."
+        ),
+    ] = 10
+
     eco: EcoOptions = field(default_factory=EcoOptions)
 
 
