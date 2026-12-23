@@ -607,6 +607,12 @@ class TrainOptions(StrictStruct):
             description="Upper limit of the strength of the `lq_noise_prob` noise: its luma standard deviation in 8-bit codes. The lower limit is 1."
         ),
     ] = 10
+    lq_noise_min_chroma: Annotated[
+        float,
+        Meta(
+            description="Leaves an image clean when its `lq_noise_prob` noise has a chroma to luma ratio under this, as JPEG compression can leave the noise almost grey. Keeps a model from learning to remove fine grey texture. 0 turns it off."
+        ),
+    ] = 0
 
     lq_halftone_prob: Annotated[
         float,

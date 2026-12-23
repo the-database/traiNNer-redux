@@ -1277,7 +1277,9 @@ class BaseModel:
         logger = get_root_logger()
         if self.opt.train.lq_noise_prob > 0:
             self.lq_noise = ColorNoise(
-                self.opt.train.lq_noise_prob, self.opt.train.lq_noise_sigma
+                self.opt.train.lq_noise_prob,
+                self.opt.train.lq_noise_sigma,
+                self.opt.train.lq_noise_min_chroma,
             ).to(self.device)
         if self.opt.train.lq_halftone_prob > 0:
             self.lq_halftone = RandomHalftone(

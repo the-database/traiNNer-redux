@@ -37,6 +37,23 @@ def test_color_noise_rejects_bad_settings(prob: float, sigma: float) -> None:
         ColorNoise(prob, sigma)
 
 
+def test_color_noise_min_chroma_drops_only_grey_noise() -> None:
+    x = torch.full((128, 3, 64, 64), 0.5)
+
+    def ratios(min_chroma: float) -> torch.Tensor:
+        torch.manual_seed(0)
+        d = ColorNoise(1.0, 10, min_chroma)(x) - x
+        y = (d * torch.tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)).sum(1, True)
+        c = (d - y)[:, ::2].std((2, 3)).mean(1)
+        return c / y.std((2, 3)).view(-1)  # nan where the image stayed clean
+
+    every, kept = ratios(0), ratios(0.35)
+    grey = every < 0.35
+    assert 0.1 < grey.float().mean() < 0.5
+    assert torch.equal(kept.isnan(), grey)
+    assert torch.equal(kept[~grey], every[~grey])
+
+
 def test_random_halftone_keeps_local_colour_and_varies() -> None:
     torch.manual_seed(0)
     gt = torch.tensor([0.8, 0.5, 0.4]).view(1, 3, 1, 1).expand(6, 3, 128, 128)

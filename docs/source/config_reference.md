@@ -690,6 +690,11 @@
   Upper limit of the strength of the `lq_noise_prob` noise: its luma standard deviation in 8-bit codes. The lower limit is 1.
 
   Type: float
+### lq_noise_min_chroma
+
+  Leaves an image clean when its `lq_noise_prob` noise has a chroma to luma ratio under this, as JPEG compression can leave the noise almost grey. Keeps a model from learning to remove fine grey texture. 0 turns it off.
+
+  Type: float
 ### lq_halftone_prob
 
   Chance for each LQ training image to be replaced with a downscaled CMYK halftone of its GT, made on the fly with random dot spacing, screen angle, resizing and JPEG quality. Gives a dataset of offline halftone LQs patterns that never repeat. Applied before `lq_noise_prob`. 0 turns it off.

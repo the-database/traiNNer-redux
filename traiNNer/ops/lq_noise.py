@@ -13,17 +13,22 @@ class ColorNoise(nn.Module):
     channels, softened by a Gaussian of up to 1 px and scaled to a luma std of 1 to `sigma_max` 8-bit
     codes. Half of the picked samples are then JPEG compressed at quality 75 to 95, and all of them
     are rounded to 8 bits. The noise has colour (JPEG can remove it when it is weak), which sets it apart from (nearly monochrome)
-    film grain that a dataset may want kept.
+    film grain that a dataset may want kept. JPEG and the shared noise can still leave noise that is almost
+    grey, which teaches a model to remove fine grey texture too: samples whose noise has a chroma to luma
+    ratio under `min_chroma` stay clean instead.
     """
 
-    def __init__(self, prob: float, sigma_max: float) -> None:
+    def __init__(self, prob: float, sigma_max: float, min_chroma: float = 0) -> None:
         super().__init__()
         if not 0 <= prob <= 1:
             raise ValueError(f"lq_noise_prob must be from 0 to 1, got {prob}")
         if sigma_max < 1:
             raise ValueError(f"lq_noise_sigma must be at least 1, got {sigma_max}")
+        if min_chroma < 0:
+            raise ValueError(f"lq_noise_min_chroma can't be negative, got {min_chroma}")
         self.prob = prob
         self.sigma_max = sigma_max
+        self.min_chroma = min_chroma
         self.luma: Tensor
         self.jpeg = DiffJPEG(differentiable=False)
         self.register_buffer(
@@ -48,10 +53,20 @@ class ColorNoise(nn.Module):
         noise = torch.fft.irfft2(torch.fft.rfft2(noise) * low, s=(h, w))
         std = (noise * self.luma).sum(1, keepdim=True).std((2, 3), keepdim=True)
         out = (x + noise / std * u(1, self.sigma_max) / 255).clamp(0, 1)
-        jpeg = self.jpeg(out, quality=u(75, 95).view(n)).clamp(0, 1)
-        out = torch.where(u(0, 1) < 0.5, jpeg, out)
+        quality = u(75, 95).view(n)
+        jpeg = self.jpeg(out, quality=quality).clamp(0, 1)
+        use_jpeg = u(0, 1) < 0.5
+        out = torch.where(use_jpeg, jpeg, out)
         out = (out * 255).round() / 255
-        out = torch.where(u(0, 1) < self.prob, out, x)
+        pick = u(0, 1) < self.prob
+        if self.min_chroma > 0:
+            # the noise alone: compared with the same image without it, compressed the same way
+            clean = torch.where(use_jpeg, self.jpeg(x, quality=quality).clamp(0, 1), x)
+            diff = out - clean
+            y = (diff * self.luma).sum(1, keepdim=True)
+            chroma = (diff - y)[:, ::2].std((2, 3)).mean(1).view(n, 1, 1, 1)
+            pick &= chroma >= self.min_chroma * y.std((2, 3), keepdim=True)
+        out = torch.where(pick, out, x)
         return out.to(lq.dtype).contiguous(
             memory_format=torch.channels_last
             if lq.is_contiguous(memory_format=torch.channels_last)
