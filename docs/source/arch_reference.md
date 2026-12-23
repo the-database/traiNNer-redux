@@ -856,6 +856,7 @@ chan_attn: false
 chan_blocks: 0
 chan_gate_init: 0.0
 trunk_keep: []
+base_blur: 0.0
 ```
 ### FlexNet
 #### flexnet

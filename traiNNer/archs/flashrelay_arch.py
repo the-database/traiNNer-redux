@@ -2119,6 +2119,7 @@ class FlashRelay(nn.Module):
         chan_blocks: int = 0,
         chan_gate_init: float = 0.0,
         trunk_keep: Sequence[Sequence[int]] = (),
+        base_blur: float = 0.0,
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2284,10 +2285,11 @@ class FlashRelay(nn.Module):
                 group.chan = nn.ModuleDict(
                     {str(n * (i + 1) // int(chan_blocks) - 1): ChannelBlock(self.dim, gate_init=chan_gate_init) for i in range(int(chan_blocks))}
                 )
+        self.base_blur = float(base_blur)
         self._init_args = (
             scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum), self.pu_zero_sum,
             self.grid_fix, int(grid_fix_pu), self.grid_fix_tent, self.grid_fix_out, bool(chan_attn),
-            int(chan_blocks), float(chan_gate_init), tuple(tuple(int(i) for i in g) for g in trunk_keep),
+            int(chan_blocks), float(chan_gate_init), tuple(tuple(int(i) for i in g) for g in trunk_keep), self.base_blur,
         )
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
         self.register_load_state_dict_pre_hook(_chan_attn_load_pre_hook)
@@ -2455,10 +2457,10 @@ class FlashRelay(nn.Module):
             # other version changes (to or from v3) rebuild the modules; traiNNer builds optimizers after loading
             (
                 scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum, pu_zero_sum, grid_fix, grid_fix_pu,
-                grid_fix_tent, grid_fix_out, chan_attn, chan_blocks, chan_gate_init, trunk_keep,
+                grid_fix_tent, grid_fix_out, chan_attn, chan_blocks, chan_gate_init, trunk_keep, base_blur,
             ) = self._init_args
             dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn, chan_blocks=chan_blocks, chan_gate_init=chan_gate_init, trunk_keep=trunk_keep)
+            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn, chan_blocks=chan_blocks, chan_gate_init=chan_gate_init, trunk_keep=trunk_keep, base_blur=base_blur)
             self._arch_version_locked = False
             self.to(dev)
         if sg_folded:  # both folds are idempotent
@@ -2882,8 +2884,18 @@ class FlashRelay(nn.Module):
 
         out = F.pixel_shuffle(out, self.scale)[:, :, : h * self.scale, : w * self.scale]
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            base = F.interpolate(x.float(), scale_factor=self.scale, mode="bicubic", align_corners=False)
-            return (self.out_hp(out.float()) + base.float()).to(x.dtype)
+            return (self.out_hp(out.float()) + self.output_base(x.float())).to(x.dtype)
+
+    def output_base(self, x: Tensor) -> Tensor:
+        """The bicubic upscale the network's output is added to (FP32), of the blurred input with `base_blur`."""
+        if self.base_blur:
+            r = math.ceil(3 * self.base_blur)
+            t = torch.arange(-r, r + 1, dtype=x.dtype, device=x.device)
+            k = torch.exp(-0.5 * (t / self.base_blur) ** 2)
+            k = (k / k.sum()).expand(3, 1, -1)
+            x = F.conv2d(F.pad(x, (r, r, r, r), mode="replicate"), k.unsqueeze(2), groups=3)
+            x = F.conv2d(x, k.unsqueeze(3), groups=3)
+        return F.interpolate(x, scale_factor=self.scale, mode="bicubic", align_corners=False)
 
     def out_hp(self, r: Tensor) -> Tensor:
         return _output_detail_highpass(r, self.grid_fix_out) if self.grid_fix_out else r
@@ -2953,6 +2965,7 @@ def flashrelay(
     chan_blocks: int = 0,
     chan_gate_init: float = 0.0,
     trunk_keep: Sequence[Sequence[int]] = (),
+    base_blur: float = 0.0,
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
 
@@ -2995,6 +3008,11 @@ def flashrelay(
     pay for channel blocks with window blocks. Kept blocks are renumbered, so checkpoints only load into the same
     layout. `chan_blocks` are then spread over the kept blocks.
 
+    `base_blur` (experiment): Gaussian sigma in LR pixels applied to the input of the bicubic upscale that the output
+    is added to (0 = off). Without it the network must cancel the input's noise exactly in that upscale; with it
+    the upscale only carries colours and gradients (which `grid_fix` outputs can't draw alone). Same state dict
+    layout; a checkpoint must be loaded with the value it was trained with.
+
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.
     """
@@ -3015,6 +3033,7 @@ def flashrelay(
         chan_blocks=chan_blocks,
         chan_gate_init=chan_gate_init,
         trunk_keep=trunk_keep,
+        base_blur=base_blur,
     )
 
 

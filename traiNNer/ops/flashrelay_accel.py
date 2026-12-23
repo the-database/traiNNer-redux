@@ -1228,5 +1228,4 @@ def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check:
 
     out = F.pixel_shuffle(out, model.scale)[:, :, : h * model.scale, : w * model.scale]
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
-        base = F.interpolate(x.float(), scale_factor=model.scale, mode="bicubic", align_corners=False)
-        return (model.out_hp(out.float()) + base.float()).to(x.dtype)
+        return (model.out_hp(out.float()) + model.output_base(x.float())).to(x.dtype)
