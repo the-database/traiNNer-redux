@@ -1188,6 +1188,66 @@ class ChannelBlock(nn.Module):
         return x + (self.ffn(self.norm2(x)) * (self.gate2 * self.gain)).to(x.dtype)
 
 
+class RestoreBlock(nn.Module):
+    """NAFNet's block (NCHW): depthwise conv, SimpleGate and channel weights from the image-wide mean, then a gated FFN."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim)
+        self.pw1 = nn.Conv2d(dim, dim * 2, 1)
+        self.dw = nn.Conv2d(dim * 2, dim * 2, 3, padding=1, groups=dim * 2)
+        self.sca = nn.Conv2d(dim, dim, 1)
+        self.pw2 = nn.Conv2d(dim, dim, 1)
+        self.gate1 = nn.Parameter(torch.ones(1, dim, 1, 1))
+        self.norm2 = nn.LayerNorm(dim)
+        self.pw3 = nn.Conv2d(dim, dim * 2, 1)
+        self.pw4 = nn.Conv2d(dim, dim, 1)
+        self.gate2 = nn.Parameter(torch.ones(1, dim, 1, 1))
+
+    @staticmethod
+    def _norm(norm: nn.LayerNorm, x: Tensor) -> Tensor:
+        return norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+    def forward(self, x: Tensor) -> Tensor:
+        a, b = self.dw(self.pw1(self._norm(self.norm1, x))).chunk(2, dim=1)
+        y = a * b
+        y = y * self.sca(y.float().mean((2, 3), keepdim=True).to(y.dtype))  # FP32 accumulation of the image-wide mean
+        x = x + (self.pw2(y) * self.gate1).to(x.dtype)
+        a, b = self.pw3(self._norm(self.norm2, x)).chunk(2, dim=1)
+        return x + (self.pw4(a * b) * self.gate2).to(x.dtype)
+
+
+class RestoreUNet(nn.Module):
+    """A small U-shaped branch beside the trunk (as GateR sets one beside its SR path), on the PU2 tokens' 1/2 and 1/4
+    grids (1/4 and 1/8 of the input), where noise averages out and context is cheap. NHWC in and out; its output is
+    added to the trunk state. Upsampling is bilinear, so stationary features can't stamp a fixed pattern."""
+
+    def __init__(self, dim: int, blocks: Sequence[int], deep_dim: int = 256) -> None:
+        super().__init__()
+        if len(blocks) != 3 or min(blocks) < 1:
+            raise ValueError(f"FlashRelay: restore_blocks needs 3 counts >= 1 (encoder, middle, decoder), got {list(blocks)}")
+        enc, mid, dec = (int(n) for n in blocks)
+        self.norm_in = nn.LayerNorm(dim)
+        self.down1 = nn.Conv2d(dim, dim, 2, stride=2)
+        self.enc = nn.Sequential(*(RestoreBlock(dim) for _ in range(enc)))
+        self.down2 = nn.Conv2d(dim, deep_dim, 2, stride=2)
+        self.mid = nn.Sequential(*(RestoreBlock(deep_dim) for _ in range(mid)))
+        self.up2 = nn.Conv2d(deep_dim, dim, 1)
+        self.dec = nn.Sequential(*(RestoreBlock(dim) for _ in range(dec)))
+        self.up1 = nn.Conv2d(dim, dim, 1)
+
+    def forward(self, x: Tensor) -> Tensor:
+        h, w = x.shape[1:3]
+        y = self.norm_in(x).permute(0, 3, 1, 2)
+        if h % 4 or w % 4:
+            y = F.pad(y, (0, -w % 4, 0, -h % 4), mode="replicate")
+        skip = self.enc(self.down1(y))
+        y = self.up2(self.mid(self.down2(skip)))
+        y = self.dec(skip + F.interpolate(y, scale_factor=2, mode="bilinear", align_corners=False))
+        y = F.interpolate(self.up1(y), scale_factor=2, mode="bilinear", align_corners=False)
+        return x + y[:, :, :h, :w].permute(0, 2, 3, 1).to(x.dtype)
+
+
 class FlashRelayGroup(nn.Module):
     """Residual group combining dense bifocal blocks, Flash-IET chains, and 3x3 conv residuals."""
 
@@ -2120,6 +2180,7 @@ class FlashRelay(nn.Module):
         chan_gate_init: float = 0.0,
         trunk_keep: Sequence[Sequence[int]] = (),
         base_blur: float = 0.0,
+        restore_blocks: Sequence[int] = (),
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2286,10 +2347,13 @@ class FlashRelay(nn.Module):
                     {str(n * (i + 1) // int(chan_blocks) - 1): ChannelBlock(self.dim, gate_init=chan_gate_init) for i in range(int(chan_blocks))}
                 )
         self.base_blur = float(base_blur)
+        # after trunk group 0, so the rest of the trunk and the side stream read the cleaned state
+        self.restore = RestoreUNet(self.dim, restore_blocks) if restore_blocks else None
         self._init_args = (
             scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum), self.pu_zero_sum,
             self.grid_fix, int(grid_fix_pu), self.grid_fix_tent, self.grid_fix_out, bool(chan_attn),
             int(chan_blocks), float(chan_gate_init), tuple(tuple(int(i) for i in g) for g in trunk_keep), self.base_blur,
+            tuple(int(n) for n in restore_blocks),
         )
         self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
         self.register_load_state_dict_pre_hook(_chan_attn_load_pre_hook)
@@ -2458,9 +2522,10 @@ class FlashRelay(nn.Module):
             (
                 scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum, pu_zero_sum, grid_fix, grid_fix_pu,
                 grid_fix_tent, grid_fix_out, chan_attn, chan_blocks, chan_gate_init, trunk_keep, base_blur,
+                restore_blocks,
             ) = self._init_args
             dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn, chan_blocks=chan_blocks, chan_gate_init=chan_gate_init, trunk_keep=trunk_keep, base_blur=base_blur)
+            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn, chan_blocks=chan_blocks, chan_gate_init=chan_gate_init, trunk_keep=trunk_keep, base_blur=base_blur, restore_blocks=restore_blocks)
             self._arch_version_locked = False
             self.to(dev)
         if sg_folded:  # both folds are idempotent
@@ -2699,6 +2764,8 @@ class FlashRelay(nn.Module):
                 state = group(state, use_check=check)
             if self.chan_attn is not None:
                 state = self.chan_attn[g_idx](state)
+            if g_idx == 0 and self.restore is not None:
+                state = self.restore(state)
             if g_idx == 0:
                 s_state = self.cross_g0(s_state, state.to(lowp_dtype) if protect else state)
             elif g_idx == 2:
@@ -2966,6 +3033,7 @@ def flashrelay(
     chan_gate_init: float = 0.0,
     trunk_keep: Sequence[Sequence[int]] = (),
     base_blur: float = 0.0,
+    restore_blocks: Sequence[int] = (),
 ) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
 
@@ -3013,6 +3081,9 @@ def flashrelay(
     the upscale only carries colours and gradients (which `grid_fix` outputs can't draw alone). Same state dict
     layout; a checkpoint must be loaded with the value it was trained with.
 
+    `restore_blocks` (experiment): [encoder, middle, decoder] block counts of a small NAFNet-style U-shaped branch at 1/4
+    and 1/8 of the input resolution, added to the trunk state after group 0 (empty = off). For training from scratch.
+
     `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
     qk_norm, rms_cond, spectral, ln, wn.
     """
@@ -3034,6 +3105,7 @@ def flashrelay(
         chan_gate_init=chan_gate_init,
         trunk_keep=trunk_keep,
         base_blur=base_blur,
+        restore_blocks=restore_blocks,
     )
 
 

@@ -973,6 +973,8 @@ def trunk(model: Any, first: Tensor, ctx: dict[str, Any], check: bool, helpers: 
         )
         if model.chan_attn is not None:
             state = model.chan_attn[g_idx](state)
+        if g_idx == 0 and model.restore is not None:
+            state = model.restore(state)
         if g_idx == 0:
             s_state = _fast_phase_crossing(model.cross_g0, s_state, state.to(lowp_dtype) if protect else state, helpers)
         elif g_idx == 2:

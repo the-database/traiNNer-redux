@@ -380,14 +380,31 @@ def test_flashrelay_base_blur_keeps_gradients_and_drops_noise() -> None:
         torch.testing.assert_close(m.eval()(ramp), a, rtol=0, atol=1e-6)
 
 
+def test_flashrelay_restore_branch_has_no_fixed_pattern_and_any_size() -> None:
+    from traiNNer.archs.flashrelay_arch import RestoreUNet
+
+    torch.manual_seed(0)
+    net = RestoreUNet(128, [1, 2, 1])
+    flat = torch.randn(1, 1, 1, 128).expand(1, 64, 64, 128)
+    with torch.no_grad():
+        y = (net(flat) - flat)[:, 24:-24, 24:-24]
+        torch.testing.assert_close(y, y[:, :1, :1].expand_as(y), rtol=0, atol=1e-5)
+        assert y.abs().mean() > 1e-3  # the branch is open from the start
+        m = _swapped(restore_blocks=[1, 2, 1]).eval()
+        assert m(torch.rand(1, 3, 70, 90)).shape == (1, 3, 140, 180)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_flashrelay_trunk_keep_accel_matches_the_reference() -> None:
+@pytest.mark.parametrize("extra", [{"base_blur": 3.0}, {"restore_blocks": [1, 2, 1]}])
+def test_flashrelay_trunk_keep_accel_matches_the_reference(
+    extra: dict[str, Any],
+) -> None:
     from traiNNer.ops import flashrelay_accel as accel
 
     if not accel.ensure_loaded(allow_jit=False):
         pytest.skip("FlashRelay CUDA kernels not built")
     torch.manual_seed(0)
-    m = _swapped(grid_fix=15, grid_fix_pu=7, base_blur=3.0).cuda().train()
+    m = _swapped(grid_fix=15, grid_fix_pu=7, **extra).cuda().train()
     with torch.no_grad():  # the initial network outputs plain bicubic
         for p in m.parameters():
             p.add_(torch.randn_like(p) * 0.01)
