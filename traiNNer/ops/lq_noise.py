@@ -59,13 +59,14 @@ class ColorNoise(nn.Module):
 
 
 class RandomHalftone(nn.Module):
-    """Replaces a random part of an LQ batch (RGB in [0, 1]) with a freshly printed-and-scanned look
-    of the GT: a CMYK halftone downscaled until its dots nearly vanish.
+    """Replaces a random part of an LQ batch (RGB in [0, 1]) with a halftone made from the GT, as a
+    print that was scanned and downscaled until its dots nearly vanish.
 
-    Per picked sample the dot spacing (0.6 to 1.3 LQ pixels), screen angle, sub-pixel offsets, black
-    generation and strength are random. As with offline halftone sets, the dots are drawn at a high
-    resolution (8x the LQ), downscaled, and the local average colour is matched to the GT's. Half of
-    the picked samples are then JPEG compressed at quality 75 to 100.
+    Follows a common offline recipe: draw CMYK dots at a high resolution (8x the LQ) with the default
+    screen angles of Photoshop's Color Halftone, downscale in two steps (the first by a random factor)
+    with random filters, JPEG compress at quality 50 to 99, and match the local average colour to the
+    GT's. Unlike offline files, the dot spacing (0.6 to 1.3 LQ pixels), the rotation of the whole
+    screen, the dot positions and the black generation are also random, so no pattern repeats.
     """
 
     UP = 8
@@ -77,12 +78,16 @@ class RandomHalftone(nn.Module):
         self.prob = prob
         self.scale = scale
         self.jpeg = DiffJPEG(differentiable=False)
+        self.luma: Tensor
+        self.register_buffer(
+            "luma", torch.tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1), False
+        )
         # paper-relative transmittance of the C, M, Y and K inks (Japan Color solids)
         inks = [[0, 160, 233], [228, 0, 127], [255, 241, 0], [35, 24, 21]]
         self.inks: Tensor
         self.register_buffer("inks", torch.tensor(inks).float() / 255, False)
         self.angles: Tensor
-        self.register_buffer("angles", torch.tensor([15.0, 45.0, 0.0, 75.0]), False)
+        self.register_buffer("angles", torch.tensor([108.0, 162.0, 90.0, 45.0]), False)
         # spot value below which a given share of the screen cell lies, so dots cover what they should
         t = (torch.arange(256) + 0.5) / 256 * 2 * torch.pi
         spot = (torch.cos(t)[:, None] + torch.cos(t)[None]).flatten().sort().values
@@ -127,18 +132,35 @@ class RandomHalftone(nn.Module):
         dots = (spot < level).float()  # 4, H, W
         dots = torch.where(ink < 1 / 510, 0.0, dots)
         cover = 1 - dots[:, None] * (1 - self.inks.view(4, 3, 1, 1))
-        small = resize(cover.prod(0, keepdim=True), (h, w))
-        plain = resize(gt, (h, w))
-        d = small - plain
-        d = d - self._blur(d, 2.0)
-        res = (plain + d * u(0.2, 1)).clamp(0, 1)
-        if torch.rand(()) < 0.5:
-            res = self.jpeg(res, quality=u(75, 100).view(1)).clamp(0, 1)
+        small = cover.prod(0, keepdim=True)
+        f = float(torch.empty(()).uniform_(1 / 6, 0.9)) * self.UP
+        small = self._resample(small, (round(h * f), round(w * f)))
+        small = self._resample(small, (h, w)).clamp(0, 1)
+        # JPEG for the luma only: DiffJPEG's chroma is always 4:2:0 and coarsely quantized, which would
+        # wipe out the dots' colour. The chroma is subsampled below instead, as the offline sets do.
+        chroma = small - (small * self.luma).sum(1, keepdim=True)
+        small = (self.jpeg(small, quality=u(50, 99).view(1)) * self.luma).sum(1, True)
+        half = F.avg_pool2d(chroma, 2, ceil_mode=True)
+        mode = "nearest" if torch.rand(()) < 0.5 else "bilinear"
+        small = small + F.interpolate(half, scale_factor=2, mode=mode)[:, :, :h, :w]
+        d = small - resize(gt, (h, w))
+        res = (small - self._blur(d, 2.0)).clamp(0, 1)
         return (res * 255).round() / 255
+
+    def _resample(self, x: Tensor, size: tuple[int, int]) -> Tensor:
+        """Resize with a random filter: bilinear, or bicubic that is plain, smoother or sharper."""
+        kind = int(torch.randint(4, ()))
+        mode = "bilinear" if kind == 0 else "bicubic"
+        y = F.interpolate(x, size, mode=mode, antialias=True)
+        if kind == 1:
+            y = self._blur(y, 0.4)
+        elif kind == 2:
+            y = y + 0.4 * (y - self._blur(y, 0.6))
+        return y
 
     @staticmethod
     def _blur(x: Tensor, sigma: float) -> Tensor:
-        r = min(int(3 * sigma), x.shape[-1] - 1, x.shape[-2] - 1)
+        r = min(max(int(3 * sigma), 1), x.shape[-1] - 1, x.shape[-2] - 1)
         t = torch.arange(-r, r + 1, device=x.device).float()
         g = torch.exp(-(t**2) / (2 * sigma**2))
         g = (g / g.sum()).expand(3, 1, -1)

@@ -692,7 +692,7 @@
   Type: float
 ### lq_halftone_prob
 
-  Chance for each LQ training image to be replaced with a downscaled CMYK halftone of its GT, made on the fly with random dot spacing, angle and strength. Gives a dataset of offline halftone LQs patterns that never repeat. Applied before `lq_noise_prob`. 0 turns it off.
+  Chance for each LQ training image to be replaced with a downscaled CMYK halftone of its GT, made on the fly with random dot spacing, screen angle, resizing and JPEG quality. Gives a dataset of offline halftone LQs patterns that never repeat. Applied before `lq_noise_prob`. 0 turns it off.
 
   Type: float
 
