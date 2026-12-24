@@ -137,10 +137,7 @@ def main() -> None:
     sources = [
         str(here / "binding.cpp"),
         str(here / "norm_ffn_kernels.cu"),
-        str(here / "norm_ffn_w64_kernels.cu"),
         str(here / "attn_pack_kernels.cu"),
-        str(here / "linear_kernels.cu"),
-        str(here / "window_attn_kernels.cu"),
     ]
     # Include pip-bundled nvidia/*/include dirs (e.g. cusparse.h on minimal CUDA containers).
     # On Windows, link cublasLt.lib explicitly; on Linux, PyTorch's libtorch_cuda.so already loads

@@ -1,30 +1,33 @@
-"""FlashRelay: dual-origin bifocal super-resolution Transformer with tile-routed context.
+"""FlashRelay: dual-origin bifocal super-resolution Transformer with contour reconstruction.
 
 RGB input (B, 3, H, W) produces (B, 3, 2*H, 2*W) for scale=2. The model packs 2x2
 input neighborhoods into two half-resolution PixelUnshuffle-2 (PU2) streams at origins
 (0, 0) and (1, 1), combines W8+W32 bifocal attention with stationary 2D Fourier bias,
-adds nine tile-routed Flash-IET blocks and one regional Flash-ATD block, and refines
-high-frequency structure through a two-block exit tower and Haar phase head.
+adds nine tile-routed Flash-IET blocks and one regional Flash-ATD block, refines the
+joint synthesis state through two serial refinement blocks, and decodes directly on the
+native image lattice with an affine-locked luminance and chroma-anchored transport head.
 
 Model geometry:
     Width           128 channels (4 heads: d_qk=24 + 8 Fourier dims, d_v=32; FFN 128)
     Trunk (G0-G4)   33 blocks across 5 groups: depths (7, 6, 7, 6, 7)
     Synthesis (G5)  13 blocks with a 3-tap residual readout
-    Exit tower      2 blocks feeding a luma/chroma-separated Haar sub-pixel detail head
-    Total           48 active blocks (8.763M folded parameters; 8.765M legacy v1)
+    Refinement      2 serial BifocalBlocks on the joint synthesis state
+    Reconstruction  Single native-lattice ContourHead (direct affine-locked luma +
+                    signed opponent-chroma transport anchored to local input color)
+    Total           48 active blocks (8,527,745 raw trainable / 8,512,385 folded params)
 
 Training and export:
     Low-fan-in structural weights (3x3 depthwise convs, far Fourier amplitudes, and
     stem_full) use SlowGain x4 reparameterization during training (exact identity at
-    step 0), paired with smooth positive gain bounds and Schatten-8 spectral caps.
-    Before inference or export, call `prepare_for_export()` on an eval copy to fold
-    all SlowGain factors, gain bounds, spectral caps, weight norms, and detail-head
-    branches losslessly into plain tensors. Keep the unfolded checkpoint for training.
+    step 0), paired with smooth strictly positive (0.1, 2.5) gain bounds and Schatten-8
+    spectral caps. Before inference or export, call `prepare_for_export()` on a private
+    eval copy to fold all SlowGain factors, gain bounds, spectral caps, and weight norms
+    losslessly into plain tensors. Keep the raw unfused checkpoint for training.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from functools import partial
 import math
@@ -118,24 +121,20 @@ _SQRT_2 = math.sqrt(2.0)
 _SQRT_7_8 = math.sqrt(7.0 / 8.0)
 _SQRT_1_8 = math.sqrt(1.0 / 8.0)
 _SLOW_GAIN = 4.0
-_V2_GAIN_SPAN = 1.5
-_V2_RESIDUAL_RHO = 2.0
-_V2_TAIL_RHO = 4.0
-_V3_GAIN_LO = 0.1
-_V3_GAIN_HI = 2.5
-_V3_GAIN_SPAN = _V3_GAIN_HI - _V3_GAIN_LO
-_V3_GAIN_INV_SLOPE = 1.0 / 0.5625
-_V3_GAIN_BIAS = math.log(0.6)
-_V3_CHART_E_RHO = 8.0
-_V3_ATD_GATE_BOUND = 3.0
-_V3_ATD_TAU_MAX = 16.0
-_V3_ATD_TAU_INIT = math.log(4.0 / (_V3_ATD_TAU_MAX - 4.0))
-_V3_TAIL_LINEAR_BLEND = 0.25
-_V3_SMOOTH_Q_SPECS: dict[tuple[int, int], int] = {(1, 2): 0}
-
-# High-gain legacy v1 blocks protected in full FP32 during low-precision training (train-only).
-_FP32_G0_BLOCKS: frozenset[int] = frozenset((0, 1, 2))
-_FP32_G5_BLOCKS: frozenset[int] = frozenset((0,))
+_DEFAULT_GAIN_SPAN = 1.5
+_RESIDUAL_SPECTRAL_CAP = 2.0
+_TAIL_SPECTRAL_CAP = 4.0
+_GAIN_LO = 0.1
+_GAIN_HI = 2.5
+_GAIN_SPAN = _GAIN_HI - _GAIN_LO
+_GAIN_INV_SLOPE = 1.0 / 0.5625
+_GAIN_BIAS = math.log(0.6)
+_CHART_SPECTRAL_CAP = 8.0
+_ATD_GATE_BOUND = 3.0
+_ATD_TAU_MAX = 16.0
+_ATD_TAU_INIT = math.log(4.0 / (_ATD_TAU_MAX - 4.0))
+_TAIL_LINEAR_BLEND = 0.25
+_SMOOTH_Q_SPECS: dict[tuple[int, int], int] = {(1, 2): 0}
 
 # Trunk groups G0-G4: per-block (n_near, near_shift, far_shift); 33 blocks total.
 _TRUNK_SPECS: tuple[tuple[tuple[int, int, bool], ...], ...] = (
@@ -249,83 +248,82 @@ def _ln_noaffine_fp32(x: Tensor) -> Tensor:
         return F.layer_norm(x.float(), (x.shape[-1],), None, None, 1e-5)
 
 
-def _rms_cond_nhwc(x: Tensor) -> Tensor:
-    """Affine-free bounded RMS conditioning R(x) = x / sqrt(1 + mean(x^2)) in FP32 (NHWC)."""
+def _rms_cond_nhwc(x: Tensor, alpha: Tensor | None = None) -> Tensor:
+    """Affine-free bounded RMS conditioning R(x) = x / sqrt(1 + a * mean(x^2)) in FP32 (NHWC)."""
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
         xf = x.float()
-        y = xf * torch.rsqrt(1.0 + xf.square().mean(dim=-1, keepdim=True))
+        m2 = xf.square().mean(dim=-1, keepdim=True)
+        if alpha is not None:
+            m2 = m2 * alpha.to(device=xf.device, dtype=torch.float32)
+        y = xf * torch.rsqrt(1.0 + m2)
     return y.to(x.dtype)
 
 
-def _rms_cond_nchw(x: Tensor) -> Tensor:
-    """Affine-free bounded RMS conditioning R(x) = x / sqrt(1 + mean(x^2)) in FP32 (NCHW)."""
+def _rms_cond_nchw(x: Tensor, alpha: Tensor | None = None) -> Tensor:
+    """Affine-free bounded RMS conditioning R(x) = x / sqrt(1 + a * mean(x^2)) in FP32 (NCHW)."""
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
         xf = x.float()
-        y = xf * torch.rsqrt(1.0 + xf.square().mean(dim=1, keepdim=True))
+        m2 = xf.square().mean(dim=1, keepdim=True)
+        if alpha is not None:
+            m2 = m2 * alpha.to(device=xf.device, dtype=torch.float32)
+        y = xf * torch.rsqrt(1.0 + m2)
     return y.to(x.dtype)
 
 
-def _qk_bound_norm(qkvg: Tensor) -> Tensor:
+def _qk_bound_norm(qkvg: Tensor, alpha: Tensor | None = None) -> Tensor:
     """Per-token, per-head bounded Q/K content normalization before Fourier concat and IET routing."""
     qk = qkvg[..., :192]
     vg = qkvg[..., 192:]
     with torch.amp.autocast(device_type=qkvg.device.type, enabled=False):
         qkf = qk.float().view(*qk.shape[:-1], 8, 24)
-        inv = _SQRT_2 * torch.rsqrt(1.0 + qkf.square().mean(dim=-1, keepdim=True))
+        m2 = qkf.square().mean(dim=-1, keepdim=True)
+        if alpha is not None:
+            a = alpha.to(device=qkf.device, dtype=torch.float32)
+            inv = torch.sqrt(1.0 + a) * torch.rsqrt(1.0 + a * m2)
+        else:
+            inv = _SQRT_2 * torch.rsqrt(1.0 + m2)
         qk_hat = (qkf * inv).reshape_as(qk).to(qkvg.dtype)
     return torch.cat((qk_hat, vg), dim=-1)
 
 
-def _apply_q_gain(qkvg: Tensor, p: Tensor) -> Tensor:
-    """Experimental: scale each head's normalized Q (the first 96 channels, 4 heads of 24) by
-    4**tanh(p), in (1/4, 4) and 1 at init."""
-    q, rest = qkvg[..., :96], qkvg[..., 96:]
-    g = torch.pow(4.0, torch.tanh(p.float())).to(q.dtype)
-    q = (q.unflatten(-1, (4, 24)) * g[:, None]).flatten(-2)
-    return torch.cat((q, rest), dim=-1)
+def _pos_bound_gain(g: Tensor, hi: Tensor | None = None) -> Tensor:
+    """Strictly positive smooth gain bound in (0.1, hi) with exact f(1)=1, f'(1)=1."""
+    if hi is None:
+        return _GAIN_LO + _GAIN_SPAN * torch.sigmoid((g - 1.0) * _GAIN_INV_SLOPE + _GAIN_BIAS)
+    hi_f = hi.to(device=g.device, dtype=torch.float32)
+    span = hi_f - _GAIN_LO
+    p = (1.0 - _GAIN_LO) / span
+    bias = torch.log(p / (1.0 - p))
+    inv_slope = 1.0 / (span * p * (1.0 - p))
+    return _GAIN_LO + span * torch.sigmoid((g - 1.0) * inv_slope + bias)
 
 
-def _q_gain_load_pre_hook(module: nn.Module, state_dict: dict[str, Any], prefix: str, *_args: Any) -> None:
-    """Keep `qk_gain` checkpoints and models matched on every load path, strict or not, also when
-    this model is a submodule (e.g. an RVSR backbone). A checkpoint with per-head Q gains is refused
-    by a model without them (dropping them would silently change the function); a checkpoint
-    without them loads into a model with them as gain 1 (q_gain = 0), which is the same function."""
-    own = {n: p for n, p in module.named_parameters() if n.endswith("q_gain")}
-    theirs = [k for k in state_dict if k.startswith(prefix) and k.endswith(".q_gain")]
-    if theirs and not own:
-        raise ValueError(
-            f"{type(module).__name__}: the checkpoint was trained with qk_gain ({len(theirs)} per-head Q "
-            "gains) but this model has none; build it with `qk_gain: true`."
-        )
-    if own and not theirs:
-        for n, p in own.items():
-            state_dict[prefix + n] = torch.zeros_like(p)
+def _pos_bound_gain_inv(w_eff: Tensor, hi: float = _GAIN_HI) -> Tensor:
+    """Exact closed-form inverse of `_pos_bound_gain` for `w_eff` in `(0.1, hi)`."""
+    span = float(hi) - _GAIN_LO
+    p = (1.0 - _GAIN_LO) / span
+    bias = math.log(p / (1.0 - p))
+    slope = span * p * (1.0 - p)
+    u = ((w_eff.float() - _GAIN_LO) / span).clamp(1e-6, 1.0 - 1e-6)
+    return 1.0 + slope * (torch.logit(u) - bias)
 
 
-def _chan_attn_load_pre_hook(module: nn.Module, state_dict: dict[str, Any], prefix: str, *_args: Any) -> None:
-    """A checkpoint without channel attention loads into a model with it at its zero-output init (the same
-    function). The reverse fails the strict load on the extra keys."""
-    new = re.compile(r"chan_attn\.|groups\.\d+\.chan\.")
-    own = {n: p for n, p in module.named_parameters() if new.match(n)}
-    if own and not any(k.startswith(prefix) and new.match(k[len(prefix):]) for k in state_dict):
-        if any(isinstance(m, ChannelBlock) and m.gate_init for m in module.modules()):
-            raise ValueError("chan_gate_init > 0 is for training from scratch; this checkpoint has no channel blocks.")
-        for n, p in own.items():
-            state_dict[prefix + n] = p.detach().clone()
-
-
-def _pos_bound_gain(g: Tensor) -> Tensor:
-    """Strictly positive smooth gain bound in (0.1, 2.5) with exact f(1)=1, f'(1)=1."""
-    return _V3_GAIN_LO + _V3_GAIN_SPAN * torch.sigmoid((g - 1.0) * _V3_GAIN_INV_SLOPE + _V3_GAIN_BIAS)
-
-
-def _tail_act(x: Tensor, linear_blend: float) -> Tensor:
+def _tail_act(x: Tensor, linear_blend: float | Tensor) -> Tensor:
+    if isinstance(linear_blend, Tensor):
+        lb = linear_blend.to(device=x.device, dtype=x.dtype)
+        return (1.0 - lb) * F.gelu(x) + lb * x
     if linear_blend == 0.0:
         return F.gelu(x)
     return (1.0 - linear_blend) * F.gelu(x) + linear_blend * x
 
 
-def _apply_smooth_q_w32(qkvg: Tensor, y: Tensor, gate_lin: nn.Linear, head_idx: int) -> Tensor:
+def _apply_smooth_q_w32(
+    qkvg: Tensor,
+    y: Tensor,
+    gate_lin: nn.Linear,
+    head_idx: int,
+    gate_scale: Tensor | None = None,
+) -> Tensor:
     """Blend one non-shifted W32 head's queries with its mirror-padded 32x32 window mean."""
     bsz, h, w, _ = qkvg.shape
     c0 = head_idx * 24
@@ -351,42 +349,74 @@ def _apply_smooth_q_w32(qkvg: Tensor, y: Tensor, gate_lin: nn.Linear, head_idx: 
                 gate_lin.bias.float() if gate_lin.bias is not None else None,
             )
         )
+        if gate_scale is not None:
+            lam = lam * gate_scale.to(device=lam.device, dtype=torch.float32)
         q_new = ((1.0 - lam) * q_h.float() + lam * q_bar_full).to(qkvg.dtype)
     return torch.cat((qkvg[..., :c0], q_new, qkvg[..., c1:]), dim=-1)
 
 
-def _spectral_bound_weight(w_raw: Tensor, rho: float) -> Tensor:
+def _schatten8_conv_norm(w: Tensor) -> Tensor:
+    """Overflow-proof Schatten-8 operator norm upper bound U(W) = sqrt(kh*kw) * ||W||_{S8}."""
+    wf = w.float()
+    k = math.sqrt(float(wf.shape[2] * wf.shape[3]))
+    mat = wf.reshape(wf.shape[0], -1)
+    scale = mat.abs().amax().clamp_min(1e-12)
+    ms = mat / scale
+    gram = ms @ ms.t()
+    g2 = gram @ gram
+    return (k * scale) * g2.square().sum().clamp_min(1e-30).pow(0.125)
+
+
+def _schatten8_linear_norm(w: Tensor) -> Tensor:
+    """Overflow-proof Schatten-8 norm ||W||_{S8} for 2D linear weights."""
+    wf = w.float()
+    scale = wf.abs().amax().clamp_min(1e-12)
+    ms = wf / scale
+    gram = (ms.t() @ ms) if ms.shape[0] > ms.shape[1] else (ms @ ms.t())
+    g2 = gram @ gram
+    return scale * g2.square().sum().clamp_min(1e-30).pow(0.125)
+
+
+def _spectral_bound_weight(w_raw: Tensor, rho: float | Tensor) -> Tensor:
     """Smooth, overflow-proof Schatten-8 spectral cap ||Conv_W||_{2->2} <= rho (folded at export)."""
     with torch.amp.autocast(device_type=w_raw.device.type, enabled=False):
         wf = w_raw.float()
-        k = math.sqrt(float(wf.shape[2] * wf.shape[3]))
-        mat = wf.reshape(wf.shape[0], -1)
-        scale = mat.abs().amax().clamp_min(1e-12)
-        ms = mat / scale
-        gram = ms @ ms.t()
-        g2 = gram @ gram
-        u = (k * scale) * g2.square().sum().clamp_min(1e-30).pow(0.125)
-        r = u / float(rho)
+        u = _schatten8_conv_norm(wf)
+        rho_f = rho.to(device=wf.device, dtype=torch.float32) if isinstance(rho, Tensor) else float(rho)
+        r = u / rho_f
         m = torch.maximum(torch.ones_like(r), r)
         denom = m * ((1.0 / m).pow(8) + (r / m).pow(8)).pow(0.125)
         w_eff = wf / denom
     return w_eff.to(w_raw.dtype)
 
 
-def _spectral_bound_linear_weight(w_raw: Tensor, rho: float) -> Tensor:
+def _spectral_bound_linear_weight(w_raw: Tensor, rho: float | Tensor) -> Tensor:
     """Smooth, overflow-proof Schatten-8 spectral cap ||W||_2 <= rho for 2D linear weights."""
     with torch.amp.autocast(device_type=w_raw.device.type, enabled=False):
         wf = w_raw.float()
-        scale = wf.abs().amax().clamp_min(1e-12)
-        ms = wf / scale
-        gram = (ms.t() @ ms) if ms.shape[0] > ms.shape[1] else (ms @ ms.t())
-        g2 = gram @ gram
-        u = scale * g2.square().sum().clamp_min(1e-30).pow(0.125)
-        r = u / float(rho)
+        u = _schatten8_linear_norm(wf)
+        rho_f = rho.to(device=wf.device, dtype=torch.float32) if isinstance(rho, Tensor) else float(rho)
+        r = u / rho_f
         m = torch.maximum(torch.ones_like(r), r)
         denom = m * ((1.0 / m).pow(8) + (r / m).pow(8)).pow(0.125)
         w_eff = wf / denom
     return w_eff.to(w_raw.dtype)
+
+
+def _spectral_bound_weight_inv(w_eff: Tensor, rho: float) -> Tensor:
+    """Exact closed-form inverse of `_spectral_bound_weight` for `U(w_eff) < rho`."""
+    wf = w_eff.float()
+    u = _schatten8_conv_norm(wf)
+    r = (u / float(rho)).clamp(0.0, 0.999)
+    return (wf / (1.0 - r.pow(8)).clamp_min(1e-12).pow(0.125)).to(w_eff.dtype)
+
+
+def _spectral_bound_linear_weight_inv(w_eff: Tensor, rho: float) -> Tensor:
+    """Exact closed-form inverse of `_spectral_bound_linear_weight` for `U(w_eff) < rho`."""
+    wf = w_eff.float()
+    u = _schatten8_linear_norm(wf)
+    r = (u / float(rho)).clamp(0.0, 0.999)
+    return (wf / (1.0 - r.pow(8)).clamp_min(1e-12).pow(0.125)).to(w_eff.dtype)
 
 
 class LayerNorm32(nn.LayerNorm):
@@ -527,10 +557,9 @@ class BifocalBlock(nn.Module):
         self.far_shift = far_shift
         self.scale = 1.0 / math.sqrt(self.qk_dim)
         self.qk_norm = bool(qk_norm)
-        self.q_gain: nn.Parameter | None = None
         self.bounded_wn = bool(bounded_wn)
         self.pos_bound = bool(pos_bound)
-        self.wn_span = float(_V2_GAIN_SPAN)
+        self.wn_span = float(_DEFAULT_GAIN_SPAN)
         if smooth_q_far_head is not None:
             sqh = int(smooth_q_far_head)
             if self.n_far <= 0 or self.far_shift or not (0 <= sqh < self.n_far):
@@ -565,7 +594,7 @@ class BifocalBlock(nn.Module):
         g = self.wn_gain.float()
         if self.bounded_wn:
             if self.pos_bound:
-                return _pos_bound_gain(g)
+                return _pos_bound_gain(g, getattr(self, "_bridge_wn_hi", None))
             span = float(self.wn_span)
             return 1.0 + span * torch.tanh((g - 1.0) / span)
         wn_scale = float(getattr(self, "wn_scale", 1.0))
@@ -583,8 +612,7 @@ class BifocalBlock(nn.Module):
             w_gate = wf[320:448] * (g[192:320] / torch.linalg.vector_norm(wf[320:448], dim=1).clamp_min(1e-6)).unsqueeze(1)
             w_eff = torch.cat((w_qk, wf[192:320], w_gate), dim=0).to(w.dtype)
             qkvg = F.linear(y, w_eff, self.qkvg.bias)
-        out = _qk_bound_norm(qkvg) if self.qk_norm else qkvg
-        return _apply_q_gain(out, self.q_gain) if self.q_gain is not None else out
+        return _qk_bound_norm(qkvg, getattr(self, "_bridge_qk_a", None)) if self.qk_norm else qkvg
 
     def attention(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         if not self.training:
@@ -662,7 +690,13 @@ class BifocalBlock(nn.Module):
         y = self.norm1(x)
         qkvg = self._project_qkvg(y)
         if self.smooth_q_gate is not None and self.smooth_q_far_head is not None:
-            qkvg = _apply_smooth_q_w32(qkvg, y, self.smooth_q_gate, self.n_near + self.smooth_q_far_head)
+            qkvg = _apply_smooth_q_w32(
+                qkvg,
+                y,
+                self.smooth_q_gate,
+                self.n_near + self.smooth_q_far_head,
+                getattr(self, "_bridge_sq_scale", None),
+            )
         q_all, k_all, v_all, gate = qkvg.split((96, 96, 128, 128), dim=-1)
         if self.n_far == 0:
             o = self._attend_near(q_all, k_all, v_all, h, w)
@@ -761,6 +795,15 @@ def _pool_tile_descriptors(q_t: Tensor, k_t: Tensor) -> tuple[Tensor, Tensor]:
 
 
 @torch.no_grad()
+def _fp32_lex_key(score: Tensor, tile_id: Tensor) -> Tensor:
+    """Order-preserving int64 key for exact lexicographic `(score_fp32 DESC, tile_id ASC)`."""
+    sf = (score.float() + 0.0).contiguous()
+    bits = sf.view(torch.int32)
+    ordered = torch.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
+    return (ordered.to(torch.int64) << 31) - tile_id.to(torch.int64)
+
+
+@torch.no_grad()
 def _select_top3_lex(
     dq: Tensor,
     dk: Tensor,
@@ -768,9 +811,10 @@ def _select_top3_lex(
     tw: int,
     loc_lambda: float,
     *,
-    exact_ties: bool = False,
+    exact_ties: bool = True,
 ) -> Tensor:
-    """Deterministic top-3 donor tile selection with lexicographic tie-breaking plus self."""
+    """Deterministic top-3 donor tile selection with exact lexicographic tie-breaking plus self."""
+    del exact_ties
     bsz, nf, nt, n_cand = cand_ids.shape
     dev = cand_ids.device
     valid = cand_ids >= 0
@@ -792,14 +836,10 @@ def _select_top3_lex(
     qy, qx = (q_self // tw).float(), (q_self % tw).float()
     ky, kx = (safe_ids // tw).float(), (safe_ids % tw).float()
     dist = torch.sqrt((ky - qy).square() + (kx - qx).square() + 1e-12) * (1.0 / 16.0)
-    if exact_ties:
-        # In FP32, 1e-6 / nt can fall below ULP(1.0) on tied unit-cosine donors.
-        score = dots.double() - loc_lambda * dist.double() - safe_ids.double() * (1e-6 / max(nt, 1))
-    else:
-        score = dots - loc_lambda * dist - safe_ids.float() * (1e-6 / max(nt, 1))
-    score = score.masked_fill(~valid, -1e9)
+    score = (dots - loc_lambda * dist).float()
+    key = _fp32_lex_key(score, safe_ids).masked_fill(~valid, -(1 << 62))
 
-    top_idx = torch.topk(score, k=3, dim=-1, largest=True, sorted=True).indices
+    top_idx = torch.topk(key, k=3, dim=-1, largest=True, sorted=True).indices
     chosen = torch.gather(safe_ids, -1, top_idx)
     chosen_valid = torch.gather(valid, -1, top_idx)
     chosen = torch.where(chosen_valid, chosen, q_self.expand_as(chosen))
@@ -845,14 +885,12 @@ def _route_explore_tiles(
     seed_mass: Tensor,
     tw: int,
     *,
-    exact_ties: bool = False,
+    exact_ties: bool = True,
 ) -> Tensor:
+    del exact_ties
     bsz, nf, nt, _ = dq.shape
-    if exact_ties:
-        m_non = seed_mass[..., 1:4].double() - seed_ids[..., 1:4].double() * (1e-6 / max(nt, 1))
-    else:
-        m_non = seed_mass[..., 1:4].float() - seed_ids[..., 1:4].float() * (1e-6 / max(nt, 1))
-    top2_slot = torch.topk(m_non, k=2, dim=-1, largest=True, sorted=True).indices + 1
+    m_key = _fp32_lex_key(seed_mass[..., 1:4].float(), seed_ids[..., 1:4])
+    top2_slot = torch.topk(m_key, k=2, dim=-1, largest=True, sorted=True).indices + 1
     n12 = torch.gather(seed_ids, -1, top2_slot)
 
     flat_seed = seed_ids.reshape(bsz * nf, nt, 4)
@@ -863,7 +901,7 @@ def _route_explore_tiles(
         flat_seed, 1, n12[..., 1].reshape(bsz * nf, nt, 1).expand(-1, -1, 4)
     ).reshape(bsz, nf, nt, 4)
     cand_ids = torch.cat((seed_ids[..., 1:4], n1_list, n2_list), dim=-1)
-    return _select_top3_lex(dq, dk, cand_ids, tw, _EXPLORE_LOC_LAMBDA, exact_ties=exact_ties)
+    return _select_top3_lex(dq, dk, cand_ids, tw, _EXPLORE_LOC_LAMBDA, exact_ties=True)
 
 
 @torch.no_grad()
@@ -1059,193 +1097,9 @@ def _run_iet_block_ckpt(
     return out, out_seed_state, tile_ids
 
 
-def _trunk_layout(
-    keep: Sequence[Sequence[int]],
-) -> tuple[
-    tuple[tuple[tuple[int, int, bool], ...], ...], dict[int, dict[int, str]], dict[tuple[int, int], int]
-]:
-    """Trunk block specs, Flash-IET roles and smooth-Q heads of the kept blocks, renumbered; empty = all."""
-    if not keep:
-        return _TRUNK_SPECS, _TRUNK_IET_ROLES, _V3_SMOOTH_Q_SPECS
-    if len(keep) != len(_TRUNK_SPECS):
-        raise ValueError(f"FlashRelay: trunk_keep needs {len(_TRUNK_SPECS)} groups, got {len(keep)}")
-    specs: list[tuple[tuple[int, int, bool], ...]] = []
-    roles: dict[int, dict[int, str]] = {}
-    smooth_q: dict[tuple[int, int], int] = {}
-    for gi, (group, full) in enumerate(zip(keep, _TRUNK_SPECS, strict=True)):
-        ids = [int(i) for i in group]
-        if not ids or ids != sorted(set(ids)) or ids[0] < 0 or ids[-1] >= len(full):
-            raise ValueError(f"FlashRelay: trunk_keep[{gi}] must be increasing indices in 0-{len(full) - 1}, got {ids}")
-        if gi in _TRUNK_MID_CONV and len(ids) < 3:
-            raise ValueError(f"FlashRelay: trunk_keep[{gi}] needs at least 3 blocks (the group's middle conv)")
-        got = {new: _TRUNK_IET_ROLES.get(gi, {})[old] for new, old in enumerate(ids) if old in _TRUNK_IET_ROLES.get(gi, {})}
-        if got and next(iter(got.values())) != "seed":
-            raise ValueError(f"FlashRelay: trunk_keep[{gi}] keeps tile-routed blocks without their seed block")
-        specs.append(tuple(full[i] for i in ids))
-        roles[gi] = got
-        smooth_q.update({(gi, new): _V3_SMOOTH_Q_SPECS[gi, old] for new, old in enumerate(ids) if (gi, old) in _V3_SMOOTH_Q_SPECS})
-    return tuple(specs), roles, smooth_q
-
-
 # ---------------------------------------------------------------------------
 # 5. Residual Trunk Groups and Dual-Origin Crossing
 # ---------------------------------------------------------------------------
-
-
-class ImageChannelAttention(nn.Module):
-    """Residual channel self-attention over the whole image (as in DAT): each head's channel-by-channel
-    attention comes from the features' covariance over all tokens, the image-wide context the windowed
-    blocks lack. NHWC; zero-output init. The covariance is accumulated in FP32."""
-
-    def __init__(self, dim: int, num_heads: int = 4) -> None:
-        super().__init__()
-        self.nh = num_heads
-        self.norm = nn.LayerNorm(dim)
-        self.qkv = nn.Linear(dim, dim * 3, bias=False)
-        self.temp = nn.Parameter(torch.full((num_heads, 1, 1), 2.0))
-        self.proj = nn.Linear(dim, dim)
-        nn.init.zeros_(self.proj.weight)
-        nn.init.zeros_(self.proj.bias)
-
-    def forward(self, x: Tensor) -> Tensor:
-        b, h, w, c = x.shape
-        q, k, v = self.qkv(self.norm(x)).view(b, h * w, 3, self.nh, c // self.nh).permute(2, 0, 3, 4, 1).unbind(0)
-        with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            q, k = F.normalize(q.float(), dim=-1), F.normalize(k.float(), dim=-1)
-            attn = F.softmax((q @ k.transpose(-2, -1)) * self.temp.float(), dim=-1)
-        y = (attn.to(v.dtype) @ v).permute(0, 3, 1, 2).reshape(b, h, w, c)
-        return x + self.proj(y).to(x.dtype)
-
-
-class _GramF32(torch.autograd.Function):
-    """q @ k for half-precision q, k with FP32 accumulation and result, without FP32 copies of q and k. The
-    FP32 gradient goes back as two half-precision products (its high and low halves)."""
-
-    @staticmethod
-    def forward(ctx: Any, q: Tensor, k: Tensor) -> Tensor:
-        ctx.save_for_backward(q, k)
-        return torch.bmm(q, k, out_dtype=torch.float32)
-
-    @staticmethod
-    def backward(ctx: Any, dg: Tensor) -> tuple[Tensor, Tensor]:
-        q, k = ctx.saved_tensors
-        hi = dg.to(q.dtype)
-        lo = (dg - hi.float()).to(q.dtype)
-        kt, qt = k.transpose(1, 2), q.transpose(1, 2)
-        f32 = torch.float32
-        dq = torch.bmm(hi, kt, out_dtype=f32) + torch.bmm(lo, kt, out_dtype=f32)
-        dk = torch.bmm(qt, hi, out_dtype=f32) + torch.bmm(qt, lo, out_dtype=f32)
-        return dq.to(q.dtype), dk.to(k.dtype)
-
-
-class ChannelBlock(nn.Module):
-    """DAT-style channel block (NHWC): channel self-attention over the whole image on its own q, k, v plus a
-    depthwise-conv branch gated by the attention output, then an FFN. Both residuals go through
-    per-channel gates that start at `gate_init`. At 0 the block loads into a trained model as the identity,
-    and a gain on the gates and the attention temperature lets Adam move them at fine-tune learning rates.
-    From scratch, start them open: a trained trunk hardly recruits blocks that start closed."""
-
-    def __init__(self, dim: int, num_heads: int = 4, gate_init: float = 0.0) -> None:
-        super().__init__()
-        self.nh = num_heads
-        self.gate_init = float(gate_init)
-        self.gain = 1.0 if gate_init else 10.0
-        self.norm1 = nn.LayerNorm(dim)
-        self.qkv = nn.Linear(dim, dim * 3, bias=False)
-        self.temp = nn.Parameter(torch.full((num_heads, 1, 1), 3.0 / self.gain))
-        self.proj = nn.Linear(dim, dim)
-        self.dw = nn.Conv2d(dim, dim, 3, padding=1, groups=dim)
-        self.sg = nn.Linear(dim, 1)
-        self.gate1 = nn.Parameter(torch.full((dim,), self.gate_init))
-        self.norm2 = nn.LayerNorm(dim)
-        self.ffn = SpatialGatedFFN(dim, dim)
-        self.gate2 = nn.Parameter(torch.full((dim,), self.gate_init))
-
-    def attend(self, y: Tensor) -> Tensor:
-        b, h, w, c = y.shape
-        n, nh, d = h * w, self.nh, c // self.nh
-        q, k, v = self.qkv(y).view(b, n, 3, nh, d).unbind(2)
-        q = q.permute(0, 2, 3, 1).reshape(b * nh, d, n)
-        k = k.transpose(1, 2).reshape(b * nh, n, d)
-        v = v.transpose(1, 2).reshape(b * nh, n, d)
-        f32 = torch.float32
-        with torch.amp.autocast(device_type=y.device.type, enabled=False):
-            # cosine similarity of the channels, with the norms and products accumulated in FP32
-            qn = torch.linalg.vector_norm(q, dim=2, keepdim=True, dtype=f32).clamp_min(1e-12)
-            kn = torch.linalg.vector_norm(k, dim=1, keepdim=True, dtype=f32).clamp_min(1e-12)
-            half = q.is_cuda and q.dtype in (torch.float16, torch.bfloat16)
-            gram = _GramF32.apply(q, k) if half else torch.bmm(q.float(), k.float())
-            sim = (gram / (qn * kn)).view(b, nh, d, d) * (self.temp.float() * self.gain)
-            attn = F.softmax(sim, dim=-1).view(b * nh, d, d)
-            out = torch.bmm(v, attn.transpose(1, 2).to(v.dtype))
-        return out.view(b, nh, n, d).transpose(1, 2).reshape(b, h, w, c)
-
-    def forward(self, x: Tensor) -> Tensor:
-        y = self.norm1(x)
-        a = self.attend(y)
-        conv = F.gelu(self.dw(y.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)) * torch.sigmoid(self.sg(a))
-        x = x + ((self.proj(a) + conv) * (self.gate1 * self.gain)).to(x.dtype)
-        return x + (self.ffn(self.norm2(x)) * (self.gate2 * self.gain)).to(x.dtype)
-
-
-class RestoreBlock(nn.Module):
-    """NAFNet's block (NCHW): depthwise conv, SimpleGate and channel weights from the image-wide mean, then a gated FFN."""
-
-    def __init__(self, dim: int) -> None:
-        super().__init__()
-        self.norm1 = nn.LayerNorm(dim)
-        self.pw1 = nn.Conv2d(dim, dim * 2, 1)
-        self.dw = nn.Conv2d(dim * 2, dim * 2, 3, padding=1, groups=dim * 2)
-        self.sca = nn.Conv2d(dim, dim, 1)
-        self.pw2 = nn.Conv2d(dim, dim, 1)
-        self.gate1 = nn.Parameter(torch.ones(1, dim, 1, 1))
-        self.norm2 = nn.LayerNorm(dim)
-        self.pw3 = nn.Conv2d(dim, dim * 2, 1)
-        self.pw4 = nn.Conv2d(dim, dim, 1)
-        self.gate2 = nn.Parameter(torch.ones(1, dim, 1, 1))
-
-    @staticmethod
-    def _norm(norm: nn.LayerNorm, x: Tensor) -> Tensor:
-        return norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-
-    def forward(self, x: Tensor) -> Tensor:
-        a, b = self.dw(self.pw1(self._norm(self.norm1, x))).chunk(2, dim=1)
-        y = a * b
-        y = y * self.sca(y.float().mean((2, 3), keepdim=True).to(y.dtype))  # FP32 accumulation of the image-wide mean
-        x = x + (self.pw2(y) * self.gate1).to(x.dtype)
-        a, b = self.pw3(self._norm(self.norm2, x)).chunk(2, dim=1)
-        return x + (self.pw4(a * b) * self.gate2).to(x.dtype)
-
-
-class RestoreUNet(nn.Module):
-    """A small U-shaped branch beside the trunk (as GateR sets one beside its SR path), on the PU2 tokens' 1/2 and 1/4
-    grids (1/4 and 1/8 of the input), where noise averages out and context is cheap. NHWC in and out; its output is
-    added to the trunk state. Upsampling is bilinear, so stationary features can't stamp a fixed pattern."""
-
-    def __init__(self, dim: int, blocks: Sequence[int], deep_dim: int = 256) -> None:
-        super().__init__()
-        if len(blocks) != 3 or min(blocks) < 1:
-            raise ValueError(f"FlashRelay: restore_blocks needs 3 counts >= 1 (encoder, middle, decoder), got {list(blocks)}")
-        enc, mid, dec = (int(n) for n in blocks)
-        self.norm_in = nn.LayerNorm(dim)
-        self.down1 = nn.Conv2d(dim, dim, 2, stride=2)
-        self.enc = nn.Sequential(*(RestoreBlock(dim) for _ in range(enc)))
-        self.down2 = nn.Conv2d(dim, deep_dim, 2, stride=2)
-        self.mid = nn.Sequential(*(RestoreBlock(deep_dim) for _ in range(mid)))
-        self.up2 = nn.Conv2d(deep_dim, dim, 1)
-        self.dec = nn.Sequential(*(RestoreBlock(dim) for _ in range(dec)))
-        self.up1 = nn.Conv2d(dim, dim, 1)
-
-    def forward(self, x: Tensor) -> Tensor:
-        h, w = x.shape[1:3]
-        y = self.norm_in(x).permute(0, 3, 1, 2)
-        if h % 4 or w % 4:
-            y = F.pad(y, (0, -w % 4, 0, -h % 4), mode="replicate")
-        skip = self.enc(self.down1(y))
-        y = self.up2(self.mid(self.down2(skip)))
-        y = self.dec(skip + F.interpolate(y, scale_factor=2, mode="bilinear", align_corners=False))
-        y = F.interpolate(self.up1(y), scale_factor=2, mode="bilinear", align_corners=False)
-        return x + y[:, :, :h, :w].permute(0, 2, 3, 1).to(x.dtype)
 
 
 class FlashRelayGroup(nn.Module):
@@ -1289,7 +1143,6 @@ class FlashRelayGroup(nn.Module):
         self.mid_idx = 3 if mid_conv else -1
         self.mid_conv: nn.Conv2d | None = nn.Conv2d(dim, dim, 3, padding=1) if mid_conv else None
         self.conv = nn.Conv2d(dim, dim, 3, padding=1)
-        self.chan: nn.ModuleDict | None = None  # channel blocks by the index of the block they follow
 
     def forward(
         self,
@@ -1331,21 +1184,16 @@ class FlashRelayGroup(nn.Module):
             if self.mid_conv is not None and i + 1 == self.mid_idx:
                 if lowp_dtype is not None and x.dtype != lowp_dtype:
                     x = x.to(lowp_dtype)
-                xc = _rms_cond_nhwc(x) if self.rms_cond else x
+                xc = _rms_cond_nhwc(x, getattr(self, "_bridge_rms_a_mid", None)) if self.rms_cond else x
                 x = x + self.mid_conv(xc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-            if self.chan is not None and str(i) in self.chan:
-                if lowp_dtype is not None and x.dtype != lowp_dtype:
-                    x = x.to(lowp_dtype)
-                cb = self.chan[str(i)]
-                x = _run_selective_ckpt(cb, x) if use_check else cb(x)
         if fp32_conv:
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 xf = x.float()
-                xc = _rms_cond_nhwc(xf) if self.rms_cond else xf
+                xc = _rms_cond_nhwc(xf, getattr(self, "_bridge_rms_a_end", None)) if self.rms_cond else xf
                 return xf + self.conv(xc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
         if lowp_dtype is not None and x.dtype != lowp_dtype:
             x = x.to(lowp_dtype)
-        xc = _rms_cond_nhwc(x) if self.rms_cond else x
+        xc = _rms_cond_nhwc(x, getattr(self, "_bridge_rms_a_end", None)) if self.rms_cond else x
         return x + self.conv(xc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
 
 
@@ -1366,7 +1214,7 @@ class PhaseCrossing(nn.Module):
         b_s = s + j_11
         g_s = F.gelu(b_s)
         if self.rms_cond:
-            g_s = _rms_cond_nhwc(g_s)
+            g_s = _rms_cond_nhwc(g_s, getattr(self, "_bridge_rms_a", None))
         return b_s + self.conv_s(g_s.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
 
 
@@ -1417,7 +1265,11 @@ class RegionalFlashATD(nn.Module):
         s_pool = self.tau_max * torch.sigmoid(self.tau_gain * self.tau_pool_raw.float())
         s_read = self.tau_max * torch.sigmoid(self.tau_gain * self.tau_read_raw.float())
         g_eff = self.gate.float() * self.gate_gain
-        if self.gate_bound is not None:
+        bridge_gb: Tensor | None = getattr(self, "_bridge_atd_gb", None)
+        if bridge_gb is not None:
+            gb_t = bridge_gb.to(device=g_eff.device, dtype=torch.float32)
+            g_eff = gb_t * torch.tanh(g_eff / gb_t)
+        elif self.gate_bound is not None:
             gb = float(self.gate_bound)
             g_eff = gb * torch.tanh(g_eff / gb)
         return dk_hat, dv, s_pool, s_read, g_eff
@@ -1434,9 +1286,13 @@ class RegionalFlashATD(nn.Module):
             self.tau_pool_raw.data.mul_(self.tau_gain)
             self.tau_read_raw.data.mul_(self.tau_gain)
             self.tau_gain = 1.0
-        if self.gate_gain != 1.0 or self.gate_bound is not None:
+        bridge_gb: Tensor | None = getattr(self, "_bridge_atd_gb", None)
+        if self.gate_gain != 1.0 or self.gate_bound is not None or bridge_gb is not None:
             gf = self.gate.data.float() * self.gate_gain
-            if self.gate_bound is not None:
+            if bridge_gb is not None:
+                gb_t = bridge_gb.to(device=gf.device, dtype=torch.float32)
+                gf = gb_t * torch.tanh(gf / gb_t)
+            elif self.gate_bound is not None:
                 gb = float(self.gate_bound)
                 gf = gb * torch.tanh(gf / gb)
             self.gate.data.copy_(gf.to(self.gate.dtype))
@@ -1482,243 +1338,294 @@ class RegionalFlashATD(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# 7. Haar Sub-Pixel Detail Head
+# 7. Native-Lattice Contour Sampling & Reconstruction Geometry
 # ---------------------------------------------------------------------------
 
-
-def _zero_sum_subpixel_detail(w: Tensor, b: Tensor | None) -> tuple[Tensor, Tensor | None]:
-    """Project a conv feeding a 2x2 pixel_shuffle (out channel = rgb * 4 + sub-pixel) so the part that
-    differs between the 4 sub-pixels has zero-sum 3x3 kernels and no bias: a locally constant input then
-    gives the same value at all 4 sub-pixels (no fixed sub-pixel pattern). The block mean is unconstrained."""
-    co, ci, kh, kw = w.shape
-    w5 = w.view(co // 4, 4, ci, kh, kw)
-    dc = w5.mean(1, keepdim=True)
-    det = w5 - dc
-    w_out = (dc + det - det.mean((3, 4), keepdim=True)).reshape(co, ci, kh, kw)
-    b_out = None if b is None else b.view(co // 4, 4).mean(1, keepdim=True).expand(co // 4, 4).reshape(co)
-    return w_out, b_out
+# Stencil order is shared with the TensorRT contour packing and output operators.
+SITES = ((0, 0),) + tuple(
+    (y, x) for r in (1, 3) for y in (-r, 0, r) for x in (-r, 0, r) if y or x
+)
+PHASE = ((-1, -1), (-1, 1), (1, -1), (1, 1))
 
 
-def _box_mean(x: Tensor, k: int) -> Tensor:
-    m = F.avg_pool2d(x, (1, k), 1, (0, k // 2), count_include_pad=False)
-    return F.avg_pool2d(m, (k, 1), 1, (k // 2, 0), count_include_pad=False)
+def _orthonormal(columns: Tensor) -> Tensor:
+    """Complete a fixed ordered basis with no QR sign ambiguity."""
+    frame = torch.eye(len(columns), dtype=columns.dtype, device=columns.device)
+    for j, z in enumerate(columns.T):
+        z = z - frame[:, :j] @ (frame[:, :j].T @ z)
+        z = z / z.norm()
+        v = frame[:, j] - z
+        if v.dot(v) > 1.0e-18:
+            frame = frame - 2.0 * torch.outer(v, v @ frame) / v.dot(v)
+    return frame
 
 
-def _local_mean_removed(x: Tensor, k: int, tent: bool = False) -> Tensor:
-    """x minus its k x k local mean (borders: mean over the pixels inside the image). Separable, so the
-    cost grows with k, not k^2. `tent`: the mean is two box passes (a non-negative frequency response,
-    so no period is amplified)."""
-    m = _box_mean(x, k)
-    return x - (_box_mean(m, k) if tent else m)
+def _planes(delta: Tensor) -> Tensor:
+    return _orthonormal(torch.cat((torch.ones_like(delta[:, :1]), delta), 1))
 
 
-def _pu_detail_highpass(x: Tensor, k: int = 3, tent: bool = False) -> Tensor:
-    """For an NCHW tensor about to be pixel-shuffled by 2 (channel = c * 4 + position): remove the local
-    (3x3) mean of the part that differs between the 4 positions, so locally stationary features unpack
-    to flat 2x2 blocks instead of a fixed lattice pattern. The 2x2 block mean is untouched."""
-    b, c, h, w = x.shape
-    x5 = x.reshape(b, c // 4, 4, h, w)
-    dc = x5.mean(2, keepdim=True)
-    det = (x5 - dc).reshape(b, c, h, w)
-    det = _local_mean_removed(det, k, tent)
-    return (dc + det.view(b, c // 4, 4, h, w)).reshape(b, c, h, w)
+def affine_frame() -> Tensor:
+    """Orthonormal 27 x 36 filter coefficients (F.conv2d uses correlation)."""
+    xy = torch.tensor(
+        [(i, j) for i in (-1, 0, 1) for j in (-1, 0, 1)], dtype=torch.float64
+    )
+    phase = torch.tensor(PHASE, dtype=xy.dtype)
+    h = (
+        torch.stack(
+            (torch.ones_like(phase[:, 0]), phase[:, 1], phase[:, 0], phase.prod(1)), 1
+        )
+        * 0.5
+    )
+    b = _planes(xy)
+    frame = torch.kron(h.T.contiguous(), b.T.contiguous())
+    # For common responses with nonzero DC, compensate the phase-dependent
+    # centroid. Other rows have zero spatial DC and require no compensation.
+    v = frame[0].reshape(4, 9) + (0.25 * phase @ xy.T) * (1.5 / 6.0)
+    frame[0] = v.flatten() / v.norm()
+    return frame[[i for i in range(36) if i < 9 or i % 9 >= 3]].float()
 
 
-def _output_detail_highpass(r: Tensor, k: int) -> Tensor:
-    """Grid fix on the x2 residual itself (NCHW output pixels): in each 4x4 cell (one PU2 token) the part
-    that differs between the 16 positions loses its k x k (cells) local mean, so no path inside the
-    network can leave a fixed output period-2 or period-4 pattern. The cell mean is untouched."""
-    _, _, h, w = r.shape
-    u = F.pixel_unshuffle(F.pad(r, (0, -w % 4, 0, -h % 4), mode="replicate"), 4)
-    b, c, hh, ww = u.shape
-    u5 = u.reshape(b, c // 16, 16, hh, ww)
-    det = (u5 - u5.mean(2, keepdim=True)).reshape(b, c, hh, ww)
-    return F.pixel_shuffle(u - _box_mean(det, k), 4)[:, :, :h, :w]
+def transport_frame() -> Tensor:
+    """Two native slopes, six local curvatures, and eight wider curvatures.
 
-
-class SideTappedPhaseHead(nn.Module):
-    """Sub-pixel detail head combining dual-origin side taps and exit-tower features.
-
-    For v1/v2 (`split_chroma=False`), predicts 9 zero-DC RGB Haar AC channels.
-    For v3 (`split_chroma=True`), partitions the 48 hidden channels into:
-      - 32 luma Haar AC channels with learned 3x3 depthwise gate
-      - 8 binomial-smoothed zero-luma chroma DC channels with binomial-smoothed gate
-      - 8 smooth-gated zero-luma chroma Haar AC channels with binomial-smoothed gate
-    All three branches fold algebraically into the exact same (48, 1, 3, 3) gate and
-    (12, 48, 3, 3) output conv at TRT export (+0.000 ms overhead).
+    Local slopes do not need outer samples. The 14 curvature modes are
+    mutually orthonormal, each orthogonal to the three full affine fields.
     """
+    xy = torch.tensor(SITES, dtype=torch.float64)
+    # Keep two symmetric color-contrast cues immediately after y/x.
+    y, x = xy[:9].T
+    priority = torch.stack(
+        (
+            torch.ones_like(x),
+            y,
+            x,
+            y * y + x * x,
+            y * y - x * x,
+            x * y,
+            x * y * y,
+            y * x * x,
+            x * x * y * y,
+        ),
+        1,
+    )
+    inner = F.pad(_orthonormal(priority), (0, 0, 0, 8))
+    curv = inner[:, 3:]
+    columns = torch.cat((_planes(xy)[:, :3], curv, xy.pow(3)), dim=1)
+    full = _orthonormal(columns)
+    return torch.cat((inner[:, 1:3], curv, full[:, 9:]), 1).float()
 
-    def __init__(
-        self,
-        dim: int = 128,
-        tail_mid_ch: int = 32,
-        stem_ch: int = 16,
-        hid: int = 48,
-        split_chroma: bool = False,
-    ) -> None:
+
+class AffineConv(nn.Module):
+    def __init__(self, inputs: int, outputs: int) -> None:
         super().__init__()
-        self.hid = hid
-        self.split_chroma = bool(split_chroma)
-        # experimental: zero-sum 3x3 kernels and no bias on the Haar detail outputs, so a locally constant
-        # input (the mean of the non-negative gated features) cannot stamp a fixed sub-pixel pattern
-        self.zero_sum = False
-        # grid fix (`grid_fix`): the Haar detail outputs see the gated features minus their k x k local
-        # mean and have no bias, so stationary texture can't stamp a fixed 2x2 pattern (0 = off)
-        self.mean_window = 0
-        self.pu_window = 0  # PU2 side taps (in PU2 tokens); 0 = mean_window
-        self.tent = False
-        self.pu_zero_sum = False  # experimental: _pu_detail_highpass on the side taps
-        self.side_tap = nn.Conv2d(dim, 64, 3, padding=1)
-        self.in_conv = nn.Conv2d(tail_mid_ch + stem_ch + 16, 2 * hid, 3, padding=1)
-        self.gate_norm = LayerNorm32(hid)
-        if self.split_chroma:
-            if hid != 48:
-                raise ValueError(f"split_chroma SideTappedPhaseHead expects hid=48, got {hid}")
-            self.gate_dw_luma = nn.Conv2d(32, 32, 3, padding=1, groups=32)
-            self.gate_smooth_scale = nn.Parameter(torch.ones(16))
-            self.gate_smooth_bias = nn.Parameter(torch.zeros(16))
-            self.out_y = nn.Conv2d(32, 3, 3, padding=1)
-            self.out_cdc = nn.Conv2d(8, 2, 1, bias=True)
-            self.out_cac = nn.Conv2d(8, 6, 3, padding=1)
-            binom = torch.tensor(
-                [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]], dtype=torch.float32
-            ) * (1.0 / 16.0)
-            haar_inv = torch.tensor(
-                [[1.0, 1.0, 1.0], [-1.0, 1.0, -1.0], [1.0, -1.0, -1.0], [-1.0, -1.0, 1.0]],
-                dtype=torch.float32,
-            ) * 0.5
-            chroma_basis = torch.tensor(
-                [[1.0, 0.0], [-0.299 / 0.587, -0.114 / 0.587], [0.0, 1.0]],
-                dtype=torch.float32,
+        self.coeff = nn.Parameter(torch.empty(outputs, inputs, 27))
+        self.bias = nn.Parameter(torch.zeros(outputs))
+        self.register_buffer("frame", affine_frame(), persistent=False)
+        bound = (9 * inputs) ** -0.5
+        nn.init.uniform_(self.coeff, -bound, bound)
+
+    def kernel(self) -> tuple[Tensor, Tensor]:
+        with torch.autocast(self.coeff.device.type, enabled=False):
+            out, c, _ = self.coeff.shape
+            w = (self.coeff @ self.frame).reshape(out, c, 4, 3, 3)
+            return w.transpose(1, 2).reshape(
+                4 * out, c, 3, 3
+            ), self.bias.repeat_interleave(4)
+
+    def forward(self, x: Tensor) -> Tensor:
+        w, b = self.kernel()
+        return F.pixel_shuffle(F.conv2d(F.pad(x, (1,) * 4, mode="replicate"), w, b), 2)
+
+
+class BalanceRead(nn.Module):
+    """Two coefficients per phase. Flat features give zero; planes give no phase AC."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.coeff = nn.Parameter(torch.empty(2, 64, 26))
+        self.register_buffer("frame", affine_frame()[1:].contiguous(), persistent=False)
+        bound = 0.15 / 24 * (32 / 26) ** 0.5
+        nn.init.uniform_(self.coeff, -bound, bound)
+
+    def kernel(self) -> Tensor:
+        with torch.autocast(self.coeff.device.type, enabled=False):
+            w = (self.coeff @ self.frame).reshape(2, 64, 4, 3, 3)
+            return w.permute(2, 0, 1, 3, 4).reshape(8, 64, 3, 3)
+
+
+class NativeTransport(nn.Module):
+    """Signed native differences plus a bounded correction along the pixel's own color axes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("basis", transport_frame(), persistent=False)
+        self.register_buffer(
+            "slope_fix",
+            torch.tensor(PHASE, dtype=torch.float32) * (-0.046875 / (6.0**0.5)),
+            persistent=False,
+        )
+
+    def _apply(self, fn: Any, recurse: bool = True) -> NativeTransport:
+        super()._apply(fn, recurse)
+        # Sampling (including its constants) stays FP32 even on .half() and .double().
+        if self.basis.dtype != torch.float32:
+            self.basis = transport_frame().to(device=self.basis.device)
+            self.slope_fix = torch.tensor(
+                PHASE, device=self.basis.device, dtype=torch.float32
+            ) * (-0.046875 / (6.0**0.5))
+        return self
+
+    def analyse(self, rgb: Tensor) -> Tensor:
+        with torch.autocast(rgb.device.type, enabled=False):
+            r, g, b = rgb.float().unbind(1)
+            z = torch.stack((0.299 * r + 0.587 * g + 0.114 * b, r - g, b - g), 1)
+            h, w = z.shape[-2:]
+            p = F.pad(z, (3,) * 4, mode="replicate")
+            offsets = torch.stack(
+                [
+                    p[:, :, 3 + y : 3 + y + h, 3 + x : 3 + x + w] - z
+                    for y, x in SITES[1:]
+                ],
+                2,
             )
-            self._binom_k: Tensor
-            self._haar_inv: Tensor
-            self._chroma_basis: Tensor
-            self.register_buffer("_binom_k", binom.view(1, 1, 3, 3), persistent=False)
-            self.register_buffer("_haar_inv", haar_inv, persistent=False)
-            self.register_buffer("_chroma_basis", chroma_basis, persistent=False)
-        else:
-            self.gate_dw = nn.Conv2d(hid, hid, 3, padding=1, groups=hid)
-            self.out_conv = nn.Conv2d(hid, 9, 3, padding=1)
+            return torch.einsum("bcnhw,nk->bckhw", offsets, self.basis[1:])
 
-    def tap_origin0(self, x_bhwc: Tensor) -> Tensor:
-        p = self.side_tap(x_bhwc.permute(0, 3, 1, 2))
-        return F.pixel_shuffle(self._pu(p), 2)
+    @staticmethod
+    def extra_y(rgb: Tensor, z: Tensor) -> Tensor:
+        # For each ring, o_r = sum(sign(offset) * (Y_r-Y_0))/sqrt(6).
+        # Cubic mode z8:10=(o3-3*o1)/sqrt(10). Add the independent even-radius
+        # pair (5*o2 - o1 - 3*o3)/sqrt(35), orthogonal to affine and all 14.
+        with torch.autocast(rgb.device.type, enabled=False):
+            r, g, b = rgb.float().unbind(1)
+            y = 0.299 * r + 0.587 * g + 0.114 * b
+            h, w = y.shape[-2:]
+            # Equivalent replicated two-pixel halo. Avoid a second indexed
+            # replication_pad2d fused with the outer halo; Inductor's stride
+            # reordering failed on an unevaluated Max at LQ192.
+            rows = torch.cat(
+                (y[:, :1].expand(-1, 2, -1), y, y[:, -1:].expand(-1, 2, -1)), 1
+            )
+            p = torch.cat(
+                (
+                    rows[:, :, :1].expand(-1, -1, 2),
+                    rows,
+                    rows[:, :, -1:].expand(-1, -1, 2),
+                ),
+                2,
+            )
+            tl, tc, tr, ml, mr, bl, bc, br = (
+                p[:, 2 + 2 * i : 2 + 2 * i + h, 2 + 2 * j : 2 + 2 * j + w]
+                for i, j in SITES[1:9]
+            )
+            d = torch.stack(
+                ((bl - tl) + (bc - tc) + (br - tr), (tr - tl) + (mr - ml) + (br - bl)),
+                1,
+            )
+            return (
+                d * (5.0 / 6.0**0.5)
+                - 10.0 * z[:, 0, :2]
+                - (3.0 * 10.0**0.5) * z[:, 0, 8:10]
+            ) * (35.0**-0.5)
 
-    def tap_origin11_fill(self, s_bhwc: Tensor, p0_lr: Tensor) -> Tensor:
-        p = self.side_tap(s_bhwc.permute(0, 3, 1, 2))
-        return _unpack_origin11_fill(self._pu(p), p0_lr)
+    @staticmethod
+    def features(z: Tensor) -> Tensor:
+        # Native contrast hints. Keep the sign, including on isoluminant ink.
+        # Curvature 7, not 3: the controller sees all 24 nonconstant 5x5 directions.
+        ink = torch.cat((z[:, 1:, :3], z[:, 1:, 7:8]), 2).flatten(1, 2)
+        return torch.cat((z[:, 0, :8], ink), 1)
 
-    def _pu(self, p: Tensor) -> Tensor:
-        if self.mean_window:
-            return _pu_detail_highpass(p, self.pu_window or self.mean_window, self.tent)
-        return _pu_detail_highpass(p) if self.pu_zero_sum else p
+    @staticmethod
+    def select(code: Tensor, domain: Tensor, gate: Tensor, radius2: float) -> Tensor:
+        # First six Y vectors use only the inner 3x3; the other ten
+        # share the same aperture. All sixteen pay one radius.
+        # Use pre-aperture energy. This tempers the command derivative at
+        # high contrast without changing the asymptotic reachable set.
+        energy = domain.square().sum(2, keepdim=True)
+        base = torch.sqrt(1.0 + 16.0 * energy.square())
+        scale = torch.rsqrt(base + code.square().sum(2, keepdim=True) / radius2)
+        short, long = code.split((6, code.size(2) - 6), 2)
+        code = torch.cat((short, long * gate[:, None]), 2) * scale
+        return (domain[:, :, None] * code[:, None]).sum(3)
 
-    def effective_gate_dw(self) -> tuple[Tensor, Tensor]:
-        if not self.split_chroma:
-            g = float(getattr(self.gate_dw, "dw_gain", 1.0))
-            w = self.gate_dw.weight * g if g != 1.0 else self.gate_dw.weight
-            assert self.gate_dw.bias is not None
-            return w, self.gate_dw.bias
-        g = float(getattr(self.gate_dw_luma, "dw_gain", 1.0))
-        w_luma = self.gate_dw_luma.weight.float() * g if g != 1.0 else self.gate_dw_luma.weight.float()
-        w_smooth = self.gate_smooth_scale.float().view(16, 1, 1, 1) * self._binom_k.to(
-            device=self.gate_smooth_scale.device, dtype=torch.float32
-        )
-        assert self.gate_dw_luma.bias is not None
-        return (
-            torch.cat((w_luma, w_smooth), dim=0),
-            torch.cat((self.gate_dw_luma.bias.float(), self.gate_smooth_bias.float()), dim=0),
-        )
+    def forward(self, z: Tensor, extra_y: Tensor, control: Tensor, rgb: Tensor) -> Tensor:
+        # Channel map is shared by PyTorch and the TensorRT epilogue.
+        with torch.autocast(z.device.type, enabled=False):
+            b, _, h, w = control.shape
+            direct, lum, flow, aperture, ink, turn = control.float().split(
+                [4, 64, 2, 2, 56, 8], 1
+            )
+            wide_y, wide_c = torch.sigmoid(aperture).split(1, 1)
+            lum = lum.reshape(b, 4, 16, h, w)
+            ink = ink.reshape(b, 4, 14, h, w)
 
-    def effective_haar_out(self) -> tuple[Tensor, Tensor]:
-        if not self.split_chroma:
-            w9 = self.out_conv.weight.float()
-            if self.zero_sum:
-                w9 = w9 - w9.mean((2, 3), keepdim=True)
-            w9 = w9.view(3, 3, self.hid, 3, 3)
-            assert self.out_conv.bias is not None
-            b9 = self.out_conv.bias.float().view(3, 3) * (0.0 if self.zero_sum or self.mean_window else 1.0)
-            wH, wV, wD = w9[:, 0], w9[:, 1], w9[:, 2]
-            bH, bV, bD = b9[:, 0], b9[:, 1], b9[:, 2]
-            w12 = 0.5 * torch.stack(
-                (wH + wV + wD, -wH + wV - wD, wH - wV - wD, -wH - wV + wD), dim=1
-            ).reshape(12, self.hid, 3, 3)
-            b12 = 0.5 * torch.stack(
-                (bH + bV + bD, -bH + bV - bD, bH - bV - bD, -bH - bV + bD), dim=1
-            ).reshape(12)
-            return w12, b12
-        dev = self.out_y.weight.device
-        with torch.amp.autocast(device_type=dev.type, enabled=False):
-            h_inv = self._haar_inv.to(device=dev, dtype=torch.float32)
-            b_mat = self._chroma_basis.to(device=dev, dtype=torch.float32)
-            k_bin = self._binom_k.to(device=dev, dtype=torch.float32)
+            local_y = self.select(
+                lum, torch.cat((z[:, :1, 2:], extra_y[:, None]), 2), wide_y, 12.0
+            )
+            # One signed spatial kernel shared by both opponent channels.
+            # Its outer samples can recover a second ink, but not by
+            # inventing an orthogonal hue from a single direction.
+            r0, g0, b0 = rgb.float().unbind(1)
+            r, s = r0 - g0, b0 - g0
+            tint = r.square() + s.square()
+            left, right = z[:, 1:, 8:].unbind(1)
+            tau = 12.0 * wide_c[:, 0].square()
+            xx = tau * left.square().sum(1)
+            xy = tau * (left * right).sum(1)
+            yy = tau * right.square().sum(1)
+            total = xx + yy
+            eps = 1.0e-12
+            # Bound the weaker direction's gain below 2. Reduce it when
+            # the harmonic scale of the two eigenvalues is near rounding noise.
+            # ||adj(A) W||_F^2 = trace(A) det(A), A = W W^T. This
+            # regularized form remains accurate on nearly collinear inks.
+            rx = yy[:, None] * left - xy[:, None] * right
+            ry = xx[:, None] * right - xy[:, None] * left
+            det = tau * (rx.square() + ry.square()).sum(1) / (total + eps)
+            confidence = det / (det + (16.0 * total + eps) / 65025.0)
+            boost = (confidence / (1.01 * total + 0.25 * tint + eps))[:, None]
+            energy = z[:, 1:, 2:].square().sum((1, 2), keepdim=True)
+            base = torch.sqrt(1.0 + 16.0 * energy.square())
+            norm = ink * torch.rsqrt(base + ink.square().sum(2, keepdim=True) / 12.0)
+            inner, outer = norm.split((6, 8), 2)
+            local = (z[:, 1:, None, 2:8] * inner[:, None]).sum(3)
+            wide = (z[:, 1:, None, 8:] * outer[:, None]).sum(3) * wide_c[:, None]
+            x, y = wide.unbind(1)
+            x, y = (
+                x + boost * (yy[:, None] * x - xy[:, None] * y),
+                y + boost * (xx[:, None] * y - xy[:, None] * x),
+            )
 
-            wy = self.out_y.weight.float()
-            assert self.out_y.bias is not None
-            by = self.out_y.bias.float()
-            if self.zero_sum:  # luma Haar detail only; the chroma DC branch keeps its low-pass kernel
-                wy = wy - wy.mean((2, 3), keepdim=True)
-            if self.zero_sum or self.mean_window:
-                by = by * 0.0
-            w_y_rgb = torch.einsum("pb,bikj->pikj", h_inv, wy).unsqueeze(0).expand(3, 4, 32, 3, 3)
-            b_y_rgb = (h_inv @ by).unsqueeze(0).expand(3, 4)
-
-            wdc = self.out_cdc.weight.float() * k_bin
-            assert self.out_cdc.bias is not None
-            bdc = self.out_cdc.bias.float()
-            w_cdc_rgb = torch.einsum("cj,jikx->cikx", b_mat, wdc).unsqueeze(1).expand(3, 4, 8, 3, 3)
-            b_cdc_rgb = (b_mat @ bdc).unsqueeze(1).expand(3, 4)
-
-            wac = self.out_cac.weight.float()
-            if self.zero_sum:
-                wac = wac - wac.mean((2, 3), keepdim=True)
-            wac = wac.view(2, 3, 8, 3, 3)
-            assert self.out_cac.bias is not None
-            bac = self.out_cac.bias.float().view(2, 3) * (0.0 if self.zero_sum or self.mean_window else 1.0)
-            w_cac_rgb = torch.einsum("cj,pb,jbikx->cpikx", b_mat, h_inv, wac)
-            b_cac_rgb = torch.einsum("cj,pb,jb->cp", b_mat, h_inv, bac)
-
-            w12 = torch.cat((w_y_rgb, w_cdc_rgb, w_cac_rgb), dim=2).reshape(12, 48, 3, 3)
-            b12 = (b_y_rgb + b_cdc_rgb + b_cac_rgb).reshape(12)
-        return w12, b12
-
-    def forward(self, t_act: Tensor, f_stem: Tensor, p_lr: Tensor) -> Tensor:
-        ab = self.in_conv(torch.cat((t_act, f_stem, p_lr), dim=1))
-        a, b = ab.split((self.hid, self.hid), dim=1)
-        b_ln = self.gate_norm(b.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-        if not self.split_chroma:
-            v = F.gelu(a) * torch.sigmoid(self.gate_dw(b_ln))
-            if self.mean_window:
-                w9 = self.out_conv.weight * float(getattr(self.out_conv, "w_gain", 1.0))
-                d = F.conv2d(_local_mean_removed(v, self.mean_window, self.tent), w9, None, padding=1)
-            elif self.zero_sum:
-                w9 = self.out_conv.weight * float(getattr(self.out_conv, "w_gain", 1.0))
-                d = F.conv2d(v, w9 - w9.mean((2, 3), keepdim=True), None, padding=1)
-            else:
-                d = self.out_conv(v)
-            bsz, _, h, w = d.shape
-            d = d.view(bsz, 3, 3, h, w)
-            dh, dv, dd = d[:, :, 0], d[:, :, 1], d[:, :, 2]
-            p00 = 0.5 * (dh + dv + dd)
-            p01 = 0.5 * (-dh + dv - dd)
-            p10 = 0.5 * (dh - dv - dd)
-            p11 = 0.5 * (-dh - dv + dd)
-            return torch.stack((p00, p01, p10, p11), dim=2).reshape(bsz, 12, h, w)
-        w_dw, b_dw = self.effective_gate_dw()
-        v = F.gelu(a) * torch.sigmoid(
-            F.conv2d(b_ln, w_dw.to(b_ln.dtype), b_dw.to(b_ln.dtype), padding=1, groups=self.hid)
-        )
-        if self.mean_window:  # luma and chroma Haar detail inputs; the chroma DC inputs (32:40) stay raw
-            k = self.mean_window
-            t = self.tent
-            v = torch.cat((_local_mean_removed(v[:, :32], k, t), v[:, 32:40], _local_mean_removed(v[:, 40:], k, t)), dim=1)
-        w12, b12 = self.effective_haar_out()
-        return F.conv2d(v, w12.to(v.dtype), b12.to(v.dtype), padding=1)
+            # The second axis gets its sign from local color, not a fixed
+            # handed rotation. Both axes close on constant color.
+            gain = total * torch.rsqrt((total + eps) * (tint + total + eps))
+            q = 1.0 / (total + 0.32 * tint + eps)
+            pr, ps = (xx * r + xy * s) * q, (xy * r + yy * s) * q
+            tangent = 2.0 * gain * (r * ps - s * pr) / (tint + eps)
+            a, k = turn.reshape(b, 4, 2, h, w).unbind(2)
+            radius = torch.rsqrt(1.0 + a.square() + k.square())
+            a = (radius * a) * gain[:, None]
+            k = (radius * k) * tangent[:, None]
+            local_c = local + torch.stack(
+                (
+                    x + a * r[:, None] - k * s[:, None],
+                    y + a * s[:, None] + k * r[:, None],
+                ),
+                1,
+            )
+            # A common shift in color may realign 4:2:0. It cannot
+            # independently write the four output phases on a linear ramp.
+            # The slope basis returns sqrt(6) times the gradient. Cap displacement at 0.5 LR.
+            slope = flow * torch.rsqrt(1.0 + 24.0 * flow.square().sum(1, keepdim=True))
+            move = (slope[:, None] * z[:, 1:, :2]).sum(2, keepdim=True)
+            ramp = torch.einsum("pj,bcjhw->bcphw", self.slope_fix, z[:, :, :2])
+            dy = direct + local_y[:, 0] + ramp[:, 0]
+            dr, db = (local_c + move + ramp[:, 1:]).unbind(1)
+            dg = dy - 0.299 * dr - 0.114 * db
+            return F.pixel_shuffle(torch.cat((dg + dr, dg, dg + db), 1), 2)
 
 
 # ---------------------------------------------------------------------------
-# 8. Inference-Folded SlowGain Conditioning
+# 8. Inference-Folded SlowGain & Bounded Conditioning
 # ---------------------------------------------------------------------------
 
 
@@ -1736,39 +1643,17 @@ class GainConv2d(nn.Conv2d):
         return F.conv2d(input, self.weight * self.w_gain, self.bias, self.stride, self.padding, self.dilation, self.groups)
 
 
-class GainLinear(nn.Linear):
-    w_gain: float = _SLOW_GAIN
-
-    def forward(self, input: Tensor) -> Tensor:
-        return F.linear(input, self.weight * self.w_gain, self.bias)
-
-
-class GainLayerNorm32(LayerNorm32):
-    w_gain: float = _SLOW_GAIN
-
-    def forward(self, x: Tensor) -> Tensor:
-        with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            y = F.layer_norm(
-                x.float(),
-                self.normalized_shape,
-                (self.weight.float() * self.w_gain) if self.weight is not None else None,
-                self.bias.float() if self.bias is not None else None,
-                self.eps,
-            )
-        return y.to(x.dtype)
-
-
 class BoundedLayerNorm32(LayerNorm32):
     """Smoothly bounded LayerNorm scale (folded into plain LayerNorm32 on export)."""
 
-    w_span: float = _V2_GAIN_SPAN
-    pos_bound: bool = False
+    w_span: float = _DEFAULT_GAIN_SPAN
+    pos_bound: bool = True
 
     def effective_weight(self) -> Tensor | None:
         if self.weight is None:
             return None
         wf = self.weight.float()
-        if bool(getattr(self, "pos_bound", False)):
+        if bool(getattr(self, "pos_bound", True)):
             return _pos_bound_gain(wf)
         span = float(self.w_span)
         return 1.0 + span * torch.tanh((wf - 1.0) / span)
@@ -1789,7 +1674,7 @@ class BoundedLayerNorm32(LayerNorm32):
 class SpectralConv2d(nn.Conv2d):
     """Training-only Schatten-8 spectral-bounded Conv2d (folded losslessly into nn.Conv2d on export)."""
 
-    spectral_rho: float = _V2_RESIDUAL_RHO
+    spectral_rho: float = _RESIDUAL_SPECTRAL_CAP
 
     def effective_weight(self) -> Tensor:
         return _spectral_bound_weight(self.weight, float(self.spectral_rho))
@@ -1803,17 +1688,13 @@ class SpectralConv2d(nn.Conv2d):
 class SpectralLinear(nn.Linear):
     """Training-only Schatten-8 spectral-bounded Linear (folded losslessly into nn.Linear on export)."""
 
-    spectral_rho: float = _V3_CHART_E_RHO
+    spectral_rho: float = _CHART_SPECTRAL_CAP
 
     def effective_weight(self) -> Tensor:
         return _spectral_bound_linear_weight(self.weight, float(self.spectral_rho))
 
     def forward(self, input: Tensor) -> Tensor:
         return F.linear(input, self.effective_weight(), self.bias)
-
-
-class GainBifocalBlock(BifocalBlock):
-    wn_scale: float = _SLOW_GAIN
 
 
 class GainFarFourierPos2D(StationaryFourierPos2D):
@@ -1837,94 +1718,77 @@ class GainFarFourierPos2D(StationaryFourierPos2D):
         return pq, pk
 
 
-def _strip_conditioning_classes(model: nn.Module) -> None:
-    """Restore all dynamic wrapper subclasses to plain base modules without mutating weights."""
-    for mod in model.modules():
-        if isinstance(mod, (GainDWConv2d, GainConv2d, SpectralConv2d)):
-            mod.__class__ = nn.Conv2d
-            mod.__dict__.pop("dw_gain", None)
-            mod.__dict__.pop("w_gain", None)
-            mod.__dict__.pop("spectral_rho", None)
-        elif isinstance(mod, (GainLinear, SpectralLinear)):
-            mod.__class__ = nn.Linear
-            mod.__dict__.pop("w_gain", None)
-            mod.__dict__.pop("spectral_rho", None)
-        elif isinstance(mod, (GainLayerNorm32, BoundedLayerNorm32)):
-            mod.__class__ = LayerNorm32
-            mod.__dict__.pop("w_gain", None)
-            mod.__dict__.pop("w_span", None)
-            mod.__dict__.pop("pos_bound", None)
-        elif isinstance(mod, GainBifocalBlock):
-            mod.__class__ = BifocalBlock
-            mod.__dict__.pop("wn_scale", None)
-        elif isinstance(mod, GainFarFourierPos2D):
-            mod.__class__ = StationaryFourierPos2D
-            mod.__dict__.pop("amp_gain", None)
+class _CommandRead(SpectralConv2d):
+    """Reparameterize ink DC attenuation before the spectral map. Export folds both."""
+
+    def effective_weight(self) -> Tensor:
+        other, ink = self.weight.split((68, 56))
+        ink = ink - 0.875 * ink.mean((-2, -1), keepdim=True)
+        return _spectral_bound_weight(torch.cat((other, ink)), self.spectral_rho)
 
 
-def _apply_slow_gains(model: nn.Module, gain: float = _SLOW_GAIN, *, scale_weights: bool = True) -> dict[str, int]:
-    """Reparameterize the five low-fan-in structural weight classes by power-of-two `gain`."""
-    counts = {"dw3x3": 0, "wn_gain": 0, "ln_weight": 0, "far_pos_amp": 0, "boundary": 0}
-    for mod in model.modules():
-        if (
-            isinstance(mod, nn.Conv2d)
-            and not isinstance(mod, GainDWConv2d)
-            and mod.kernel_size == (3, 3)
-            and mod.groups == mod.in_channels
-            and mod.in_channels > 1
-        ):
-            if scale_weights:
-                with torch.no_grad():
-                    mod.weight.data.div_(gain)
-            mod.__class__ = GainDWConv2d
-            mod.dw_gain = float(gain)
-            counts["dw3x3"] += 1
-    for name, mod in model.named_modules():
-        leaf = name.rsplit(".", 1)[-1]
-        if isinstance(mod, BifocalBlock) and not isinstance(mod, GainBifocalBlock):
-            if mod.wn_gain is not None:
-                if scale_weights:
-                    with torch.no_grad():
-                        mod.wn_gain.data.div_(gain)
-                mod.__class__ = GainBifocalBlock
-                mod.wn_scale = float(gain)
-                counts["wn_gain"] += 1
-            if mod.far_pos is not None and not isinstance(mod.far_pos, GainFarFourierPos2D):
-                if scale_weights:
-                    with torch.no_grad():
-                        mod.far_pos.amplitude_cos.data.div_(gain)
-                        mod.far_pos.amplitude_sin.data.div_(gain)
-                mod.far_pos.__class__ = GainFarFourierPos2D
-                mod.far_pos.amp_gain = float(gain)
-                counts["far_pos_amp"] += 1
-        elif isinstance(mod, LayerNorm32) and not isinstance(mod, GainLayerNorm32) and mod.weight is not None:
-            if scale_weights:
-                with torch.no_grad():
-                    mod.weight.data.div_(gain)
-            mod.__class__ = GainLayerNorm32
-            mod.w_gain = float(gain)
-            counts["ln_weight"] += 1
-        elif leaf in ("stem_full", "tail_mix") and isinstance(mod, nn.Conv2d) and not isinstance(mod, GainConv2d):
-            if scale_weights:
-                with torch.no_grad():
-                    mod.weight.data.div_(gain)
-            mod.__class__ = GainConv2d
-            mod.w_gain = float(gain)
-            counts["boundary"] += 1
-        elif leaf == "chart_e" and isinstance(mod, nn.Linear) and not isinstance(mod, GainLinear):
-            if scale_weights:
-                with torch.no_grad():
-                    mod.weight.data.div_(gain)
-            mod.__class__ = GainLinear
-            mod.w_gain = float(gain)
-            counts["boundary"] += 1
-    return counts
+class ContourHead(nn.Module):
+    """Single native-lattice reconstruction head; attention steers local color transport."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.context = AffineConv(128, 32)
+        self.sample = NativeTransport()
+        self.mix = SpectralConv2d(64, 96, 3, padding=0)
+        self.mix.spectral_rho = 4.0
+        self.light = AffineConv(64, 1)
+        self.balance = BalanceRead()
+        self.commands = _CommandRead(64, 124, 3, padding=0)
+        self.commands.spectral_rho = 6.0
+        with torch.no_grad():
+            assert self.mix.bias is not None and self.commands.bias is not None
+            self.mix.bias.zero_()
+            self.light.coeff.mul_(0.05)
+            self.commands.weight.mul_(0.15)
+            self.commands.bias.zero_()
+            # Both outer apertures start at sigmoid(1).
+            self.commands.bias[66:68].fill_(1.0)
+
+    def control_kernel(self) -> tuple[Tensor, Tensor]:
+        mod = self.commands
+        coeff = mod.effective_weight() if isinstance(mod, SpectralConv2d) else mod.weight
+        assert mod.bias is not None
+        # The DC slowdown is already included in either weight above.
+        bias = torch.cat((mod.bias[:68], 0.125 * mod.bias[68:]))
+        return torch.cat((coeff, self.balance.kernel())), F.pad(bias, (0, 8))
+
+    def kernels(self) -> tuple[Tensor, Tensor]:
+        light, bias = self.light.kernel()
+        coeff, command_bias = self.control_kernel()
+        return torch.cat((light, coeff)), torch.cat((bias, command_bias))
+
+    def forward(self, body: Tensor, full: Tensor, rgb: Tensor) -> Tensor:
+        # Accumulate the affine lift with the original FP32 weights in AMP.
+        with torch.autocast(body.device.type, enabled=False):
+            c = self.context(body.to(self.context.coeff.dtype))
+        h, w = rgb.shape[-2:]
+        if c.shape[-2:] != (h, w):
+            c, full = c[..., :h, :w], full[..., :h, :w]
+        z = self.sample.analyse(rgb)
+        lanes = self.sample.features(z).to(c.dtype)
+        source = torch.cat((c, full, lanes), 1)
+        p, t, k = self.mix(F.pad(source, (1,) * 4, mode="replicate")).split((32, 32, 32), 1)
+        hidden = c + _tail_act(p, 0.25) * (1.0 + torch.tanh(t))
+        a, b = k.chunk(2, 1)
+        guide = _tail_act(a, 0.25) * (1.0 + torch.tanh(b))
+        x = F.pad(torch.cat((hidden, full, guide), 1), (1,) * 4, mode="replicate")
+        # Native command read stays FP32 under autocast. The TensorRT
+        # graph uses this same effective 136-row filter with FP16 weights.
+        w_eff, bias = self.kernels()
+        with torch.autocast(x.device.type, enabled=False):
+            q = F.conv2d(x.float(), w_eff.float(), bias.float())
+        return self.sample(z, self.sample.extra_y(rgb, z), q, rgb)
 
 
-def _apply_v2_conditioning(
-    model: nn.Module, gain: float = _SLOW_GAIN, *, pos_bound: bool = False, scale_weights: bool = True
+def _apply_bounded_conditioning(
+    model: nn.Module, gain: float = _SLOW_GAIN, *, pos_bound: bool = True, scale_weights: bool = True
 ) -> dict[str, int]:
-    """Apply v2/v3 bounded conditioning: safe SlowGain classes + bounded LN + Schatten-8 spectral caps."""
+    """Apply bounded conditioning: safe SlowGain classes + bounded LN + Schatten-8 spectral caps."""
     counts = {
         "dw3x3": 0,
         "far_pos_amp": 0,
@@ -1958,9 +1822,9 @@ def _apply_v2_conditioning(
                 mod.far_pos.__class__ = GainFarFourierPos2D
                 mod.far_pos.amp_gain = float(gain)
                 counts["far_pos_amp"] += 1
-        elif isinstance(mod, LayerNorm32) and not isinstance(mod, (GainLayerNorm32, BoundedLayerNorm32)) and mod.weight is not None:
+        elif isinstance(mod, LayerNorm32) and not isinstance(mod, BoundedLayerNorm32) and mod.weight is not None:
             mod.__class__ = BoundedLayerNorm32
-            mod.w_span = float(_V2_GAIN_SPAN)
+            mod.w_span = float(_DEFAULT_GAIN_SPAN)
             mod.pos_bound = bool(pos_bound)
             counts["bounded_ln"] += 1
         elif leaf == "stem_full" and isinstance(mod, nn.Conv2d) and not isinstance(mod, GainConv2d):
@@ -1970,32 +1834,24 @@ def _apply_v2_conditioning(
             mod.__class__ = GainConv2d
             mod.w_gain = float(gain)
             counts["boundary"] += 1
-        elif leaf == "chart_e" and isinstance(mod, nn.Linear) and not isinstance(mod, (GainLinear, SpectralLinear)):
-            if pos_bound:
-                mod.__class__ = SpectralLinear
-                mod.spectral_rho = float(_V3_CHART_E_RHO)
-                counts["spectral_linear"] += 1
-            else:
-                if scale_weights:
-                    with torch.no_grad():
-                        mod.weight.data.div_(gain)
-                mod.__class__ = GainLinear
-                mod.w_gain = float(gain)
-                counts["boundary"] += 1
+        elif leaf == "chart_e" and isinstance(mod, nn.Linear) and not isinstance(mod, SpectralLinear):
+            mod.__class__ = SpectralLinear
+            mod.spectral_rho = float(_CHART_SPECTRAL_CAP)
+            counts["spectral_linear"] += 1
         elif (
             isinstance(mod, nn.Conv2d)
             and not isinstance(mod, (GainDWConv2d, GainConv2d, SpectralConv2d))
-            and leaf in ("mid_conv", "conv", "conv_s", "mid_conv_g5", "conv_g5", "conv_after", "tail_unpack", "tail_mix")
+            and leaf in ("mid_conv", "conv", "conv_s", "mid_conv_g5", "conv_g5", "conv_after")
         ):
-            rho = _V2_TAIL_RHO if leaf in ("conv_after", "tail_unpack", "tail_mix") else _V2_RESIDUAL_RHO
+            rho = _TAIL_SPECTRAL_CAP if leaf == "conv_after" else _RESIDUAL_SPECTRAL_CAP
             mod.__class__ = SpectralConv2d
             mod.spectral_rho = float(rho)
             counts["spectral_conv"] += 1
     return counts
 
 
-def fold_slow_gains(model: nn.Module) -> None:
-    """Fold SlowGain, bounded LayerNorm, and spectral Conv2d/Linear reparameterizations into plain modules."""
+def _fold_slow_gain_wrappers(model: nn.Module) -> None:
+    """Fold SlowGain, bounded LayerNorm, and spectral Conv2d/Linear wrappers into plain modules."""
     for mod in model.modules():
         if isinstance(mod, GainDWConv2d):
             g = float(getattr(mod, "dw_gain", _SLOW_GAIN))
@@ -2013,13 +1869,6 @@ def fold_slow_gains(model: nn.Module) -> None:
                 mod.weight.data.copy_(mod.effective_weight())
             mod.__class__ = nn.Linear
             mod.__dict__.pop("spectral_rho", None)
-        elif isinstance(mod, GainBifocalBlock):
-            g = float(getattr(mod, "wn_scale", _SLOW_GAIN))
-            if mod.wn_gain is not None:
-                with torch.no_grad():
-                    mod.wn_gain.data.mul_(g)
-            mod.__class__ = BifocalBlock
-            mod.__dict__.pop("wn_scale", None)
         elif isinstance(mod, GainFarFourierPos2D):
             g = float(getattr(mod, "amp_gain", _SLOW_GAIN))
             with torch.no_grad():
@@ -2027,13 +1876,6 @@ def fold_slow_gains(model: nn.Module) -> None:
                 mod.amplitude_sin.data.mul_(g)
             mod.__class__ = StationaryFourierPos2D
             mod.__dict__.pop("amp_gain", None)
-        elif isinstance(mod, GainLayerNorm32):
-            g = float(getattr(mod, "w_gain", _SLOW_GAIN))
-            if mod.weight is not None:
-                with torch.no_grad():
-                    mod.weight.data.mul_(g)
-            mod.__class__ = LayerNorm32
-            mod.__dict__.pop("w_gain", None)
         elif isinstance(mod, BoundedLayerNorm32):
             if mod.weight is not None:
                 with torch.no_grad():
@@ -2049,61 +1891,36 @@ def fold_slow_gains(model: nn.Module) -> None:
                 mod.weight.data.mul_(g)
             mod.__class__ = nn.Conv2d
             mod.__dict__.pop("w_gain", None)
-        elif isinstance(mod, GainLinear):
-            g = float(getattr(mod, "w_gain", _SLOW_GAIN))
-            with torch.no_grad():
-                mod.weight.data.mul_(g)
-            mod.__class__ = nn.Linear
-            mod.__dict__.pop("w_gain", None)
+
+
+def fold_slow_gains(model: nn.Module) -> None:
+    """Fold SlowGain, bounded LayerNorm, spectral caps, and model metadata atomically."""
+    if isinstance(model, FlashRelay):
+        model.fold_for_export()
+        return
+    _fold_slow_gain_wrappers(model)
 
 
 # ---------------------------------------------------------------------------
-# 9. FlashRelay Top-Level Architecture
+# 9. State Dict Helpers & FlashRelay Top-Level Architecture
 # ---------------------------------------------------------------------------
-
-_COMPAT_PREFIXES = ("inner.r10.base.core.", "inner.r10.base.", "inner.r10.", "inner.")
-_G4_SHIFT_RE = re.compile(r"^groups\.4\.blocks\.([4-7])\.(.+)$")
-_G5_C0_RE = re.compile(r"^g5_cell_0\.blocks\.([0-3])\.(.+)$")
-_G5_C1_RE = re.compile(r"^g5_cell_1\.blocks\.([0-3])\.(.+)$")
-_G5_EXT_RE = re.compile(r"^g5_ext\.([0-3])\.(.+)$")
 
 
 def normalize_state_dict(state_dict: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize wrapper prefixes and legacy checkpoint keys into flat FlashRelay keys."""
-    stripped: list[tuple[str, Any]] = []
+    """Strip compiler/DDP wrapper prefixes (`_orig_mod.`, `module.`) into flat FlashRelay keys."""
+    out: dict[str, Any] = {}
     for raw_key, val in state_dict.items():
         if not isinstance(raw_key, str):
             raise ValueError(f"State dict key must be a string, got {type(raw_key).__name__}.")
         key = raw_key
-        for wrap in ("_orig_mod.", "module."):
-            if key.startswith(wrap):
-                key = key[len(wrap) :]
-        for pref in _COMPAT_PREFIXES:
-            if key.startswith(pref):
-                key = key[len(pref) :]
+        while True:
+            changed = False
+            for wrap in ("_orig_mod.", "module."):
+                if key.startswith(wrap):
+                    key = key[len(wrap) :]
+                    changed = True
+            if not changed:
                 break
-        stripped.append((key, val))
-
-    # Legacy 7-block G4 layout had an excised block 3 and blocks numbered 0..2, 4..7.
-    # Never renumber native 7-block checkpoints that already use contiguous 0..6 indices.
-    keys_set = {k for k, _ in stripped}
-    legacy_g4 = (
-        any(k.startswith("groups.4.blocks.7.") for k in keys_set)
-        and not any(k.startswith("groups.4.blocks.3.") for k in keys_set)
-    )
-
-    out: dict[str, Any] = {}
-    for key, val in stripped:
-        if legacy_g4 and (m := _G4_SHIFT_RE.match(key)) is not None:
-            key = f"groups.4.blocks.{int(m.group(1)) - 1}.{m.group(2)}"
-        elif (m := _G5_C0_RE.match(key)) is not None:
-            key = f"g5_blocks.{m.group(1)}.{m.group(2)}"
-        elif (m := _G5_C1_RE.match(key)) is not None:
-            key = f"g5_blocks.{int(m.group(1)) + 4}.{m.group(2)}"
-        elif (m := _G5_EXT_RE.match(key)) is not None:
-            key = f"g5_blocks.{int(m.group(1)) + 8}.{m.group(2)}"
-        elif key.startswith("g5_blk13."):
-            key = "g5_blocks.12." + key[len("g5_blk13.") :]
         if key in out:
             raise ValueError(f"Duplicate parameter key after normalization: {key!r}.")
         out[key] = val
@@ -2123,102 +1940,90 @@ def _init_linear_and_ln(mod: nn.Module) -> None:
                 nn.init.zeros_(m.bias)
 
 
-def detect_checkpoint_schema(state_dict: Mapping[str, Any]) -> tuple[int, bool, bool]:
-    """Return `(arch_version, slow_gains_folded, wn_folded)` for a normalized FlashRelay state dict."""
-    if "_flashrelay_schema" in state_dict:
-        raw = state_dict["_flashrelay_schema"]
-        if not torch.is_tensor(raw) or raw.numel() < 3:
-            raise ValueError("Corrupted _flashrelay_schema marker in checkpoint.")
-        vals = [int(x) for x in raw.detach().cpu().reshape(-1).tolist()]
-        ver, sg_f, wn_f = vals[0], bool(vals[1]), bool(vals[2])
-        if ver not in (1, 2, 3, 4):
-            raise ValueError(f"Unsupported FlashRelay checkpoint arch_version={ver}.")
-        has_wn = any(k.endswith(".wn_gain") for k in state_dict)
-        if wn_f == has_wn:
-            raise ValueError(
-                f"Inconsistent FlashRelay v{ver} schema: wn_folded={wn_f} but wn_gain keys present={has_wn}."
-            )
-        return ver, sg_f, wn_f
+def _cross(mod: PhaseCrossing, side: Tensor, state: Tensor, fast: bool) -> Tensor:
+    if fast and _CUDA_ACCEL is not None:
+        return _CUDA_ACCEL._fast_phase_crossing(mod, side, state, sys.modules[__name__])
+    return mod(side, state)
 
-    if "tail_origin_bias" in state_dict or "phase_head.out_y.weight" in state_dict:
-        raise ValueError("Corrupted FlashRelay v3 checkpoint: missing _flashrelay_schema marker.")
 
-    wn_folded = not any(k.endswith(".wn_gain") for k in state_dict)
-    ln_weights = [
-        v.detach().float().abs().median().item()
-        for k, v in state_dict.items()
-        if (k.endswith(".norm1.weight") or k.endswith(".norm2.weight"))
-        and torch.is_tensor(v)
-        and v.is_floating_point()
-    ]
-    if not ln_weights:
-        raise ValueError("State dict is missing FlashRelay LayerNorm weights.")
-    ln_med = float(torch.tensor(ln_weights).median().item())
-    slow_gains_folded = ln_med >= 0.55
-    return 1, slow_gains_folded, wn_folded
+def _conv_skip(mod: nn.Module, state: Tensor, fast: bool) -> Tensor:
+    x = _rms_cond_nhwc(state)
+    if fast and _CUDA_ACCEL is not None:
+        return state + _CUDA_ACCEL._fast_conv2d_nhwc(mod, x)
+    return state + mod(x.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+
+
+def _block(mod: BifocalBlock, x: Tensor, fast: bool, check: bool) -> Tensor:
+    if not fast or _CUDA_ACCEL is None:
+        return _run_selective_ckpt(mod, x) if check else mod(x)
+    if not check:
+        return _CUDA_ACCEL._fast_bifocal_block(mod, x, _AMP_BOUND, sys.modules[__name__])
+    fn = partial(_CUDA_ACCEL._fast_bifocal_block, mod, amp_bound=_AMP_BOUND, helpers=sys.modules[__name__])
+    return _CUDA_ACCEL._run_selective_ckpt(fn, x)
+
+
+def _from_side(x: Tensor) -> Tensor:
+    return F.pixel_unshuffle(_unpack_origin11_zero(x.permute(0, 3, 1, 2)), 2).permute(0, 2, 3, 1)
+
+
+def resolve_checkpoint_schema(state_dict: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Validate the internal `_flashrelay_schema` marker and return `(slow_gains_folded, wn_folded)`."""
+    raw = state_dict.get("_flashrelay_schema")
+    if (
+        not isinstance(raw, Tensor)
+        or raw.ndim != 1
+        or raw.numel() != 3
+        or raw.dtype != torch.int32
+    ):
+        raise ValueError(
+            "Checkpoint is missing the FlashRelay format marker; "
+            "only checkpoints saved by this FlashRelay architecture are supported."
+        )
+    vals = [int(v) for v in raw.detach().cpu().tolist()]
+    marker_id, sg_i, wn_i = vals[0], vals[1], vals[2]
+    if marker_id != 12 or sg_i not in (0, 1) or wn_i not in (0, 1):
+        raise ValueError(
+            "Unsupported FlashRelay checkpoint format; "
+            "only raw unfused checkpoints from this architecture are supported."
+        )
+    return bool(sg_i), bool(wn_i)
 
 
 class FlashRelay(nn.Module):
-    """FlashRelay x2 super-resolution Transformer (C=128, 48 blocks, 8.765M folded params)."""
+    """FlashRelay 2x super-resolution Transformer with native-lattice contour reconstruction."""
 
-    def __init__(
-        self,
-        scale: int = 2,
-        use_check: bool = False,
-        arch_version: int | None = None,
-        v2_ablate: Sequence[str] = (),
-        qk_gain: bool = False,
-        head_zero_sum: bool = False,
-        tail_zero_sum: bool = False,
-        pu_zero_sum: bool = False,
-        grid_fix: int = 0,
-        grid_fix_pu: int = 0,
-        grid_fix_tent: bool = False,
-        grid_fix_out: int = 0,
-        chan_attn: bool = False,
-        chan_blocks: int = 0,
-        chan_gate_init: float = 0.0,
-        trunk_keep: Sequence[Sequence[int]] = (),
-        base_blur: float = 0.0,
-        restore_blocks: Sequence[int] = (),
-    ) -> None:
+    scale = 2
+    unit = 4
+    dim = 128
+    compile_fullgraph = True
+    compile_dynamic = False
+
+    @property
+    def compile_cache_key_tag(self) -> str:
+        return "flashrelay-" + ("check" if self.use_check else "full")
+
+    def __init__(self, scale: int = 2, use_check: bool = False) -> None:
         super().__init__()
         if scale != 2:
-            raise ValueError(f"FlashRelay currently supports scale=2, got {scale}.")
-        self._arch_version_locked = arch_version is not None
-        ver = 2 if arch_version is None else int(arch_version)
-        if ver not in (1, 2, 3, 4):
-            raise ValueError(f"Unsupported FlashRelay arch_version={ver}; expected 1, 2, 3, or 4.")
-        self.scale = scale
-        self.dim = 128
-        self.unit = 4
-        self.arch_version = ver
-        self.use_check = bool(use_check)
-        self.g5_roles = dict(_G5_IET_ROLES)
-        self.compile_cache_key_tag = f"flashrelay-v{self.arch_version}-coherent-fp32bridge-v3"
-        self._cuda_accel_ready = bool(_CUDA_ACCEL is not None and _CUDA_ACCEL.is_available())
-        if self.use_check and _CUDA_ACCEL is not None:
-            _CUDA_ACCEL.enable_checkpoint_compile()
+            raise ValueError("FlashRelay supports scale=2 only")
 
-        is_v2 = self.arch_version >= 2
-        is_v3 = self.arch_version >= 3
-        # v4 = v3 plus the exit tower on both PU2 origins (same parameters; v3 weights warm-start it)
-        self.dual_tower = self.arch_version >= 4
-        self.tail_linear_blend = float(_V3_TAIL_LINEAR_BLEND) if is_v3 else 0.0
-        self.rms_tail = is_v2  # RMS conditioning at the trunk/G5/tail sites of the top-level forward
-        if is_v2:
-            self._flashrelay_schema: Tensor
-            self.register_buffer("_flashrelay_schema", torch.tensor([self.arch_version, 0, 0], dtype=torch.int32), persistent=True)
+        self.g5_roles = dict(_G5_IET_ROLES)
+        self._cuda_accel_ready = bool(_CUDA_ACCEL is not None and _CUDA_ACCEL.is_available())
+        self._check = False
+        self.use_check = use_check
+        self._slow_gains_folded = False
+        self._wn_folded = False
 
         self.mean: Tensor
         self.register_buffer("mean", torch.tensor(_RGB_MEAN).view(1, 3, 1, 1), persistent=False)
+        self._flashrelay_schema: Tensor
+        self.register_buffer("_flashrelay_schema", torch.tensor([12, 0, 0], dtype=torch.int32), persistent=True)
 
         # Dual-origin stem
         self.stem_full = nn.Conv2d(3, 16, 3, padding=1)
         self.stem_pack = nn.Conv2d((3 + 16) * 4, 128, 3, padding=1)
 
-        # 33-block trunk (G0-G4), or the blocks of it that `trunk_keep` lists
-        trunk_specs, trunk_roles, smooth_q = _trunk_layout(trunk_keep)
+        # 33-block trunk (G0-G4)
         self.groups = nn.ModuleList(
             [
                 FlashRelayGroup(
@@ -2226,25 +2031,23 @@ class FlashRelay(nn.Module):
                     dim=128,
                     ffn_dim=128,
                     mid_conv=(gi in _TRUNK_MID_CONV),
-                    iet_roles=trunk_roles.get(gi),
-                    qk_norm=is_v2,
-                    bounded_wn=is_v2,
-                    pos_bound=is_v3,
-                    rms_cond=is_v2,
-                    smooth_q_blocks=(
-                        {bi: fh for (g_i, bi), fh in smooth_q.items() if g_i == gi} if is_v3 else None
-                    ),
+                    iet_roles=_TRUNK_IET_ROLES.get(gi),
+                    qk_norm=True,
+                    bounded_wn=True,
+                    pos_bound=True,
+                    rms_cond=True,
+                    smooth_q_blocks={bi: fh for (g_i, bi), fh in _SMOOTH_Q_SPECS.items() if g_i == gi},
                 )
-                for gi, specs in enumerate(trunk_specs)
+                for gi, specs in enumerate(_TRUNK_SPECS)
             ]
         )
 
-        # Origin-(1,1) delay stream and regional Flash-ATD at G4
-        self.cross_g0 = PhaseCrossing(128, rms_cond=is_v2)
-        self.cross_g2 = PhaseCrossing(128, rms_cond=is_v2)
+        # Origin-(1,1) side stream and regional Flash-ATD at G4
+        self.cross_g0 = PhaseCrossing(128, rms_cond=True)
+        self.cross_g2 = PhaseCrossing(128, rms_cond=True)
         self.side_norm_g4 = LayerNorm32(128)
         self.side_ffn_g4 = SpatialGatedFFN(128, 128)
-        self.cross_g4 = PhaseCrossing(128, rms_cond=is_v2)
+        self.cross_g4 = PhaseCrossing(128, rms_cond=True)
         self.rev_proj_g2 = nn.Linear(128, 128)
         self.rev_proj_g4 = nn.Linear(128, 128)
         self.atd_g4 = RegionalFlashATD(
@@ -2252,9 +2055,9 @@ class FlashRelay(nn.Module):
             n_slots=64,
             dict_gain=1.0,
             tau_gain=1.0,
-            gate_gain=1.0 if is_v3 else _SLOW_GAIN,
-            tau_max=_V3_ATD_TAU_MAX if is_v3 else 8.0,
-            gate_bound=_V3_ATD_GATE_BOUND if is_v3 else None,
+            gate_gain=1.0,
+            tau_max=_ATD_TAU_MAX,
+            gate_bound=_ATD_GATE_BOUND,
         )
 
         # 13-block synthesis stage (G5) with LR feature-chart bridge and 3-tap readout
@@ -2270,9 +2073,9 @@ class FlashRelay(nn.Module):
                     near_shift=near_shift,
                     far_shift=far_shift,
                     far_window=64 if idx in _G5_IET_ROLES else 32,
-                    qk_norm=is_v2,
-                    bounded_wn=is_v2,
-                    pos_bound=is_v3,
+                    qk_norm=True,
+                    bounded_wn=True,
+                    pos_bound=True,
                 )
                 for idx, (n_near, near_shift, far_shift) in enumerate(_G5_SPEC)
             ]
@@ -2282,147 +2085,44 @@ class FlashRelay(nn.Module):
         self.g5_proj13 = nn.Linear(128, 128, bias=False)
         self.cell2_theta = nn.Parameter(torch.zeros(1))
         self.conv_g5 = nn.Conv2d(128, 128, 3, padding=1)
-        self.cross_g5 = PhaseCrossing(128, rms_cond=is_v2)
-
-        # Dual-origin tail, 2-block exit refinement tower, and Haar detail head
         self.conv_after = nn.Conv2d(128, 128, 3, padding=1)
-        self.tail_unpack = nn.Conv2d(128, 128, 3, padding=1)
-        self.side_unpack = nn.Linear(128, 128)
-        self.tail_mix = nn.Conv2d(32 + 16, 32, 3, padding=1)
-        if is_v3:
-            self.tail_origin_bias: nn.Parameter | None = nn.Parameter(torch.zeros(2, 32))
-        else:
-            self.register_parameter("tail_origin_bias", None)
-        self.tail_last = nn.Conv2d(32, 12, 3, padding=1)
-        self.phase_head = SideTappedPhaseHead(dim=128, tail_mid_ch=32, stem_ch=16, hid=48, split_chroma=is_v3)
 
-        self.priv_block = BifocalBlock(
-            dim=128, ffn_dim=128, n_near=2, near_shift=0, far_shift=False, qk_norm=is_v2, bounded_wn=is_v2, pos_bound=is_v3
+        # Serial refinement pair on the joint synthesis state (no separate RGB write)
+        self.refine = nn.ModuleList(
+            [
+                BifocalBlock(
+                    dim=128, ffn_dim=128, n_near=2, near_shift=0, far_shift=False,
+                    qk_norm=True, bounded_wn=True, pos_bound=True,
+                ),
+                BifocalBlock(
+                    dim=128, ffn_dim=128, n_near=2, near_shift=4, far_shift=True,
+                    qk_norm=True, bounded_wn=True, pos_bound=True,
+                ),
+            ]
         )
-        self.priv_block_2 = BifocalBlock(
-            dim=128, ffn_dim=128, n_near=2, near_shift=4, far_shift=True, qk_norm=is_v2, bounded_wn=is_v2, pos_bound=is_v3
-        )
-        self.priv_proj = nn.Linear(128, 128, bias=False)
 
-        perm_idx = torch.tensor([(73 * i + 19) % 128 for i in range(128)], dtype=torch.long)
-        perm_sgn = torch.tensor(
-            [-1.0 if (bin(i & 85).count("1") & 1) else 1.0 for i in range(128)], dtype=torch.float32
-        )
-        self.perm_idx: Tensor
-        self.perm_sgn: Tensor
-        self.register_buffer("perm_idx", perm_idx, persistent=False)
-        self.register_buffer("perm_sgn", perm_sgn, persistent=False)
+        self._init_trunk_weights()
+        self.gain_counts = _apply_bounded_conditioning(self, gain=_SLOW_GAIN, pos_bound=True, scale_weights=True)
 
-        self._init_weights()
-        if is_v2:
-            self.gain_counts = _apply_v2_conditioning(self, gain=_SLOW_GAIN, pos_bound=is_v3, scale_weights=True)
-            if v2_ablate:
-                self._ablate_v2(v2_ablate)
-            if qk_gain:  # experimental: bounded learnable per-head logit gain after the Q/K norm
-                for m in self.modules():
-                    if isinstance(m, BifocalBlock) and m.qk_norm:
-                        m.q_gain = nn.Parameter(torch.zeros(4))
-        else:
-            self.gain_counts = _apply_slow_gains(self, gain=_SLOW_GAIN, scale_weights=True)
-        self.phase_head.zero_sum = bool(head_zero_sum)
-        self.tail_zero_sum = bool(tail_zero_sum)
-        self.pu_zero_sum = bool(pu_zero_sum)
-        self.phase_head.pu_zero_sum = self.pu_zero_sum
-        for k in (grid_fix, grid_fix_pu, grid_fix_out):
-            if k and (k < 3 or k % 2 == 0):
-                raise ValueError(f"FlashRelay: grid_fix windows must be 0 or odd >= 3, got {k}")
-        self.grid_fix = int(grid_fix)
-        self.grid_fix_pu = int(grid_fix_pu) or self.grid_fix
-        self.grid_fix_tent = bool(grid_fix_tent)
-        self.phase_head.mean_window = self.grid_fix
-        self.phase_head.pu_window = self.grid_fix_pu
-        self.phase_head.tent = self.grid_fix_tent
-        self.grid_fix_out = int(grid_fix_out)
-        # one after each trunk group, on the PU2 tokens
-        self.chan_attn = nn.ModuleList(ImageChannelAttention(self.dim) for _ in self.groups) if chan_attn else None
-        if chan_blocks:  # spread over each group, the last one after its last block
-            for group in self.groups:
-                n = len(group.blocks)
-                group.chan = nn.ModuleDict(
-                    {str(n * (i + 1) // int(chan_blocks) - 1): ChannelBlock(self.dim, gate_init=chan_gate_init) for i in range(int(chan_blocks))}
-                )
-        self.base_blur = float(base_blur)
-        # after trunk group 0, so the rest of the trunk and the side stream read the cleaned state
-        self.restore = RestoreUNet(self.dim, restore_blocks) if restore_blocks else None
-        self._init_args = (
-            scale, use_check, tuple(v2_ablate), qk_gain, bool(head_zero_sum), bool(tail_zero_sum), self.pu_zero_sum,
-            self.grid_fix, int(grid_fix_pu), self.grid_fix_tent, self.grid_fix_out, bool(chan_attn),
-            int(chan_blocks), float(chan_gate_init), tuple(tuple(int(i) for i in g) for g in trunk_keep), self.base_blur,
-            tuple(int(n) for n in restore_blocks),
-        )
-        self.register_load_state_dict_pre_hook(_q_gain_load_pre_hook)
-        self.register_load_state_dict_pre_hook(_chan_attn_load_pre_hook)
-        self.rvsr_ctx: dict[str, Any] = {}  # RVSR: the stem's per-frame context
+        # Native-lattice reconstruction head (constructed after trunk conditioning)
+        self.finish = ContourHead()
 
-    _V2_PARTS = ("qk_norm", "rms_cond", "spectral", "ln", "wn")
+        # Keep both side-to-primary returns and regional ATD gate open on the first backward.
+        with torch.no_grad():
+            for proj in (self.rev_proj_g2, self.rev_proj_g4):
+                nn.init.eye_(proj.weight)
+                proj.weight.mul_(1.0 / 32.0)
+            self.atd_g4.gate.fill_(1.0 / 32.0)
 
-    @torch.no_grad()
-    def _ablate_v2(self, parts: Sequence[str], gain: float = _SLOW_GAIN) -> None:
-        """Experiment only: revert the named v2 pieces of a freshly initialised v2 model to their v1
-        form (qk_norm, rms_cond, spectral: spectral convs and tail_mix, ln: LayerNorm scales,
-        wn: Q/K/gate weight-norm gains). Not loadable as v2 checkpoints for deployment."""
-        bad = set(parts) - set(self._V2_PARTS)
-        if bad:
-            raise ValueError(f"FlashRelay: unknown v2_ablate parts {sorted(bad)}")
-        if "rms_cond" in parts:
-            self.rms_tail = False
-        for name, mod in self.named_modules():
-            leaf = name.rsplit(".", 1)[-1]
-            if isinstance(mod, BifocalBlock):
-                if "qk_norm" in parts:
-                    mod.qk_norm = False
-                if "wn" in parts and mod.wn_gain is not None and not isinstance(mod, GainBifocalBlock):
-                    mod.bounded_wn = False
-                    mod.wn_gain.data.div_(gain)
-                    mod.__class__ = GainBifocalBlock
-                    mod.wn_scale = float(gain)
-            elif isinstance(mod, FlashRelayGroup | PhaseCrossing) and "rms_cond" in parts:
-                mod.rms_cond = False
-            elif isinstance(mod, BoundedLayerNorm32) and "ln" in parts:
-                mod.__dict__.pop("w_span", None)
-                mod.weight.data.div_(gain)
-                mod.__class__ = GainLayerNorm32
-                mod.w_gain = float(gain)
-            elif isinstance(mod, SpectralConv2d) and "spectral" in parts:
-                mod.__dict__.pop("spectral_rho", None)
-                if leaf == "tail_mix":
-                    mod.weight.data.div_(gain)
-                    mod.__class__ = GainConv2d
-                    mod.w_gain = float(gain)
-                else:
-                    mod.__class__ = nn.Conv2d
-
-    def _init_weights(self) -> None:
+    def _init_trunk_weights(self) -> None:
         _init_linear_and_ln(self)
-        if self.phase_head.split_chroma:
-            self.phase_head.gate_dw_luma.reset_parameters()
-            nn.init.ones_(self.phase_head.gate_smooth_scale)
-            nn.init.zeros_(self.phase_head.gate_smooth_bias)
-            for conv in (self.phase_head.out_y, self.phase_head.out_cdc, self.phase_head.out_cac):
-                nn.init.zeros_(conv.weight)
-                if conv.bias is not None:
-                    nn.init.zeros_(conv.bias)
-        else:
-            self.phase_head.gate_dw.reset_parameters()
-            nn.init.zeros_(self.phase_head.out_conv.weight)
-            if self.phase_head.out_conv.bias is not None:
-                nn.init.zeros_(self.phase_head.out_conv.bias)
-
         for mod in self.modules():
             if isinstance(mod, BifocalBlock) and mod.smooth_q_gate is not None:
                 nn.init.zeros_(mod.smooth_q_gate.weight)
                 if mod.smooth_q_gate.bias is not None:
                     nn.init.zeros_(mod.smooth_q_gate.bias)
 
-        if self.tail_origin_bias is not None:
-            nn.init.zeros_(self.tail_origin_bias)
-
-        for proj in (self.chart_d, self.synth_0, self.synth_1, self.g5_proj13, self.priv_proj):
+        for proj in (self.chart_d, self.synth_0, self.synth_1, self.g5_proj13):
             nn.init.eye_(proj.weight)
         with torch.no_grad():
             eye16 = torch.eye(16, dtype=self.chart_e.weight.dtype, device=self.chart_e.weight.device)
@@ -2438,148 +2138,125 @@ class FlashRelay(nn.Module):
                 if g.mid_conv.bias is not None:
                     nn.init.zeros_(g.mid_conv.bias)
 
-        for mod in (self.mid_conv_g5, self.conv_g5, self.rev_proj_g2, self.rev_proj_g4, self.tail_last):
+        for mod in (self.mid_conv_g5, self.conv_g5, self.rev_proj_g2, self.rev_proj_g4):
             nn.init.zeros_(mod.weight)
             if mod.bias is not None:
                 nn.init.zeros_(mod.bias)
+
+    @property
+    def use_check(self) -> bool:
+        return self._check
+
+    @use_check.setter
+    def use_check(self, value: bool) -> None:
+        if value and _CUDA_ACCEL is not None:
+            _CUDA_ACCEL.enable_checkpoint_compile()
+        self._check = bool(value)
+
+    def _require_coherent_weights(self) -> None:
+        raw = isinstance(self.finish.commands, SpectralConv2d)
+        if self._slow_gains_folded != self._wn_folded or self._slow_gains_folded == raw:
+            raise RuntimeError("Partially folded FlashRelay model. Reload raw weights.")
+
+    def _save_to_state_dict(self, destination: dict[str, Any], prefix: str, keep_vars: bool) -> None:
+        self._require_coherent_weights()
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        marker = state_dict.get(prefix + "_flashrelay_schema")
+        if (
+            not isinstance(marker, Tensor)
+            or marker.dtype != torch.int32
+            or marker.tolist() != [12, 0, 0]
+            or self._slow_gains_folded
+        ):
+            raise ValueError(
+                "Load only raw unfused FlashRelay checkpoints into an unfused model"
+            )
+        # Enforce exact raw key, shape, and dtype set even when caller passes strict=False.
+        expected = self.state_dict(prefix=prefix)
+        if expected.keys() != state_dict.keys():
+            raise ValueError("Expected the complete raw FlashRelay parameter set")
+        for key, tensor in expected.items():
+            src = state_dict[key]
+            if (
+                not isinstance(src, Tensor)
+                or src.shape != tensor.shape
+                or src.dtype != tensor.dtype
+            ):
+                raise ValueError(f"Incompatible tensor for {key}")
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     @classmethod
     def from_state_dict(
         cls,
         state_dict: Mapping[str, Any],
-        arch_version: int | str = "auto",
-        use_check: bool = False,
+        *,
         scale: int = 2,
+        use_check: bool = False,
     ) -> FlashRelay:
-        """Instantiate the matching FlashRelay version (v1, v2, or v3) and strictly load `state_dict`."""
-        norm_state = normalize_state_dict(state_dict)
-        det_ver, sg_folded, wn_folded = detect_checkpoint_schema(norm_state)
-        if arch_version != "auto":
-            req_ver = int(arch_version)
-            if req_ver != det_ver:
-                raise ValueError(
-                    f"Checkpoint arch_version={det_ver} does not match requested arch_version={req_ver}."
-                )
-        model = cls(scale=scale, use_check=use_check, arch_version=det_ver)
-        if sg_folded:
-            model.fold_for_export()
-        if wn_folded:
-            model.fold_weight_norms()
-        model.load_state_dict(norm_state, strict=True)
+        """Instantiate FlashRelay and strictly load a raw unfused state dict."""
+        norm = normalize_state_dict(state_dict)
+        resolve_checkpoint_schema(norm)
+        model = cls(scale=scale, use_check=use_check)
+        model.load_state_dict(norm, strict=True)
         return model
 
-    def _adapt_to_legacy_v1(self, slow_gains_folded: bool, wn_folded: bool) -> None:
-        """Reconfigure an unlocked FlashRelay instance in-place to load a legacy v1 checkpoint."""
-        self.arch_version = 1
-        self.rms_tail = False
-        self._buffers.pop("_flashrelay_schema", None)
-        for mod in self.modules():
-            if isinstance(mod, FlashRelayGroup):
-                mod.rms_cond = False
-            elif isinstance(mod, PhaseCrossing):
-                mod.rms_cond = False
-            elif isinstance(mod, BifocalBlock):
-                mod.qk_norm = False
-                mod.bounded_wn = False
-                if wn_folded:
-                    mod.wn_gain = None
-                elif not slow_gains_folded:
-                    mod.__class__ = GainBifocalBlock
-                    mod.wn_scale = float(_SLOW_GAIN)
-            elif isinstance(mod, BoundedLayerNorm32):
-                if slow_gains_folded:
-                    mod.__class__ = LayerNorm32
-                else:
-                    mod.__class__ = GainLayerNorm32
-                    mod.w_gain = float(_SLOW_GAIN)
-            elif isinstance(mod, SpectralConv2d):
-                mod.__class__ = nn.Conv2d
-        if not slow_gains_folded and not isinstance(self.tail_mix, GainConv2d):
-            self.tail_mix.__class__ = GainConv2d
-            self.tail_mix.w_gain = float(_SLOW_GAIN)
-        if slow_gains_folded:
-            self.fold_for_export()
-        if wn_folded:
-            self.fold_weight_norms()
+    def _apply(self, fn: Any, recurse: bool = True) -> FlashRelay:
+        super()._apply(fn, recurse)
+        if self.training and self.mean.is_cuda and _CUDA_ACCEL is not None:
+            self._cuda_accel_ready = bool(_CUDA_ACCEL.ensure_loaded(allow_jit=True))
+        return self
 
-    def _match_checkpoint(self, state_dict: Mapping[str, Any], strict: bool = True) -> None:
-        """Reconfigure this model to the checkpoint's version (unlocked models only) and fold state (always)."""
-        ckpt_ver, sg_folded, wn_folded = detect_checkpoint_schema(state_dict)
-        if ckpt_ver == 3 and self.arch_version == 4 and self._arch_version_locked:
-            pass  # warm start: v3 and v4 share the state dict layout; load_state_dict re-marks it as v4
-        elif ckpt_ver != self.arch_version:
-            if self._arch_version_locked:
-                if strict:
-                    raise ValueError(
-                        f"Cannot load FlashRelay v{ckpt_ver} checkpoint into locked FlashRelay arch_version="
-                        f"{self.arch_version} (use flashrelay(arch_version={ckpt_ver}) or FlashRelay.from_state_dict())."
-                    )
-                return
-            if ckpt_ver == 1 and self.arch_version == 2:
-                self._adapt_to_legacy_v1(slow_gains_folded=sg_folded, wn_folded=wn_folded)
-                return
-            # other version changes (to or from v3) rebuild the modules; traiNNer builds optimizers after loading
-            (
-                scale, use_check, v2_ablate, qk_gain, head_zero_sum, tail_zero_sum, pu_zero_sum, grid_fix, grid_fix_pu,
-                grid_fix_tent, grid_fix_out, chan_attn, chan_blocks, chan_gate_init, trunk_keep, base_blur,
-                restore_blocks,
-            ) = self._init_args
-            dev = self.mean.device
-            FlashRelay.__init__(self, scale=scale, use_check=use_check, arch_version=ckpt_ver, v2_ablate=v2_ablate, qk_gain=qk_gain, head_zero_sum=head_zero_sum, tail_zero_sum=tail_zero_sum, pu_zero_sum=pu_zero_sum, grid_fix=grid_fix, grid_fix_pu=grid_fix_pu, grid_fix_tent=grid_fix_tent, grid_fix_out=grid_fix_out, chan_attn=chan_attn, chan_blocks=chan_blocks, chan_gate_init=chan_gate_init, trunk_keep=trunk_keep, base_blur=base_blur, restore_blocks=restore_blocks)
-            self._arch_version_locked = False
-            self.to(dev)
-        if sg_folded:  # both folds are idempotent
-            self.fold_for_export()
-        if wn_folded:
-            self.fold_weight_norms()
-
-    def map_state_dict(self, state_dict: Mapping[str, Any]) -> dict[str, Any]:
-        """traiNNer load hook, run before the checkpoint's keys are compared with this model's.
-
-        A config-built model (no explicit `arch_version`) reconfigures itself here to match the
-        checkpoint (v1 checkpoints switch it to v1; folded checkpoints fold it), so the key check
-        and the strict load both see matching layouts and v1 weights keep their v1 behaviour.
-        Parameters are reused in place, so optimizer state built afterwards maps unchanged.
-        """
-        if any(
-            isinstance(k, str)
-            and k.startswith(
-                ("_orig_mod.", "module.", "inner.", "g5_cell_0.", "g5_cell_1.", "g5_ext.", "g5_blk13.", "groups.4.blocks.7.")
-            )
-            for k in state_dict
+    def train(self, mode: bool = True) -> FlashRelay:
+        if mode and self._slow_gains_folded:
+            raise RuntimeError("Use raw weights to train; prepare_for_export is irreversible")
+        super().train(mode)
+        if (
+            mode
+            and self.mean.is_cuda
+            and _CUDA_ACCEL is not None
+            and not self._cuda_accel_ready
         ):
-            state_dict = normalize_state_dict(state_dict)
-        self._match_checkpoint(state_dict)
-        sd = dict(state_dict)
-        _chan_attn_load_pre_hook(self, sd, "")
-        _q_gain_load_pre_hook(self, sd, "")  # so traiNNer's strict key check sees the same keys
-        return sd
+            self._cuda_accel_ready = bool(_CUDA_ACCEL.ensure_loaded(allow_jit=True))
+        return self
 
-    def load_state_dict(
-        self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
-    ) -> Any:
-        if any(
-            isinstance(k, str)
-            and k.startswith(
-                ("_orig_mod.", "module.", "inner.", "g5_cell_0.", "g5_cell_1.", "g5_ext.", "g5_blk13.", "groups.4.blocks.7.")
-            )
-            for k in state_dict
-        ):
-            state_dict = normalize_state_dict(state_dict)
-        can_detect = ("_flashrelay_schema" in state_dict) or any(
-            isinstance(k, str) and (k.endswith(".norm1.weight") or k.endswith(".norm2.weight")) for k in state_dict
-        )
-        if strict or can_detect:
-            self._match_checkpoint(state_dict, strict=strict)
-        out = super().load_state_dict(state_dict, strict=strict, assign=assign)
-        if hasattr(self, "_flashrelay_schema"):
-            self._flashrelay_schema[0] = self.arch_version  # a v3 checkpoint loaded into v4 saves as v4
-        return out
+    def prepare_for_compile(
+        self,
+        input_shape: tuple[int, ...] | None = None,
+        input_dtype: torch.dtype | None = None,
+    ) -> None:
+        del input_shape, input_dtype
+        if self.use_check and _CUDA_ACCEL is not None:
+            _CUDA_ACCEL.enable_checkpoint_compile()
+        if self.mean.is_cuda:
+            _get_seed_offsets(self.mean.device)
+            if _CUDA_ACCEL is not None:
+                self._cuda_accel_ready = bool(_CUDA_ACCEL.ensure_loaded(allow_jit=True))
+                if self._cuda_accel_ready:
+                    _CUDA_ACCEL.prewarm_device_tables(self.mean.device, _SEED_OFFSETS)
 
     @torch.no_grad()
     def fold_for_export(self) -> FlashRelay:
-        """Fold SlowGain, bounded LayerNorm, and spectral Conv2d factors into plain weights (idempotent)."""
-        fold_slow_gains(self)
+        """Fold SlowGain, bounded LayerNorm, and spectral Conv2d/Linear factors into plain weights."""
+        _fold_slow_gain_wrappers(self)
         self.atd_g4.fold_all_gains()
         for m in self.modules():
             if isinstance(m, BifocalBlock) and m.wn_gain is not None and m.bounded_wn:
@@ -2588,13 +2265,13 @@ class FlashRelay(nn.Module):
                 m.wn_gain.data.copy_(g_eff.to(m.wn_gain.dtype))
                 m.bounded_wn = False
         self.gain_counts = {}
-        if hasattr(self, "_flashrelay_schema"):
-            self._flashrelay_schema[1] = 1
+        self._slow_gains_folded = True
+        self._flashrelay_schema[1] = 1
         return self
 
     @torch.no_grad()
     def fold_weight_norms(self) -> FlashRelay:
-        """Fold per-row Q/K/Gate weight norms into `qkvg.weight` (idempotent)."""
+        """Fold per-row Q/K/Gate weight norms into `qkvg.weight`."""
         for m in self.modules():
             if isinstance(m, BifocalBlock) and m.wn_gain is not None:
                 w = m.qkvg.weight
@@ -2608,406 +2285,123 @@ class FlashRelay(nn.Module):
                 w.copy_(wf.to(w.dtype))
                 m.wn_gain = None
                 m.bounded_wn = False
-                if isinstance(m, GainBifocalBlock):
-                    m.__class__ = BifocalBlock
-                    m.__dict__.pop("wn_scale", None)
-        if hasattr(self, "_flashrelay_schema"):
-            self._flashrelay_schema[2] = 1
+        self._wn_folded = True
+        self._flashrelay_schema[2] = 1
         return self
 
     @torch.no_grad()
     def prepare_for_export(self) -> FlashRelay:
-        """Fold SlowGain x4 and Q/K/Gate weight norms in-place on an eval copy."""
-        self.fold_for_export()
-        self.fold_weight_norms()
+        """Fold all training parameterizations in-place on a private eval copy (idempotent)."""
+        if self.training:
+            raise RuntimeError("Prepare a private eval copy for export")
+        self._require_coherent_weights()
+        if not self._slow_gains_folded:
+            self.fold_for_export()
+            self.fold_weight_norms()
+        self._require_coherent_weights()
         return self
 
-    def _ensure_cuda_accel(self) -> None:
-        if _CUDA_ACCEL is not None and not self._cuda_accel_ready:
-            self._cuda_accel_ready = bool(_CUDA_ACCEL.ensure_loaded(allow_jit=True))
-
-    def to(self, *args: Any, **kwargs: Any) -> FlashRelay:
-        res = super().to(*args, **kwargs)
-        if res.training and res.mean.is_cuda:
-            res._ensure_cuda_accel()
-        return res
-
-    def train(self, mode: bool = True) -> FlashRelay:
-        res = super().train(mode)
-        if mode and res.mean.is_cuda:
-            res._ensure_cuda_accel()
-        return res
-
-    def cuda(self, device: int | torch.device | None = None) -> FlashRelay:
-        res = super().cuda(device)
-        if res.training:
-            res._ensure_cuda_accel()
-        return res
-
-    def prepare_for_compile(
-        self,
-        input_shape: tuple[int, ...] | None = None,
-        input_dtype: torch.dtype | None = None,
-    ) -> None:
-        """Load CUDA training kernels and prewarm static tables before compile or CUDA Graph capture."""
-        del input_shape, input_dtype
-        if self.mean.is_cuda:
-            _get_seed_offsets(self.mean.device)
-            self._ensure_cuda_accel()
-            if self._cuda_accel_ready and _CUDA_ACCEL is not None:
-                _CUDA_ACCEL.prewarm_device_tables(self.mean.device, _SEED_OFFSETS)
-                _CUDA_ACCEL._get_inv_perm(self.perm_idx)
-
-    def _use_accel(self, x: Tensor) -> bool:
-        """Training on CUDA in fp16/bf16 (or under such autocast): the fused 5-SM path."""
-        in_lowp = x.dtype in (torch.bfloat16, torch.float16) or (
-            x.is_cuda
-            and torch.is_autocast_enabled("cuda")
-            and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16)
+    def _features(self, xp: Tensor, fast: bool, check: bool) -> tuple[Tensor, Tensor, Tensor]:
+        feat = xp - self.mean.to(xp.dtype)
+        full = F.gelu(self.stem_full(feat))
+        both = torch.cat((feat, full), 1)
+        first = self.stem_pack(F.pixel_unshuffle(both, 2))
+        state = first.permute(0, 2, 3, 1).contiguous()
+        side = self.stem_pack(_pack_origin11_nchw(both)).permute(0, 2, 3, 1).contiguous()
+        helpers = sys.modules[__name__]
+        for i, group in enumerate(self.groups):
+            state = (
+                _CUDA_ACCEL._run_group(group, state, check, helpers)
+                if fast and _CUDA_ACCEL is not None
+                else group(state, use_check=check)
+            )
+            if i == 0:
+                side = _cross(self.cross_g0, side, state, fast)
+            elif i == 2:
+                side = _cross(self.cross_g2, side, state, fast)
+                state = state + self.rev_proj_g2(_from_side(side))
+            elif i == 4:
+                if fast and _CUDA_ACCEL is not None:
+                    side = side + _CUDA_ACCEL._fast_ffn(
+                        self.side_ffn_g4, _CUDA_ACCEL._fast_ln128(self.side_norm_g4, side)
+                    )
+                else:
+                    side = side + self.side_ffn_g4(self.side_norm_g4(side))
+                side = _cross(self.cross_g4, side, state, fast)
+                state = state + self.rev_proj_g4(_from_side(side))
+                state = (
+                    _CUDA_ACCEL._fast_atd_forward(self.atd_g4, state, helpers)
+                    if fast and _CUDA_ACCEL is not None
+                    else self.atd_g4(state)
+                )
+        y = _conv_skip(self.mid_conv_g5, state, fast)
+        dy = F.pixel_shuffle(self.chart_d(y).permute(0, 3, 1, 2), 2)
+        ef = self.chart_e(full.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+        z = F.pixel_unshuffle(dy + ef, 2).permute(0, 2, 3, 1).contiguous()
+        cur = z
+        h1 = h2 = u = z
+        seed = reuse = None
+        for i, blk in enumerate(self.g5_blocks):
+            assert isinstance(blk, BifocalBlock)
+            role = self.g5_roles.get(i, "std")
+            if role == "std":
+                cur = _block(blk, cur, fast, check)
+            else:
+                if fast and _CUDA_ACCEL is not None:
+                    cur, seed, ids = _CUDA_ACCEL._fast_iet_block(
+                        blk, cur, role, seed, reuse, check, helpers
+                    )
+                else:
+                    fn = _run_iet_block_ckpt if check else _run_iet_block
+                    cur, seed, ids = fn(blk, cur, role, seed, reuse)
+                if role in ("seed", "explore"):
+                    reuse = ids
+            if i == 3:
+                h1 = cur
+            elif i == 7:
+                h2 = cur
+            elif i == 11:
+                u = cur
+        a = (0.5 * torch.tanh(self.cell2_theta)).to(u.dtype)
+        d = 0.5 * (h2 + u) - z + (0.5 * a) * (u - h2)
+        g = (
+            y
+            + 0.5 * (self.synth_0(h1 - z) + self.synth_1(d))
+            + 0.25 * self.g5_proj13(cur - u)
         )
-        return bool(
-            self._cuda_accel_ready
-            and _CUDA_ACCEL is not None
-            and self.training
-            and torch.is_grad_enabled()
-            and x.is_cuda
-            and in_lowp
-            and not torch.onnx.is_in_onnx_export()
-        )
-
-    def _check(self) -> bool:
-        return bool(self.use_check and self.training and torch.is_grad_enabled())
+        g = _conv_skip(self.conv_g5, g, fast)
+        return g, full, first
 
     def forward(self, x: Tensor) -> Tensor:
-        first, ctx = self._stem(x)
-        return self._tail(self._trunk(first, ctx), first, ctx)
-
-    def _stem(self, x: Tensor) -> tuple[Tensor, dict[str, Any]]:
-        """Shallow trunk features (NCHW, half resolution, 128 channels) and the context the
-        trunk and tail read: the input, its size, the full-resolution stem and the (1,1)-phase
-        side stream. A legacy v1 model in low-precision training runs its high-gain parts in
-        FP32 (`protect`, upstream's selective FP32 protection); the trunk and tail read that
-        from the context."""
-        if self._use_accel(x):
-            return _CUDA_ACCEL.stem(self, x, sys.modules[__name__])
-        in_lowp = x.dtype in (torch.bfloat16, torch.float16) or (
-            x.is_cuda
+        grad = self.training and torch.is_grad_enabled()
+        fast = (
+            self._cuda_accel_ready
+            and _CUDA_ACCEL is not None
+            and grad
+            and x.is_cuda
+            and self.stem_full.weight.dtype == torch.float32
             and torch.is_autocast_enabled("cuda")
-            and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16)
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
         )
-        protect = (
-            self.training
-            and torch.is_grad_enabled()
-            and in_lowp
-            and self.arch_version < 2
-            and not torch.onnx.is_in_onnx_export()
-        )
-        lowp_dtype = (
-            torch.get_autocast_dtype(x.device.type)
-            if (x.is_cuda and torch.is_autocast_enabled("cuda"))
-            else x.dtype
-        )
-        _, _, h, w = x.shape
-        pad_h = (self.unit - h % self.unit) % self.unit
-        pad_w = (self.unit - w % self.unit) % self.unit
-        if pad_h or pad_w:
-            mode = "reflect" if (h > pad_h and w > pad_w) else "replicate"
-            xp = F.pad(x, (0, pad_w, 0, pad_h), mode=mode)
-        else:
-            xp = x
-
-        full_f: Tensor | None = None
-        if protect:
-            with torch.amp.autocast(device_type=x.device.type, enabled=False):
-                feat = xp.float() - self.mean.float()
-                full_f = F.gelu(self.stem_full(feat))
-                x_full_f = torch.cat((feat, full_f), dim=1)
-                first = self.stem_pack(F.pixel_unshuffle(x_full_f, 2)).to(lowp_dtype)
-                s_state = (
-                    self.stem_pack(_pack_origin11_nchw(x_full_f)).permute(0, 2, 3, 1).contiguous().to(lowp_dtype)
-                )
-                full = full_f.to(lowp_dtype)
-        else:
-            feat = xp - self.mean.to(xp.dtype)
-            full = F.gelu(self.stem_full(feat))
-            x_full = torch.cat((feat, full), dim=1)
-            first = self.stem_pack(F.pixel_unshuffle(x_full, 2))
-            s_state = self.stem_pack(_pack_origin11_nchw(x_full)).permute(0, 2, 3, 1).contiguous()
-        ctx: dict[str, Any] = {"x": x, "h": h, "w": w, "full": full, "s": s_state, "protect": protect, "lowp": lowp_dtype}
-        if full_f is not None:
-            ctx["full_f"] = full_f
-        return first, ctx
-
-    def _trunk(self, first: Tensor, ctx: dict[str, Any]) -> Tensor:
-        """Groups 0-4 and the G5 synthesis from (possibly fused) shallow features; NHWC out.
-        Leaves the side stream and the G2 taps in ctx for the tail."""
-        check = self._check()
-        if self._use_accel(first):
-            return _CUDA_ACCEL.trunk(self, first, ctx, check, sys.modules[__name__])
-        full, s_state = ctx["full"], ctx["s"]
-        protect: bool = ctx.get("protect", False)
-        lowp_dtype: torch.dtype = ctx.get("lowp", first.dtype)
-        dev = first.device.type
-        state = first.permute(0, 2, 3, 1).contiguous()
-        x_g2: Tensor | None = None
-        s_g2: Tensor | None = None
-        for g_idx, group in enumerate(self.groups):
-            if protect:
-                state = group(
-                    state,
-                    use_check=check,
-                    fp32_blocks=_FP32_G0_BLOCKS if g_idx == 0 else frozenset(),
-                    fp32_conv=(g_idx == 4),
-                    lowp_dtype=lowp_dtype,
-                )
-            else:
-                state = group(state, use_check=check)
-            if self.chan_attn is not None:
-                state = self.chan_attn[g_idx](state)
-            if g_idx == 0 and self.restore is not None:
-                state = self.restore(state)
-            if g_idx == 0:
-                s_state = self.cross_g0(s_state, state.to(lowp_dtype) if protect else state)
-            elif g_idx == 2:
-                s_state = self.cross_g2(s_state, state)
-                s_g2 = s_state
-                s_00 = F.pixel_unshuffle(
-                    _unpack_origin11_zero(s_state.permute(0, 3, 1, 2)), 2
-                ).permute(0, 2, 3, 1)
-                state = state + self.rev_proj_g2(s_00)
-                x_g2 = state
-            elif g_idx == 4:
-                s_state = s_state + self.side_ffn_g4(self.side_norm_g4(s_state))
-                s_state = self.cross_g4(s_state, state.to(lowp_dtype) if protect else state)
-                s_00_4 = F.pixel_unshuffle(
-                    _unpack_origin11_zero(s_state.permute(0, 3, 1, 2)), 2
-                ).permute(0, 2, 3, 1)
-                if protect:
-                    with torch.amp.autocast(device_type=dev, enabled=False):
-                        state = state.float() + self.rev_proj_g4(s_00_4.float())
-                        state = self.atd_g4(state)
-                else:
-                    state = state + self.rev_proj_g4(s_00_4)
-                    state = self.atd_g4(state)
-
-        # G5 LR feature-chart bridge and 13-block multi-tap synthesis
-        is_v2 = self.rms_tail
-        if protect:
-            full_f = ctx["full_f"]
-            with torch.amp.autocast(device_type=dev, enabled=False):
-                sf = state.float()
-                y_state = sf + self.mid_conv_g5(sf.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-                dy_lr = F.pixel_shuffle(self.chart_d(y_state).permute(0, 3, 1, 2), 2)
-                ef_lr = self.chart_e(full_f.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-                z0 = F.pixel_unshuffle(dy_lr + ef_lr, 2).permute(0, 2, 3, 1).contiguous()
-        else:
-            st_in = _rms_cond_nhwc(state) if is_v2 else state
-            y_state = state + self.mid_conv_g5(st_in.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-            dy_lr = F.pixel_shuffle(self.chart_d(y_state).permute(0, 3, 1, 2), 2)
-            ef_lr = self.chart_e(full.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
-            z0 = F.pixel_unshuffle(dy_lr + ef_lr, 2).permute(0, 2, 3, 1).contiguous()
-
-        cur = z0
-        h1 = h2 = u = z0
-        seed_state: tuple[Tensor, Tensor] | None = None
-        reuse_ids: Tensor | None = None
-        for idx, blk in enumerate(self.g5_blocks):
-            role = self.g5_roles.get(idx, "std")
-            if protect and idx in _FP32_G5_BLOCKS:
-                with torch.amp.autocast(device_type=dev, enabled=False):
-                    cf = cur.float()
-                    if role != "std" and isinstance(blk, BifocalBlock):
-                        if check:
-                            cur, seed_state, cur_ids = _run_iet_block_ckpt(blk, cf, role, seed_state, reuse_ids)
-                        else:
-                            cur, seed_state, cur_ids = _run_iet_block(blk, cf, role, seed_state, reuse_ids)
-                        if role in ("seed", "explore"):
-                            reuse_ids = cur_ids
-                    else:
-                        cur = _run_selective_ckpt(blk, cf) if check else blk(cf)
-            else:
-                if protect and cur.dtype != lowp_dtype:
-                    cur = cur.to(lowp_dtype)
-                if role != "std" and isinstance(blk, BifocalBlock):
-                    if check:
-                        cur, seed_state, cur_ids = _run_iet_block_ckpt(blk, cur, role, seed_state, reuse_ids)
-                    else:
-                        cur, seed_state, cur_ids = _run_iet_block(blk, cur, role, seed_state, reuse_ids)
-                    if role in ("seed", "explore"):
-                        reuse_ids = cur_ids
-                else:
-                    cur = _run_selective_ckpt(blk, cur) if check else blk(cur)
-            if idx == 3:
-                h1 = cur
-            elif idx == 7:
-                h2 = cur
-            elif idx == 11:
-                u = cur
-        h13 = cur
-
-        g_state_f: Tensor | None = None
-        if protect:
-            with torch.amp.autocast(device_type=dev, enabled=False):
-                a_minus_1 = 0.5 * torch.tanh(self.cell2_theta.float())
-                h2_f, u_f, z0_f = h2.float(), u.float(), z0.float()
-                d1 = 0.5 * (h2_f + u_f) - z0_f + (0.5 * a_minus_1) * (u_f - h2_f)
-                x5_prime = (
-                    y_state.float()
-                    + 0.5 * (self.synth_0(h1.float() - z0_f) + self.synth_1(d1))
-                    + 0.25 * self.g5_proj13(h13.float() - u_f)
-                )
-                g_state_f = x5_prime + self.conv_g5(x5_prime.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-                g_state = g_state_f.to(lowp_dtype)
-        else:
-            a_minus_1 = (0.5 * torch.tanh(self.cell2_theta)).to(u.dtype)
-            d1 = 0.5 * (h2 + u) - z0 + (0.5 * a_minus_1) * (u - h2)
-            x5_prime = y_state + 0.5 * (self.synth_0(h1 - z0) + self.synth_1(d1)) + 0.25 * self.g5_proj13(h13 - u)
-            x5_in = _rms_cond_nhwc(x5_prime) if is_v2 else x5_prime
-            g_state = x5_prime + self.conv_g5(x5_in.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-
-        s_state = self.cross_g5(s_state, g_state)
-        ctx.update(s=s_state, x_g2=x_g2, s_g2=s_g2)
-        if g_state_f is not None:
-            ctx["g_f"] = g_state_f  # FP32 copy for the tail; RVSR passes the trunk output on unchanged
-        return g_state
-
-    def _exit_tower(
-        self, ng: Tensor, k_32: Tensor, protect: bool, check: bool, lowp_dtype: torch.dtype, dtype: torch.dtype
-    ) -> Tensor:
-        """Exit refinement tower on one PixelUnshuffle-2 lattice: Haar of `k_32` mixed into `ng` -> 2 blocks."""
-        k00 = k_32[:, :, 0::2, 0::2]
-        k01 = k_32[:, :, 0::2, 1::2]
-        k10 = k_32[:, :, 1::2, 0::2]
-        k11 = k_32[:, :, 1::2, 1::2]
-        h_lr = 0.5 * torch.cat(
-            (k00 + k01 + k10 + k11, k00 - k01 + k10 - k11, k00 + k01 - k10 - k11, k00 - k01 - k10 + k11),
-            dim=1,
-        ).permute(0, 2, 3, 1)
-        nh = _ln_noaffine_fp32(h_lr)
-        pi_nh = nh[..., self.perm_idx] * self.perm_sgn
-        src_f = _SQRT_7_8 * ng + _SQRT_1_8 * pi_nh
-
-        if protect:
-            with torch.amp.autocast(device_type=k_32.device.type, enabled=False):
-                p1 = _run_selective_ckpt(self.priv_block, src_f) if check else self.priv_block(src_f)
-            p1_lowp = p1.to(lowp_dtype)
-            p_out = _run_selective_ckpt(self.priv_block_2, p1_lowp) if check else self.priv_block_2(p1_lowp)
-            return self.priv_proj(p_out - src_f.to(lowp_dtype))
-        src = src_f.to(dtype)
-        if check:
-            p1 = _run_selective_ckpt(self.priv_block, src)
-            p_out = _run_selective_ckpt(self.priv_block_2, p1)
-        else:
-            p_out = self.priv_block_2(self.priv_block(src))
-        return self.priv_proj(p_out - src)
-
-    def _tail(self, g_state: Tensor, first: Tensor, ctx: dict[str, Any]) -> Tensor:
-        """Dual-origin tail, 2-block exit refinement tower, and Haar detail head."""
-        check = self._check()
-        if self._use_accel(g_state):
-            return _CUDA_ACCEL.tail(self, g_state, first, ctx, check, sys.modules[__name__])
-        x, h, w, full = ctx["x"], ctx["h"], ctx["w"], ctx["full"]
-        s_state, x_g2, s_g2 = ctx["s"], ctx["x_g2"], ctx["s_g2"]
-        protect: bool = ctx.get("protect", False)
-        lowp_dtype: torch.dtype = ctx.get("lowp", g_state.dtype)
-        g_state_f: Tensor | None = ctx.get("g_f")
-        if g_state_f is not None and g_state_f.shape != g_state.shape:
-            g_state_f = None
-        is_v2 = self.rms_tail
-        g_in = _rms_cond_nhwc(g_state) if is_v2 else g_state
-        body = self.conv_after(g_in.permute(0, 3, 1, 2)) + first
-        body_in = _rms_cond_nchw(body) if is_v2 else body
-        up_0 = F.pixel_shuffle(self.pu_hp(self.tail_unpack(body_in)), 2)
-        s_in = _rms_cond_nhwc(s_state) if is_v2 else s_state
-        up_1 = _unpack_origin11_fill(self.pu_hp(self.side_unpack(s_in).permute(0, 3, 1, 2)), up_0)
-        raw_0 = self.tail_mix(torch.cat((up_0, full), dim=1))
-        raw_1 = self.tail_mix(torch.cat((up_1, full), dim=1))
-        if self.tail_origin_bias is not None:
-            raw_0 = raw_0 + self.tail_origin_bias[0].to(raw_0.dtype).view(1, 32, 1, 1)
-            raw_1 = raw_1 + self.tail_origin_bias[1].to(raw_1.dtype).view(1, 32, 1, 1)
-        t_0 = _tail_act(raw_0, self.tail_linear_blend)
-        t_1 = _tail_act(raw_1, self.tail_linear_blend)
-        t_act = 0.5 * (t_0 + t_1)
-
-        assert x_g2 is not None and s_g2 is not None
-        p_0 = self.phase_head.tap_origin0(x_g2)
-        p_1 = self.phase_head.tap_origin11_fill(s_g2, p_0)
-        p_bar = 0.5 * (p_0 + p_1)
-
-        ng = _ln_noaffine_fp32(g_state_f if g_state_f is not None else g_state)
-        k_32 = torch.cat((t_act[:, :16], p_bar[:, :8], full[:, :8]), dim=1)
-        dv_pu = self._exit_tower(ng, k_32, protect, check, lowp_dtype, g_state.dtype)
-        d_0 = F.pixel_shuffle(self.pu_hp(dv_pu.permute(0, 3, 1, 2)), 2)
-        if self.dual_tower:
-            # v4: the tower also runs on the origin-(1,1) lattice (side stream + shifted Haar), and the two are
-            # averaged like the main tail, so its detail is not tied to one PixelUnshuffle phase.
-            ns = _ln_noaffine_fp32(s_state)
-            k_32_11 = F.pad(k_32[:, :, 1:, 1:], (0, 1, 0, 1), mode="replicate")
-            dv_11 = self._exit_tower(ns, k_32_11, protect, check, lowp_dtype, g_state.dtype)
-            d_1 = _unpack_origin11_fill(self.pu_hp(dv_11.permute(0, 3, 1, 2)), d_0)
-            d_0 = 0.5 * (d_0 + d_1)
-        t_prime = t_act + 0.125 * d_0
-        out = self.tail_out(t_act) + self.phase_head(t_prime, full, p_bar)
-
-        out = F.pixel_shuffle(out, self.scale)[:, :, : h * self.scale, : w * self.scale]
-        with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            return (self.out_hp(out.float()) + self.output_base(x.float())).to(x.dtype)
-
-    def output_base(self, x: Tensor) -> Tensor:
-        """The bicubic upscale the network's output is added to (FP32), of the blurred input with `base_blur`."""
-        if self.base_blur:
-            r = math.ceil(3 * self.base_blur)
-            t = torch.arange(-r, r + 1, dtype=x.dtype, device=x.device)
-            k = torch.exp(-0.5 * (t / self.base_blur) ** 2)
-            k = (k / k.sum()).expand(3, 1, -1)
-            x = F.conv2d(F.pad(x, (r, r, r, r), mode="replicate"), k.unsqueeze(2), groups=3)
-            x = F.conv2d(x, k.unsqueeze(3), groups=3)
-        return F.interpolate(x, scale_factor=self.scale, mode="bicubic", align_corners=False)
-
-    def out_hp(self, r: Tensor) -> Tensor:
-        return _output_detail_highpass(r, self.grid_fix_out) if self.grid_fix_out else r
-
-    def pu_hp(self, x: Tensor) -> Tensor:
-        if self.grid_fix:
-            return _pu_detail_highpass(x, self.grid_fix_pu, self.grid_fix_tent)
-        return _pu_detail_highpass(x) if self.pu_zero_sum else x
-
-    def tail_out(self, t_act: Tensor) -> Tensor:
-        if self.grid_fix:
-            # block mean from t_act, per-sub-pixel detail from t_act minus its local mean (no detail bias)
-            w = self.tail_last.weight
-            co, ci, kh, kw = w.shape
-            w5 = w.view(co // 4, 4, ci, kh, kw)
-            w_dc = w5.mean(1, keepdim=True)
-            b = self.tail_last.bias
-            assert b is not None
-            b_dc = b.view(co // 4, 4).mean(1, keepdim=True).expand(co // 4, 4).reshape(co)
-            out = F.conv2d(t_act, w_dc.expand_as(w5).reshape(co, ci, kh, kw), b_dc, padding=1)
-            det = (w5 - w_dc).reshape(co, ci, kh, kw)
-            return out + F.conv2d(_local_mean_removed(t_act, self.grid_fix, self.grid_fix_tent), det, None, padding=1)
-        if not self.tail_zero_sum:
-            return self.tail_last(t_act)
-        w, b = _zero_sum_subpixel_detail(self.tail_last.weight, self.tail_last.bias)
-        return F.conv2d(t_act, w, b, padding=1)
-
-    # RVSR backbone interface: the recurrent memory is fused into the shallow trunk features.
-    @property
-    def embed_dim(self) -> int:
-        return self.dim
-
-    trunk_stride = 2
-
-    def extract_features(self, x: Tensor) -> Tensor:
-        first, self.rvsr_ctx = self._stem(x)
-        return first
-
-    def forward_body(self, feat: Tensor) -> Tensor:
-        self.rvsr_ctx["first"] = feat
-        return self._trunk(feat, self.rvsr_ctx).permute(0, 3, 1, 2)
-
-    def forward_tail(self, feat_deep: Tensor, x: Tensor) -> Tensor:
-        ctx = self.rvsr_ctx
-        return self._tail(feat_deep.permute(0, 2, 3, 1), ctx["first"], ctx)
+        h, w = x.shape[-2:]
+        dh, dw = (-h) % 4, (-w) % 4
+        xp = x
+        if dh or dw:
+            xp = F.pad(
+                x,
+                (0, dw, 0, dh),
+                mode="reflect" if min(h - dh, w - dw) > 0 else "replicate",
+            )
+        g, full, first = self._features(xp, fast, grad and self.use_check)
+        body = self.conv_after(_rms_cond_nhwc(g).permute(0, 3, 1, 2)) + first
+        body = body.permute(0, 2, 3, 1).contiguous()
+        for blk in self.refine:
+            assert isinstance(blk, BifocalBlock)
+            body = _block(blk, body, fast, grad and self.use_check)
+        detail = self.finish(_rms_cond_nhwc(body).permute(0, 3, 1, 2), full, x)
+        with torch.autocast(x.device.type, enabled=False):
+            base = F.interpolate(x.float(), scale_factor=2, mode="bicubic", align_corners=False)
+            return (base + detail.float()).to(x.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -3015,98 +2409,9 @@ class FlashRelay(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def flashrelay(
-    scale: int = 2,
-    use_check: bool = False,
-    arch_version: int | None = None,
-    v2_ablate: Sequence[str] = (),
-    qk_gain: bool = False,
-    head_zero_sum: bool = False,
-    tail_zero_sum: bool = False,
-    pu_zero_sum: bool = False,
-    grid_fix: int = 0,
-    grid_fix_pu: int = 0,
-    grid_fix_tent: bool = False,
-    grid_fix_out: int = 0,
-    chan_attn: bool = False,
-    chan_blocks: int = 0,
-    chan_gate_init: float = 0.0,
-    trunk_keep: Sequence[Sequence[int]] = (),
-    base_blur: float = 0.0,
-    restore_blocks: Sequence[int] = (),
-) -> FlashRelay:
-    """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk).
-
-    `arch_version`: None builds v2 and follows the checkpoint's version on load; 1-4 fixes it. v4 is v3
-    with the exit refinement tower run on both PU2 origins and averaged (v3 runs it on origin (0,0)
-    only, which leaves a period-2/4 grid on GAN-trained textures). v4 has v3's state dict layout and
-    a locked v4 model warm-starts from v3 weights.
-
-    `head_zero_sum` (experiment): zero-sum, bias-free Haar detail output kernels in the sub-pixel head, so
-    the mean of its non-negative gated features can't stamp a fixed 2x2 pattern (the GAN grid). Same
-    state dict layout; a checkpoint must be loaded with the flag it was trained with.
-
-    `tail_zero_sum` (experiment): the same constraint on the main tail output conv (its per-sub-pixel
-    detail; the 2x2 block mean stays free), the other path into the final pixel_shuffle.
-
-    `pu_zero_sum` (experiment): the same idea one lattice down, on every PU2-to-LR unpack in the tail
-    (main and side unpack, side taps, exit tower): the per-position part loses its local mean, so
-    stationary features can't stamp a fixed period-2 LR (period-4 output) pattern.
-
-    `grid_fix` (experiment; an odd window, 0 = off): the milder form of all three. The sub-pixel
-    detail outputs (head and tail conv) and the per-position part of every PU2 unpack see their input
-    minus its `grid_fix` x `grid_fix` local mean and have no bias, so stationary texture can't stamp a
-    fixed pattern, while per-pixel structure inside the window still drives detail. Overrides the
-    three zero-sum flags. `grid_fix_pu`: the PU2 unpacks' window in PU2 tokens (one token = 2 LR px;
-    0 = the same number as `grid_fix`). `grid_fix_tent`: the local mean is two box passes.
-
-    `grid_fix_out` (experiment; an odd window in 4x4 output cells, 0 = off): one constraint on the output
-    residual instead of on every path: the part that differs between a cell's 16 positions loses its
-    local mean, so no fixed output period-2 or period-4 pattern can come from any path.
-
-    `chan_attn` (experiment): DAT-style channel self-attention over the whole image after each of the five
-    trunk groups, with zero-output init (checkpoints without it load as the same function). It makes the
-    output depend on the whole image, so tiled inference can differ from whole-image inference.
-
-    `chan_blocks` (experiment): that many full DAT-style channel blocks (attention, conv branch, FFN) in each
-    of the five trunk groups, between the window blocks. Same loading and tiling notes as `chan_attn`. `chan_gate_init`: the blocks'
-    starting residual gain, 0 to fine-tune a checkpoint without them, 1 to train from scratch.
-
-    `trunk_keep` (experiment): per trunk group, the indices of the standard blocks to build (empty = all 33), to
-    pay for channel blocks with window blocks. Kept blocks are renumbered, so checkpoints only load into the same
-    layout. `chan_blocks` are then spread over the kept blocks.
-
-    `base_blur` (experiment): Gaussian sigma in LR pixels applied to the input of the bicubic upscale that the output
-    is added to (0 = off). Without it the network must cancel the input's noise exactly in that upscale; with it
-    the upscale only carries colours and gradients (which `grid_fix` outputs can't draw alone). Same state dict
-    layout; a checkpoint must be loaded with the value it was trained with.
-
-    `restore_blocks` (experiment): [encoder, middle, decoder] block counts of a small NAFNet-style U-shaped branch at 1/4
-    and 1/8 of the input resolution, added to the trunk state after group 0 (empty = off). For training from scratch.
-
-    `v2_ablate` (experiments only) reverts the named v2 parts of a new v2 model to their v1 form:
-    qk_norm, rms_cond, spectral, ln, wn.
-    """
-    return FlashRelay(
-        scale=scale,
-        use_check=use_check,
-        arch_version=arch_version,
-        v2_ablate=v2_ablate,
-        qk_gain=qk_gain,
-        head_zero_sum=head_zero_sum,
-        tail_zero_sum=tail_zero_sum,
-        pu_zero_sum=pu_zero_sum,
-        grid_fix=grid_fix,
-        grid_fix_pu=grid_fix_pu,
-        grid_fix_tent=grid_fix_tent,
-        grid_fix_out=grid_fix_out,
-        chan_attn=chan_attn,
-        chan_blocks=chan_blocks,
-        chan_gate_init=chan_gate_init,
-        trunk_keep=trunk_keep,
-        base_blur=base_blur,
-        restore_blocks=restore_blocks,
-    )
+def flashrelay(scale: int = 2, use_check: bool = False) -> FlashRelay:
+    """FlashRelay 2x super-resolution model."""
+    return FlashRelay(scale=scale, use_check=use_check)
 
 
 try:

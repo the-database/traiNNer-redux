@@ -126,7 +126,6 @@ RVSR_BACKBONES = {
     "fdat_large",
     "fdat_xl",
     "flashrelay",
-    "flashrelay_tiny",
     "hat_s",
     "hat_m",
     "hat_l",
