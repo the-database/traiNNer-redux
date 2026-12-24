@@ -12,6 +12,75 @@
 
 namespace fr_train {
 
+namespace w64 {
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ln128_gain_fwd(
+    const torch::Tensor& x,
+    const torch::Tensor& w_raw,
+    const torch::Tensor& b,
+    double w_gain,
+    double eps);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ln128_gain_bwd(
+    const torch::Tensor& dy,
+    const torch::Tensor& x,
+    const torch::Tensor& mean,
+    const torch::Tensor& rstd,
+    const torch::Tensor& w_raw,
+    double w_gain);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> res_ln128_gain_fwd(
+    const torch::Tensor& x,
+    const torch::Tensor& delta,
+    const torch::Tensor& w_raw,
+    const torch::Tensor& b,
+    double w_gain,
+    double eps);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> res_ln128_gain_bwd(
+    const torch::Tensor& dz_skip,
+    const torch::Tensor& dy,
+    const torch::Tensor& z_saved,
+    const torch::Tensor& mean,
+    const torch::Tensor& rstd,
+    const torch::Tensor& w_raw,
+    double w_gain);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> gelu_split_ln128_fwd(
+    const torch::Tensor& fc1,
+    const torch::Tensor& w_raw,
+    const torch::Tensor& b,
+    double w_gain,
+    double eps);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> gelu_split_ln128_bwd(
+    const torch::Tensor& da,
+    const torch::Tensor& dgn,
+    const torch::Tensor& fc1,
+    const torch::Tensor& mean,
+    const torch::Tensor& rstd,
+    const torch::Tensor& w_raw,
+    double w_gain);
+torch::Tensor dw3x3_mul_nhwc_fwd(
+    const torch::Tensor& gn,
+    const torch::Tensor& a,
+    const torch::Tensor& weight,
+    const torch::Tensor& bias,
+    double dw_gain);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> dw3x3_mul_nhwc_bwd(
+    const torch::Tensor& dout,
+    const torch::Tensor& gn,
+    const torch::Tensor& a,
+    const torch::Tensor& weight,
+    const torch::Tensor& bias,
+    double dw_gain);
+torch::Tensor qkvg_wn_fwd(
+    const torch::Tensor& w_raw,
+    const torch::Tensor& wn_gain,
+    double wn_scale,
+    int64_t out_dtype_code);
+std::tuple<torch::Tensor, torch::Tensor> qkvg_wn_bwd(
+    const torch::Tensor& dw_eff,
+    const torch::Tensor& w_raw,
+    const torch::Tensor& wn_gain,
+    double wn_scale);
+}  // namespace w64
+
+
 // ===========================================================================
 // 1. C=128 SlowGain LayerNorm32 (128-bit Vec8 half-warp, 0-atomic bwd)
 // ===========================================================================
@@ -1072,6 +1141,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ln128_gain_fwd(
     const torch::Tensor& b,
     double w_gain,
     double eps) {
+    if (x.size(-1) != 128) {
+        TORCH_CHECK(x.size(-1) == 64, "ln128_gain_fwd: channel width must be 64 or 128");
+        return w64::ln128_gain_fwd(x, w_raw, b, w_gain, eps);
+    }
     TORCH_CHECK(x.is_cuda() && x.size(-1) == 128, "x must be CUDA with last dim 128");
     const c10::cuda::CUDAGuard device_guard(x.device());
     auto x_base = (x.stride(-1) == 1) ? x : x.contiguous();
@@ -1127,6 +1200,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ln128_gain_bwd(
     const torch::Tensor& rstd,
     const torch::Tensor& w_raw,
     double w_gain) {
+    if (x.size(-1) != 128) {
+        TORCH_CHECK(x.size(-1) == 64, "ln128_gain_bwd: channel width must be 64 or 128");
+        return w64::ln128_gain_bwd(dy, x, mean, rstd, w_raw, w_gain);
+    }
     const c10::cuda::CUDAGuard device_guard(x.device());
     auto dy_c = dy.contiguous().view({-1, 128});
     auto x_base = (x.stride(-1) == 1) ? x : x.contiguous();
@@ -1178,6 +1255,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> res_ln128
     const torch::Tensor& b,
     double w_gain,
     double eps) {
+    if (x.size(-1) != 128) {
+        TORCH_CHECK(x.size(-1) == 64, "res_ln128_gain_fwd: channel width must be 64 or 128");
+        return w64::res_ln128_gain_fwd(x, delta, w_raw, b, w_gain, eps);
+    }
     const c10::cuda::CUDAGuard device_guard(x.device());
     auto x_c = x.contiguous();
     auto d_c = delta.contiguous();
@@ -1221,6 +1302,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> res_ln128_gain_bwd(
     const torch::Tensor& rstd,
     const torch::Tensor& w_raw,
     double w_gain) {
+    if (z_saved.size(-1) != 128) {
+        TORCH_CHECK(z_saved.size(-1) == 64, "res_ln128_gain_bwd: channel width must be 64 or 128");
+        return w64::res_ln128_gain_bwd(dz_skip, dy, z_saved, mean, rstd, w_raw, w_gain);
+    }
     const c10::cuda::CUDAGuard device_guard(z_saved.device());
     auto dzs_c = dz_skip.contiguous();
     auto dy_c = dy.contiguous();
@@ -1269,6 +1354,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> gelu_spli
     const torch::Tensor& b,
     double w_gain,
     double eps) {
+    if (fc1.size(-1) / 2 != 128) {
+        TORCH_CHECK(fc1.size(-1) / 2 == 64, "gelu_split_ln128_fwd: channel width must be 64 or 128");
+        return w64::gelu_split_ln128_fwd(fc1, w_raw, b, w_gain, eps);
+    }
     const c10::cuda::CUDAGuard device_guard(fc1.device());
     auto fc1_c = fc1.contiguous();
     TORCH_CHECK(fc1_c.size(-1) == 256, "fc1 must have last dim 256");
@@ -1312,6 +1401,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> gelu_split_ln128_bwd(
     const torch::Tensor& rstd,
     const torch::Tensor& w_raw,
     double w_gain) {
+    if (fc1.size(-1) / 2 != 128) {
+        TORCH_CHECK(fc1.size(-1) / 2 == 64, "gelu_split_ln128_bwd: channel width must be 64 or 128");
+        return w64::gelu_split_ln128_bwd(da, dgn, fc1, mean, rstd, w_raw, w_gain);
+    }
     const c10::cuda::CUDAGuard device_guard(fc1.device());
     auto da_c = da.contiguous();
     auto dgn_c = dgn.contiguous();
@@ -1360,6 +1453,10 @@ torch::Tensor dw3x3_mul_nhwc_fwd(
     const torch::Tensor& weight,
     const torch::Tensor& bias,
     double dw_gain) {
+    if (gn.size(-1) != 128) {
+        TORCH_CHECK(gn.size(-1) == 64, "dw3x3_mul_nhwc_fwd: channel width must be 64 or 128");
+        return w64::dw3x3_mul_nhwc_fwd(gn, a, weight, bias, dw_gain);
+    }
     const c10::cuda::CUDAGuard device_guard(gn.device());
     auto gn_c = gn.contiguous();
     auto a_c = a.contiguous();
@@ -1405,6 +1502,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> dw3x3_mul
     const torch::Tensor& weight,
     const torch::Tensor& bias,
     double dw_gain) {
+    if (gn.size(-1) != 128) {
+        TORCH_CHECK(gn.size(-1) == 64, "dw3x3_mul_nhwc_bwd: channel width must be 64 or 128");
+        return w64::dw3x3_mul_nhwc_bwd(dout, gn, a, weight, bias, dw_gain);
+    }
     const c10::cuda::CUDAGuard device_guard(gn.device());
     auto dout_c = dout.contiguous();
     auto gn_c = gn.contiguous();
@@ -1565,6 +1666,10 @@ torch::Tensor qkvg_wn_fwd(
     const torch::Tensor& wn_gain,
     double wn_scale,
     int64_t out_dtype_code) {
+    if (w_raw.size(1) != 128) {
+        TORCH_CHECK(w_raw.size(1) == 64, "qkvg_wn_fwd: channel width must be 64 or 128");
+        return w64::qkvg_wn_fwd(w_raw, wn_gain, wn_scale, out_dtype_code);
+    }
     // out_dtype_code: 0 = bf16, 1 = fp16
     const c10::cuda::CUDAGuard device_guard(w_raw.device());
     auto w_c = w_raw.contiguous();
@@ -1594,6 +1699,10 @@ std::tuple<torch::Tensor, torch::Tensor> qkvg_wn_bwd(
     const torch::Tensor& w_raw,
     const torch::Tensor& wn_gain,
     double wn_scale) {
+    if (w_raw.size(1) != 128) {
+        TORCH_CHECK(w_raw.size(1) == 64, "qkvg_wn_bwd: channel width must be 64 or 128");
+        return w64::qkvg_wn_bwd(dw_eff, w_raw, wn_gain, wn_scale);
+    }
     const c10::cuda::CUDAGuard device_guard(w_raw.device());
     auto dw_c = dw_eff.contiguous();
     auto w_c = w_raw.contiguous();

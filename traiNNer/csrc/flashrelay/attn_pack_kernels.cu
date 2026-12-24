@@ -98,10 +98,140 @@ __device__ __forceinline__ void compact_inverse_map(
     }
 }
 
+// ---------------------------------------------------------------------------
+// v2 per-head bounded Q/K content norm, fused into the pack kernels:
+//   y = sqrt(2) * x / sqrt(1 + mean(x^2)) over each head's 24 Q (or K) content channels, in FP32.
+// Each (token, head, Q|K) is handled by 4 consecutive lanes aligned to 4: lanes 0..2 hold the 24
+// content channels (8 each), lane 3 (the Fourier lane) holds none. The arithmetic follows the PyTorch
+// path (`_qk_bound_norm` and its autograd) operation by operation, without FMA contraction, and the
+// 24-channel sums use PyTorch's reduction order, so results are bit-identical to that path.
+// ---------------------------------------------------------------------------
+constexpr float kQknSqrt2 = 1.41421356237309515f;
+
+// Per-head Q gain from its raw parameter p: g = 4**tanh(p), in (1/4, 4) and 1 at p = 0.
+__device__ __forceinline__ float qgain_from_raw(float p) { return exp2f(2.f * tanhf(p)); }
+// dg/dp = g * ln4 * (1 - tanh(p)^2)
+__device__ __forceinline__ float qgain_dgdp(float p) {
+    const float t = tanhf(p);
+    return exp2f(2.f * t) * 1.38629436111989061f * (1.f - t * t);
+}
+
+__device__ __forceinline__ unsigned qkn_group_mask() {
+    return 0xFu << (threadIdx.x & 28u);  // this lane's aligned 4-lane group (blockDim % 32 == 0)
+}
+
+template <typename T>
+__device__ __forceinline__ Vec8<T> vec8_zero() {
+    Vec8<T> z;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) z.v[k] = from_f32<T>(0.f);
+    return z;
+}
+
+// Sum of a 24-channel group in PyTorch's last-dim reduction order: 8 partials (c_j + c_{j+16}) + c_{j+8},
+// combined as ((p0+p4)+(p2+p6)) + ((p1+p5)+(p3+p7)). Lane c8 holds c_{8*c8 .. 8*c8+7} (lane 3: unused).
+// Returns the sum on all 4 lanes of the group.
+__device__ __forceinline__ float qkn_group_sum(const float (&v)[8], unsigned gm) {
+    float a[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        // PyTorch's accumulators start at 0 (0 + v also turns -0 into +0).
+        const float v0 = __fadd_rn(0.f, v[k]);
+        const float v1 = __shfl_down_sync(gm, v0, 1, 4);
+        const float v2 = __shfl_down_sync(gm, v0, 2, 4);
+        a[k] = __fadd_rn(__fadd_rn(v0, v2), v1);
+    }
+    const float s = __fadd_rn(__fadd_rn(__fadd_rn(a[0], a[4]), __fadd_rn(a[2], a[6])),
+                              __fadd_rn(__fadd_rn(a[1], a[5]), __fadd_rn(a[3], a[7])));
+    return __shfl_sync(gm, s, 0, 4);
+}
+
+template <typename T>
+__device__ __forceinline__ void qkn_fwd_vec8(Vec8<T>& v, bool active, float mf, float post = 1.f) {
+    const unsigned gm = qkn_group_mask();
+    float f[8], sq[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        f[k] = active ? to_f32(v.v[k]) : 0.f;
+        sq[k] = __fmul_rn(f[k], f[k]);
+    }
+    const float ss = qkn_group_sum(sq, gm);
+    const float inv = __fmul_rn(kQknSqrt2, rsqrtf(__fadd_rn(1.f, __fmul_rn(ss, mf))));
+    if (active) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) v.v[k] = from_f32<T>(__fmul_rn(__fmul_rn(f[k], inv), post));
+    }
+}
+
+// dL/dx from dL/dy (gv, already rounded to T) and the raw x (xv).
+template <typename T>
+// With a per-head Q gain (y_out = gain * y): pass `gain` and `dgain` (set on all 4 lanes to this
+// group's dL/dgain = sum(dL/dy_out * y)); gv is then dL/dy_out.
+__device__ __forceinline__ Vec8<T> qkn_bwd_vec8(const Vec8<T>& gv, const Vec8<T>& xv, bool active, float mf,
+                                                float gain = 1.f, float* dgain = nullptr) {
+    const unsigned gm = qkn_group_mask();
+    float g[8], x[8], sq[8], gxv[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        g[k] = active ? to_f32(gv.v[k]) : 0.f;
+        x[k] = active ? to_f32(xv.v[k]) : 0.f;
+        sq[k] = __fmul_rn(x[k], x[k]);
+        gxv[k] = __fmul_rn(g[k], x[k]);
+    }
+    const float ss = qkn_group_sum(sq, gm);
+    float gx = qkn_group_sum(gxv, gm);
+    const float r = rsqrtf(__fadd_rn(1.f, __fmul_rn(ss, mf)));
+    const float inv = __fmul_rn(kQknSqrt2, r);
+    if (dgain != nullptr) {
+        *dgain = gx * inv;  // sum(g * x * inv) = sum(dL/dy_out * y)
+        gx *= gain;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) g[k] *= gain;
+    }
+    // inv = sqrt2 * rsqrt(1 + mean(x^2)): d_r = sqrt2 * sum(g x); rsqrt' = -0.5 * r^3; mean' = 1/24; (x^2)' = 2x
+    const float d_r = __fmul_rn(gx, kQknSqrt2);
+    const float d_m = __fmul_rn(__fmul_rn(-0.5f, d_r), __fmul_rn(__fmul_rn(r, r), r));
+    const float d_sq = __fmul_rn(d_m, 1.f / 24.f);  // PyTorch divides by a scalar as a * (1/b)
+    Vec8<T> out;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        out.v[k] = from_f32<T>(__fadd_rn(__fmul_rn(g[k], inv), __fmul_rn(d_sq, __fmul_rn(2.f, x[k]))));
+    }
+    return out;
+}
+
+// smem8 backward kernels: sm[8][448] holds dqkvg (rounded to T) for 8 pixels; apply the Q/K norm
+// backward in place. 64 groups (8 pixels x {Q,K} x 4 heads) x 4 lanes = the CTA's 256 threads.
+// qgain (raw p, [4]) / dgain_part ([npix, 4], rows from base_pix): optional per-head Q gain and its dL/dp.
+template <typename T>
+__device__ __forceinline__ void qkn_bwd_smem8(T (*sm)[448], const T* __restrict__ x8, int tid, float mf,
+                                              const float* __restrict__ qgain = nullptr,
+                                              float* __restrict__ dgain_part = nullptr) {
+    const int grp = tid >> 2, c8 = tid & 3;
+    const int p = grp >> 3, kind = (grp >> 2) & 1, gh = grp & 3;
+    const bool act = c8 < 3;
+    const int ch = kind * 96 + gh * 24 + (act ? c8 : 0) * 8;
+    Vec8<T> gv = vec8_zero<T>(), xv = vec8_zero<T>();
+    if (act) {
+        gv = *reinterpret_cast<const Vec8<T>*>(&sm[p][ch]);
+        xv = ld_vec8_cs(x8 + static_cast<int64_t>(p) * 448 + ch);
+    }
+    Vec8<T> dx;
+    if (qgain != nullptr && kind == 0) {
+        const float praw = qgain[gh];
+        float dgn;
+        dx = qkn_bwd_vec8(gv, xv, act, mf, qgain_from_raw(praw), &dgn);
+        if (c8 == 0) dgain_part[p * 4 + gh] = dgn * qgain_dgdp(praw);
+    } else {
+        dx = qkn_bwd_vec8(gv, xv, act, mf);
+    }
+    if (act) *reinterpret_cast<Vec8<T>*>(&sm[p][ch]) = dx;
+}
+
 // ===========================================================================
 // 1. Standard Window Pack Forward (W8 or W32, arbitrary H,W, 128-bit vectorized)
 // ===========================================================================
-template <typename T>
+template <typename T, bool QKN = false>
 __global__ void pack_window_qkv_fwd_kernel(
     const T* __restrict__ qkvg,     // [B, H, W, 448]
     const float* __restrict__ pq,   // [n_h, L, 8]
@@ -112,7 +242,10 @@ __global__ void pack_window_qkv_fwd_kernel(
     int B, int H, int W,
     int ws, int pt, int pb, int pl, int pr,
     int nh, int nw,
-    int head_start, int n_h) {
+    int head_start, int n_h,
+    int nht,
+    float qkn_mf,  // qkn_mf: PyTorch's mean factor float(n_out) / numel for the Q/K norm (QKN only)
+    const float* __restrict__ qgain = nullptr) {  // raw per-head Q gain p [nht]: Q *= 4**tanh(p) (QKN only)
     const int L = ws * ws;
     const int64_t total_toks = static_cast<int64_t>(B) * nh * nw * n_h * L;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -135,15 +268,30 @@ __global__ void pack_window_qkv_fwd_kernel(
     const int x = mirror_idx(wx * ws + lx, W, pl, pr);
     const int gh = head_start + lh;
 
-    const int64_t pix_off = ((static_cast<int64_t>(b) * H + y) * W + x) * 448;
+    const int64_t pix_off = ((static_cast<int64_t>(b) * H + y) * W + x) * (112 * nht);
     const int64_t out_off = tok * 32 + c8 * 8;
 
     // V always reads 32 channels (c8 = 0..3)
-    st_vec8_cs(v_out + out_off, ld_vec8_cs(qkvg + pix_off + 192 + gh * 32 + c8 * 8));
+    st_vec8_cs(v_out + out_off, ld_vec8_cs(qkvg + pix_off + 48 * nht + gh * 32 + c8 * 8));
 
+    if constexpr (QKN) {
+        const bool act = c8 < 3;
+        Vec8<T> qv = vec8_zero<T>(), kv = vec8_zero<T>();
+        if (act) {
+            qv = ld_vec8_cs(qkvg + pix_off + gh * 24 + c8 * 8);
+            kv = ld_vec8_cs(qkvg + pix_off + 24 * nht + gh * 24 + c8 * 8);
+        }
+        qkn_fwd_vec8(qv, act, qkn_mf, qgain != nullptr ? qgain_from_raw(qgain[gh]) : 1.f);
+        qkn_fwd_vec8(kv, act, qkn_mf);
+        if (act) {
+            st_vec8_cs(q_out + out_off, qv);
+            st_vec8_cs(k_out + out_off, kv);
+            return;
+        }
+    }
     if (c8 < 3) {
         st_vec8_cs(q_out + out_off, ld_vec8_cs(qkvg + pix_off + gh * 24 + c8 * 8));
-        st_vec8_cs(k_out + out_off, ld_vec8_cs(qkvg + pix_off + 96 + gh * 24 + c8 * 8));
+        st_vec8_cs(k_out + out_off, ld_vec8_cs(qkvg + pix_off + 24 * nht + gh * 24 + c8 * 8));
     } else {
         const float* pq_p = pq + (static_cast<int64_t>(lh) * L + pos) * 8;
         const float* pk_p = pk + (static_cast<int64_t>(lh) * L + pos) * 8;
@@ -161,7 +309,7 @@ __global__ void pack_window_qkv_fwd_kernel(
 // Single-pass SMEM 8-pixel coalesced bifocal pack (unpadded & shifted, n_far >= 0):
 // Reads qkvg[B,H,W,448] ONCE (7,168 B SMEM -> 100% occupancy) and emits near Q/K/V,
 // far Q/K/V, and gate in 1 kernel with 512B warp-coalesced writes!
-template <typename T, bool PADDED>
+template <typename T, bool PADDED, bool QKN = false>
 __global__ void bifocal_pack_std_smem8_fwd_kernel(
     const T* __restrict__ qkvg,     // [B, H, W, 448]
     const float* __restrict__ pq_n, // [nn, 64, 8]
@@ -174,7 +322,9 @@ __global__ void bifocal_pack_std_smem8_fwd_kernel(
     int B, int H, int W,
     int n_near, int n_far,
     int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
-    int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f) {
+    int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f,
+    float qkn_mf,  // qkn_mf: PyTorch's mean factor float(n_out) / numel for the Q/K norm (QKN only)
+    const float* __restrict__ qgain = nullptr) {  // raw per-head Q gain p [4]: Q *= 4**tanh(p) (QKN only)
     const int64_t strip = blockIdx.x;
     const int strips_w = W >> 3;
     const int sx = static_cast<int>(strip % strips_w);
@@ -213,6 +363,12 @@ __global__ void bifocal_pack_std_smem8_fwd_kernel(
             val = *reinterpret_cast<const Vec8<T>*>(&sm[p][192 + gh * 32 + c8 * 8]);
         } else if (c8 < 3) {
             val = *reinterpret_cast<const Vec8<T>*>(&sm[p][kind * 96 + gh * 24 + c8 * 8]);
+        }
+        if constexpr (QKN) {
+            if (kind < 2) {  // kind is warp-uniform
+                qkn_fwd_vec8(val, c8 < 3, qkn_mf,
+                             (kind == 0 && qgain != nullptr) ? qgain_from_raw(qgain[gh]) : 1.f);
+            }
         }
         if (!PADDED) {
             if (gh < n_near) {
@@ -280,7 +436,7 @@ __global__ void bifocal_pack_std_smem8_fwd_kernel(
 }
 
 // Single-pass SMEM 8-pixel coalesced W32-compact pack forward (8 kernels -> 1 kernel!)
-template <typename T>
+template <typename T, bool QKN = false>
 __global__ void w32compact_smem8_fwd_kernel(
     const T* __restrict__ qkvg,
     const float* __restrict__ pq_n, const float* __restrict__ pk_n,
@@ -292,7 +448,9 @@ __global__ void w32compact_smem8_fwd_kernel(
     T* __restrict__ gate_out,
     int B, int H, int W, int n_near, int n_far,
     int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
-    int nh_f, int nw_f, int n_e, int n_i) {
+    int nh_f, int nw_f, int n_e, int n_i,
+    float qkn_mf,  // qkn_mf: PyTorch's mean factor float(n_out) / numel for the Q/K norm (QKN only)
+    const float* __restrict__ qgain = nullptr) {  // raw per-head Q gain p [4]: Q *= 4**tanh(p) (QKN only)
     const int64_t strip = blockIdx.x;
     const int strips_w = W >> 3;
     const int sx = static_cast<int>(strip % strips_w);
@@ -331,6 +489,12 @@ __global__ void w32compact_smem8_fwd_kernel(
             val = *reinterpret_cast<const Vec8<T>*>(&sm[p][192 + gh * 32 + c8 * 8]);
         } else if (c8 < 3) {
             val = *reinterpret_cast<const Vec8<T>*>(&sm[p][kind * 96 + gh * 24 + c8 * 8]);
+        }
+        if constexpr (QKN) {
+            if (kind < 2) {  // kind is warp-uniform
+                qkn_fwd_vec8(val, c8 < 3, qkn_mf,
+                             (kind == 0 && qgain != nullptr) ? qgain_from_raw(qgain[gh]) : 1.f);
+            }
         }
 
         if (gh < n_near) {
@@ -497,14 +661,18 @@ __global__ void iet_pack_near_q_gate_smem8_fwd_kernel(
 }
 
 // Warp-uniform SMEM 8-pixel coalesced bifocal pack backward (unpadded & shifted, n_far >= 0)
-template <typename T>
+template <typename T, bool QKN = false>
 __global__ void bifocal_pack_std_smem8_bwd_kernel(
     const T* __restrict__ dq_n, const T* __restrict__ dk_n, const T* __restrict__ dv_n,
     const T* __restrict__ dq_f, const T* __restrict__ dk_f, const T* __restrict__ dv_f,
     const T* __restrict__ dgate, T* __restrict__ dqkvg,
+    const T* __restrict__ qkvg_raw,  // pre-norm qkvg [B, H, W, 448] (QKN only)
     int B, int H, int W, int n_near, int n_far,
     int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
-    int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f) {
+    int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f,
+    float qkn_mf,  // qkn_mf: PyTorch's mean factor float(n_out) / numel for the Q/K norm (QKN only)
+    const float* __restrict__ qgain = nullptr,  // raw per-head Q gain p [4] (QKN only)
+    float* __restrict__ dgain_part = nullptr) {  // [B*H*W, 4]: per-pixel dL/dp (with qgain)
     const int64_t strip = blockIdx.x;
     const int strips_w = W >> 3;
     const int sx = static_cast<int>(strip % strips_w);
@@ -568,6 +736,11 @@ __global__ void bifocal_pack_std_smem8_bwd_kernel(
         *reinterpret_cast<Vec8<T>*>(&sm[p][sm_c]) = outv;
     }
     __syncthreads();
+    if constexpr (QKN) {
+        qkn_bwd_smem8<T>(sm, qkvg_raw + base_pix * 448, tid, qkn_mf, qgain,
+                         dgain_part != nullptr ? dgain_part + base_pix * 4 : nullptr);
+        __syncthreads();
+    }
 
     Vec8<T>* dst8 = reinterpret_cast<Vec8<T>*>(dqkvg + base_pix * 448);
     const Vec8<T>* sm8 = reinterpret_cast<const Vec8<T>*>(&sm[0][0]);
@@ -628,7 +801,7 @@ __global__ void unpack_gate_std_smem8_fwd_kernel(
 }
 
 // Low-register SMEM 8-pixel coalesced W32-compact pack backward (replaces 56-thread/pix scattered kernel)
-template <typename T>
+template <typename T, bool QKN = false>
 __global__ void w32compact_smem8_bwd_kernel(
     const T* __restrict__ dq_n, const T* __restrict__ dk_n, const T* __restrict__ dv_n,
     const T* __restrict__ dq_c, const T* __restrict__ dk_c, const T* __restrict__ dv_c,
@@ -636,9 +809,13 @@ __global__ void w32compact_smem8_bwd_kernel(
     const T* __restrict__ dq_i, const T* __restrict__ dk_i, const T* __restrict__ dv_i,
     const T* __restrict__ dgate,
     T* __restrict__ dqkvg,
+    const T* __restrict__ qkvg_raw,  // pre-norm qkvg [B, H, W, 448] (QKN only)
     int B, int H, int W, int n_near, int n_far,
     int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
-    int nh_f, int nw_f, int n_e, int n_i) {
+    int nh_f, int nw_f, int n_e, int n_i,
+    float qkn_mf,  // qkn_mf: PyTorch's mean factor float(n_out) / numel for the Q/K norm (QKN only)
+    const float* __restrict__ qgain = nullptr,  // raw per-head Q gain p [4] (QKN only)
+    float* __restrict__ dgain_part = nullptr) {  // [B*H*W, 4]: per-pixel dL/dp (with qgain)
     const int64_t strip = blockIdx.x;
     const int strips_w = W >> 3;
     const int sx = static_cast<int>(strip % strips_w);
@@ -724,6 +901,11 @@ __global__ void w32compact_smem8_bwd_kernel(
         *reinterpret_cast<Vec8<T>*>(&sm[p][sm_c]) = outv;
     }
     __syncthreads();
+    if constexpr (QKN) {
+        qkn_bwd_smem8<T>(sm, qkvg_raw + base_pix * 448, tid, qkn_mf, qgain,
+                         dgain_part != nullptr ? dgain_part + base_pix * 4 : nullptr);
+        __syncthreads();
+    }
 
     Vec8<T>* dst8 = reinterpret_cast<Vec8<T>*>(dqkvg + base_pix * 448);
     const Vec8<T>* sm8 = reinterpret_cast<const Vec8<T>*>(&sm[0][0]);
@@ -925,18 +1107,19 @@ template <typename T>
 __global__ void copy_gate_from_qkvg_kernel(
     const T* __restrict__ qkvg,   // [B, H, W, 448]
     T* __restrict__ gate_out,     // [B, H, W, 128]
-    int64_t num_pixels) {
+    int64_t num_pixels,
+    int nht) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t pix = idx >> 4;   // 16 Vec8 per pixel (128 elems)
-    const int c8 = static_cast<int>(idx & 15);
+    const int64_t pix = idx / (4 * nht);   // 16 Vec8 per pixel (128 elems)
+    const int c8 = static_cast<int>(idx % (4 * nht));
     if (pix >= num_pixels) return;
-    st_vec8_cs(gate_out + pix * 128 + c8 * 8, ld_vec8_cs(qkvg + pix * 448 + 320 + c8 * 8));
+    st_vec8_cs(gate_out + pix * (32 * nht) + c8 * 8, ld_vec8_cs(qkvg + pix * (112 * nht) + 80 * nht + c8 * 8));
 }
 
 // ===========================================================================
 // 2. Compact Shifted W32 Pack Forward (3 exact buckets: 256 / 512 / 1024 Q)
 // ===========================================================================
-template <typename T>
+template <typename T, bool QKN = false>
 __global__ void pack_w32compact_q_kernel(
     const T* __restrict__ qkvg,
     const float* __restrict__ pq,   // [nf, 1024, 8]
@@ -944,7 +1127,10 @@ __global__ void pack_w32compact_q_kernel(
     int B, int H, int W,
     int nh, int nw,
     int head_start, int nf,
-    int bucket, int n_u, int q_len) {
+    int bucket, int n_u, int q_len,
+    int nht,
+    float qkn_mf,  // qkn_mf: PyTorch's mean factor float(n_out) / numel for the Q/K norm (QKN only)
+    const float* __restrict__ qgain = nullptr) {  // raw per-head Q gain p [nht]: Q *= 4**tanh(p) (QKN only)
     const int64_t total_toks = static_cast<int64_t>(B) * n_u * nf * q_len;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t tok = idx >> 2;
@@ -964,11 +1150,26 @@ __global__ void pack_w32compact_q_kernel(
     const int local_pos = (ly << 5) | lx;
     const int64_t out_off = tok * 32 + c8 * 8;
 
+    if constexpr (QKN) {
+        const bool act = c8 < 3;
+        Vec8<T> qv = vec8_zero<T>();
+        if (act) {
+            const int y = info.wy * 32 + ly - 16;
+            const int x = info.wx * 32 + lx - 16;
+            const int64_t pix_off = ((static_cast<int64_t>(b) * H + y) * W + x) * (112 * nht);
+            qv = ld_vec8_cs(qkvg + pix_off + (head_start + fh) * 24 + c8 * 8);
+        }
+        qkn_fwd_vec8(qv, act, qkn_mf, qgain != nullptr ? qgain_from_raw(qgain[head_start + fh]) : 1.f);
+        if (act) {
+            st_vec8_cs(q_out + out_off, qv);
+            return;
+        }
+    }
     if (c8 < 3) {
         const int y = info.wy * 32 + ly - 16;
         const int x = info.wx * 32 + lx - 16;
         const int gh = head_start + fh;
-        const int64_t pix_off = ((static_cast<int64_t>(b) * H + y) * W + x) * 448;
+        const int64_t pix_off = ((static_cast<int64_t>(b) * H + y) * W + x) * (112 * nht);
         st_vec8_cs(q_out + out_off, ld_vec8_cs(qkvg + pix_off + gh * 24 + c8 * 8));
     } else {
         const float* pq_p = pq + (static_cast<int64_t>(fh) * 1024 + local_pos) * 8;
@@ -979,7 +1180,7 @@ __global__ void pack_w32compact_q_kernel(
     }
 }
 
-template <typename T>
+template <typename T, bool QKN = false>
 __global__ void pack_w32compact_kv_kernel(
     const T* __restrict__ qkvg,
     const float* __restrict__ pk,   // [nf, 1024, 8]
@@ -988,7 +1189,9 @@ __global__ void pack_w32compact_kv_kernel(
     int B, int H, int W,
     int nh, int nw,
     int head_start, int nf,
-    int bucket, int n_u) {
+    int bucket, int n_u,
+    int nht,
+    float qkn_mf) {  // qkn_mf: PyTorch's mean factor float(n_out) / numel for the Q/K norm (QKN only)
     const int64_t total_toks = static_cast<int64_t>(B) * n_u * nf * 1024;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t tok = idx >> 2;
@@ -1008,13 +1211,23 @@ __global__ void pack_w32compact_kv_kernel(
     const int y = mirror_idx(info.wy * 32 + ly, H, 16, 16);
     const int x = mirror_idx(info.wx * 32 + lx, W, 16, 16);
     const int gh = head_start + fh;
-    const int64_t pix_off = ((static_cast<int64_t>(b) * H + y) * W + x) * 448;
+    const int64_t pix_off = ((static_cast<int64_t>(b) * H + y) * W + x) * (112 * nht);
     const int64_t out_off = tok * 32 + c8 * 8;
 
-    st_vec8_cs(v_out + out_off, ld_vec8_cs(qkvg + pix_off + 192 + gh * 32 + c8 * 8));
+    st_vec8_cs(v_out + out_off, ld_vec8_cs(qkvg + pix_off + 48 * nht + gh * 32 + c8 * 8));
 
+    if constexpr (QKN) {
+        const bool act = c8 < 3;
+        Vec8<T> kv = vec8_zero<T>();
+        if (act) kv = ld_vec8_cs(qkvg + pix_off + 24 * nht + gh * 24 + c8 * 8);
+        qkn_fwd_vec8(kv, act, qkn_mf);
+        if (act) {
+            st_vec8_cs(k_out + out_off, kv);
+            return;
+        }
+    }
     if (c8 < 3) {
-        st_vec8_cs(k_out + out_off, ld_vec8_cs(qkvg + pix_off + 96 + gh * 24 + c8 * 8));
+        st_vec8_cs(k_out + out_off, ld_vec8_cs(qkvg + pix_off + 24 * nht + gh * 24 + c8 * 8));
     } else {
         const float* pk_p = pk + (static_cast<int64_t>(fh) * 1024 + ki) * 8;
         Vec8<T> kv;
@@ -1027,42 +1240,23 @@ __global__ void pack_w32compact_kv_kernel(
 // ===========================================================================
 // 3. Zero-Atomic Deterministic Window Pack Backward -> Unified dqkvg[B,H,W,448]
 // ===========================================================================
+// Gather the dqkvg Vec8 `blk` (Q/K/V channel chunk) of pixel (b, y, x) from the packed windows.
 template <typename T>
-__global__ void bifocal_pack_std_bwd_dqkvg_kernel(
+__device__ __forceinline__ Vec8<T> std_bwd_gather_vec8(
     const T* __restrict__ dq_n, const T* __restrict__ dk_n, const T* __restrict__ dv_n,
     const T* __restrict__ dq_f, const T* __restrict__ dk_f, const T* __restrict__ dv_f,
-    const T* __restrict__ dgate,   // [B, H, W, 128]
-    T* __restrict__ dqkvg,         // [B, H, W, 448]
-    int B, int H, int W,
-    int n_near, int n_far,
+    int b, int y, int x, int blk, int H, int W,
+    int n_near,
     int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
-    int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f) {
-    // 56 Vec8 blocks per pixel (56 * 8 = 448 channels!)
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t pix = idx / 56;
-    const int blk = static_cast<int>(idx - pix * 56);  // 0..55
-    const int64_t total_pix = static_cast<int64_t>(B) * H * W;
-    if (pix >= total_pix) return;
-
-    const int x = static_cast<int>(pix % W);
-    int64_t rem = pix / W;
-    const int y = static_cast<int>(rem % H);
-    const int b = static_cast<int>(rem / H);
-
-    if (blk >= 40) {
-        // Gate channels 320..447 (blk 40..55 -> c8 = blk - 40)
-        const int c8 = blk - 40;
-        st_vec8_cs(dqkvg + pix * 448 + blk * 8, ld_vec8_cs(dgate + pix * 128 + c8 * 8));
-        return;
-    }
-
+    int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f,
+    int n_far, int nht) {
     int kind, gh, sub_c8;
-    if (blk < 12) {
+    if (blk < 3 * nht) {
         kind = 0; gh = blk / 3; sub_c8 = blk % 3;
-    } else if (blk < 24) {
-        kind = 1; gh = (blk - 12) / 3; sub_c8 = (blk - 12) % 3;
+    } else if (blk < 6 * nht) {
+        kind = 1; gh = (blk - 3 * nht) / 3; sub_c8 = (blk - 3 * nht) % 3;
     } else {
-        kind = 2; gh = (blk - 24) >> 2; sub_c8 = (blk - 24) & 3;
+        kind = 2; gh = (blk - 6 * nht) >> 2; sub_c8 = (blk - 6 * nht) & 3;
     }
 
     const bool is_near = (gh < n_near);
@@ -1120,24 +1314,30 @@ __global__ void bifocal_pack_std_bwd_dqkvg_kernel(
     Vec8<T> out;
     #pragma unroll
     for (int k = 0; k < 8; ++k) out.v[k] = from_f32<T>(acc[k]);
-    st_vec8_cs(dqkvg + pix * 448 + blk * 8, out);
+    return out;
 }
 
-template <typename T>
-__global__ void bifocal_pack_w32compact_bwd_dqkvg_kernel(
+// One thread per output Vec8 (14 * nht per pixel). With QKN, each head's Q (and K) gets an aligned
+// 4-lane group instead (16 * nht threads per pixel) so the norm backward can reduce over its 24 channels.
+template <typename T, bool QKN = false>
+__global__ void bifocal_pack_std_bwd_dqkvg_kernel(
     const T* __restrict__ dq_n, const T* __restrict__ dk_n, const T* __restrict__ dv_n,
-    const T* __restrict__ dq_c, const T* __restrict__ dk_c, const T* __restrict__ dv_c,
-    const T* __restrict__ dq_e, const T* __restrict__ dk_e, const T* __restrict__ dv_e,
-    const T* __restrict__ dq_i, const T* __restrict__ dk_i, const T* __restrict__ dv_i,
-    const T* __restrict__ dgate,
-    T* __restrict__ dqkvg,
+    const T* __restrict__ dq_f, const T* __restrict__ dk_f, const T* __restrict__ dv_f,
+    const T* __restrict__ dgate,   // [B, H, W, 32 * nht]
+    T* __restrict__ dqkvg,         // [B, H, W, 112 * nht]
     int B, int H, int W,
     int n_near, int n_far,
     int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
-    int nh_f, int nw_f, int n_e, int n_i) {
+    int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f,
+    const T* __restrict__ qkvg_raw,  // pre-norm qkvg [B, H, W, 112 * nht] (QKN only)
+    int nht,
+    float qkn_mf,  // qkn_mf: PyTorch's mean factor float(n_out) / numel for the Q/K norm (QKN only)
+    const float* __restrict__ qgain = nullptr,  // raw per-head Q gain p [nht] (QKN only)
+    float* __restrict__ dgain_part = nullptr) {  // [B*H*W, nht]: per-pixel dL/dp (with qgain)
+    const int per_pix = (QKN ? 16 : 14) * nht;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t pix = idx / 56;
-    const int blk = static_cast<int>(idx - pix * 56);
+    const int64_t pix = idx / per_pix;
+    const int item = static_cast<int>(idx - pix * per_pix);
     const int64_t total_pix = static_cast<int64_t>(B) * H * W;
     if (pix >= total_pix) return;
 
@@ -1145,20 +1345,68 @@ __global__ void bifocal_pack_w32compact_bwd_dqkvg_kernel(
     int64_t rem = pix / W;
     const int y = static_cast<int>(rem % H);
     const int b = static_cast<int>(rem / H);
+    T* drow = dqkvg + pix * (112 * nht);
 
-    if (blk >= 40) {
-        const int c8 = blk - 40;
-        st_vec8_cs(dqkvg + pix * 448 + blk * 8, ld_vec8_cs(dgate + pix * 128 + c8 * 8));
-        return;
+    int blk = item;
+    if constexpr (QKN) {
+        if (item < 8 * nht) {
+            const int c8 = item & 3;
+            const bool act = c8 < 3;
+            const int qb = (item >> 2) * 3 + (act ? c8 : 0);
+            Vec8<T> gv = vec8_zero<T>(), xv = vec8_zero<T>();
+            if (act) {
+                gv = std_bwd_gather_vec8(dq_n, dk_n, dv_n, dq_f, dk_f, dv_f, b, y, x, qb, H, W, n_near,
+                                         pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f,
+                                         n_far, nht);
+                xv = ld_vec8_cs(qkvg_raw + pix * (112 * nht) + qb * 8);
+            }
+            const int grp = item >> 2;  // groups 0..nht-1: Q heads; nht..2nht-1: K heads
+            Vec8<T> dx;
+            if (qgain != nullptr && grp < nht) {
+                float dgn;
+                const float praw = qgain[grp];
+                dx = qkn_bwd_vec8(gv, xv, act, qkn_mf, qgain_from_raw(praw), &dgn);
+                if (c8 == 0) dgain_part[pix * nht + grp] = dgn * qgain_dgdp(praw);  // dL/dp
+            } else {
+                dx = qkn_bwd_vec8(gv, xv, act, qkn_mf);
+            }
+            if (act) st_vec8_cs(drow + qb * 8, dx);
+            return;
+        }
+        blk = item - 2 * nht;
     }
 
+    if (blk >= 10 * nht) {
+        // Gate channels 80*nht .. 112*nht
+        const int c8 = blk - 10 * nht;
+        st_vec8_cs(drow + blk * 8, ld_vec8_cs(dgate + pix * (32 * nht) + c8 * 8));
+        return;
+    }
+    st_vec8_cs(drow + blk * 8,
+               std_bwd_gather_vec8(dq_n, dk_n, dv_n, dq_f, dk_f, dv_f, b, y, x, blk, H, W, n_near,
+                                   pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f,
+                                   n_far, nht));
+}
+
+// Gather the dqkvg Vec8 `blk` (Q/K/V channel chunk) of pixel (b, y, x) for the compact W32 layout.
+template <typename T>
+__device__ __forceinline__ Vec8<T> w32compact_bwd_gather_vec8(
+    const T* __restrict__ dq_n, const T* __restrict__ dk_n, const T* __restrict__ dv_n,
+    const T* __restrict__ dq_c, const T* __restrict__ dk_c, const T* __restrict__ dv_c,
+    const T* __restrict__ dq_e, const T* __restrict__ dk_e, const T* __restrict__ dv_e,
+    const T* __restrict__ dq_i, const T* __restrict__ dk_i, const T* __restrict__ dv_i,
+    int b, int y, int x, int blk, int H, int W,
+    int n_near, int n_far,
+    int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
+    int nh_f, int nw_f, int n_e, int n_i,
+    int nht) {
     int kind, gh, sub_c8;
-    if (blk < 12) {
+    if (blk < 3 * nht) {
         kind = 0; gh = blk / 3; sub_c8 = blk % 3;
-    } else if (blk < 24) {
-        kind = 1; gh = (blk - 12) / 3; sub_c8 = (blk - 12) % 3;
+    } else if (blk < 6 * nht) {
+        kind = 1; gh = (blk - 3 * nht) / 3; sub_c8 = (blk - 3 * nht) % 3;
     } else {
-        kind = 2; gh = (blk - 24) >> 2; sub_c8 = (blk - 24) & 3;
+        kind = 2; gh = (blk - 6 * nht) >> 2; sub_c8 = (blk - 6 * nht) & 3;
     }
 
     if (gh < n_near) {
@@ -1185,8 +1433,7 @@ __global__ void bifocal_pack_w32compact_bwd_dqkvg_kernel(
         Vec8<T> out;
         #pragma unroll
         for (int k = 0; k < 8; ++k) out.v[k] = from_f32<T>(acc[k]);
-        st_vec8_cs(dqkvg + pix * 448 + blk * 8, out);
-        return;
+        return out;
     }
 
     const int fh = gh - n_near;
@@ -1204,36 +1451,106 @@ __global__ void bifocal_pack_w32compact_bwd_dqkvg_kernel(
         const int q_len = (bucket == 0) ? 256 : ((bucket == 1) ? 512 : 1024);
         const int64_t win_id = static_cast<int64_t>(b) * n_u + win_u;
         const int64_t off = ((win_id * n_far + fh) * q_len + qi) * 32 + sub_c8 * 8;
-        st_vec8_cs(dqkvg + pix * 448 + blk * 8, ld_vec8_cs(src + off));
-    } else {
-        // Compact shifted W32 K or V: up to 4 reflected images across buckets (H,W >= 64 > 16)!
-        const MirrorImgs my = mirror_inverse_fast(y, H, 16, 16);
-        const MirrorImgs mx = mirror_inverse_fast(x, W, 16, 16);
-        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int iy = 0; iy < my.cnt; ++iy) {
-            const int py = my.get(iy);
-            const int wy = py >> 5, ly = py & 31;
-            for (int ix = 0; ix < mx.cnt; ++ix) {
-                const int px = mx.get(ix);
-                const int wx = px >> 5, lx = px & 31;
-                int bucket, win_u, vy0, vx0, vw;
-                compact_inverse_map(wy, wx, nh_f, nw_f, bucket, win_u, vy0, vx0, vw);
-                const T* src = (kind == 1)
-                    ? ((bucket == 0) ? dk_c : ((bucket == 1) ? dk_e : dk_i))
-                    : ((bucket == 0) ? dv_c : ((bucket == 1) ? dv_e : dv_i));
-                const int n_u = (bucket == 0) ? 4 : ((bucket == 1) ? n_e : n_i);
-                const int64_t win_id = static_cast<int64_t>(b) * n_u + win_u;
-                const int64_t off = ((win_id * n_far + fh) * 1024 + ((ly << 5) | lx)) * 32 + sub_c8 * 8;
-                const Vec8<T> v = *reinterpret_cast<const Vec8<T>*>(src + off);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) acc[k] += to_f32(v.v[k]);
-            }
-        }
-        Vec8<T> out;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) out.v[k] = from_f32<T>(acc[k]);
-        st_vec8_cs(dqkvg + pix * 448 + blk * 8, out);
+        return ld_vec8_cs(src + off);
     }
+    // Compact shifted W32 K or V: up to 4 reflected images across buckets (H,W >= 64 > 16)!
+    const MirrorImgs my = mirror_inverse_fast(y, H, 16, 16);
+    const MirrorImgs mx = mirror_inverse_fast(x, W, 16, 16);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int iy = 0; iy < my.cnt; ++iy) {
+        const int py = my.get(iy);
+        const int wy = py >> 5, ly = py & 31;
+        for (int ix = 0; ix < mx.cnt; ++ix) {
+            const int px = mx.get(ix);
+            const int wx = px >> 5, lx = px & 31;
+            int bucket, win_u, vy0, vx0, vw;
+            compact_inverse_map(wy, wx, nh_f, nw_f, bucket, win_u, vy0, vx0, vw);
+            const T* src = (kind == 1)
+                ? ((bucket == 0) ? dk_c : ((bucket == 1) ? dk_e : dk_i))
+                : ((bucket == 0) ? dv_c : ((bucket == 1) ? dv_e : dv_i));
+            const int n_u = (bucket == 0) ? 4 : ((bucket == 1) ? n_e : n_i);
+            const int64_t win_id = static_cast<int64_t>(b) * n_u + win_u;
+            const int64_t off = ((win_id * n_far + fh) * 1024 + ((ly << 5) | lx)) * 32 + sub_c8 * 8;
+            const Vec8<T> v = *reinterpret_cast<const Vec8<T>*>(src + off);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) acc[k] += to_f32(v.v[k]);
+        }
+    }
+    Vec8<T> out;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) out.v[k] = from_f32<T>(acc[k]);
+    return out;
+}
+
+// Same thread maps as bifocal_pack_std_bwd_dqkvg_kernel (14 * nht, or 16 * nht with QKN).
+template <typename T, bool QKN = false>
+__global__ void bifocal_pack_w32compact_bwd_dqkvg_kernel(
+    const T* __restrict__ dq_n, const T* __restrict__ dk_n, const T* __restrict__ dv_n,
+    const T* __restrict__ dq_c, const T* __restrict__ dk_c, const T* __restrict__ dv_c,
+    const T* __restrict__ dq_e, const T* __restrict__ dk_e, const T* __restrict__ dv_e,
+    const T* __restrict__ dq_i, const T* __restrict__ dk_i, const T* __restrict__ dv_i,
+    const T* __restrict__ dgate,
+    T* __restrict__ dqkvg,
+    int B, int H, int W,
+    int n_near, int n_far,
+    int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
+    int nh_f, int nw_f, int n_e, int n_i,
+    const T* __restrict__ qkvg_raw,  // pre-norm qkvg [B, H, W, 112 * nht] (QKN only)
+    int nht,
+    float qkn_mf,  // qkn_mf: PyTorch's mean factor float(n_out) / numel for the Q/K norm (QKN only)
+    const float* __restrict__ qgain = nullptr,  // raw per-head Q gain p [nht] (QKN only)
+    float* __restrict__ dgain_part = nullptr) {  // [B*H*W, nht]: per-pixel dL/dp (with qgain)
+    const int per_pix = (QKN ? 16 : 14) * nht;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t pix = idx / per_pix;
+    const int item = static_cast<int>(idx - pix * per_pix);
+    const int64_t total_pix = static_cast<int64_t>(B) * H * W;
+    if (pix >= total_pix) return;
+
+    const int x = static_cast<int>(pix % W);
+    int64_t rem = pix / W;
+    const int y = static_cast<int>(rem % H);
+    const int b = static_cast<int>(rem / H);
+    T* drow = dqkvg + pix * (112 * nht);
+
+    int blk = item;
+    if constexpr (QKN) {
+        if (item < 8 * nht) {
+            const int c8 = item & 3;
+            const bool act = c8 < 3;
+            const int qb = (item >> 2) * 3 + (act ? c8 : 0);
+            Vec8<T> gv = vec8_zero<T>(), xv = vec8_zero<T>();
+            if (act) {
+                gv = w32compact_bwd_gather_vec8(dq_n, dk_n, dv_n, dq_c, dk_c, dv_c, dq_e, dk_e, dv_e,
+                                                dq_i, dk_i, dv_i, b, y, x, qb, H, W, n_near, n_far,
+                                                pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i, nht);
+                xv = ld_vec8_cs(qkvg_raw + pix * (112 * nht) + qb * 8);
+            }
+            const int grp = item >> 2;  // groups 0..nht-1: Q heads; nht..2nht-1: K heads
+            Vec8<T> dx;
+            if (qgain != nullptr && grp < nht) {
+                float dgn;
+                const float praw = qgain[grp];
+                dx = qkn_bwd_vec8(gv, xv, act, qkn_mf, qgain_from_raw(praw), &dgn);
+                if (c8 == 0) dgain_part[pix * nht + grp] = dgn * qgain_dgdp(praw);  // dL/dp
+            } else {
+                dx = qkn_bwd_vec8(gv, xv, act, qkn_mf);
+            }
+            if (act) st_vec8_cs(drow + qb * 8, dx);
+            return;
+        }
+        blk = item - 2 * nht;
+    }
+
+    if (blk >= 10 * nht) {
+        const int c8 = blk - 10 * nht;
+        st_vec8_cs(drow + blk * 8, ld_vec8_cs(dgate + pix * (32 * nht) + c8 * 8));
+        return;
+    }
+    st_vec8_cs(drow + blk * 8,
+               w32compact_bwd_gather_vec8(dq_n, dk_n, dv_n, dq_c, dk_c, dv_c, dq_e, dk_e, dv_e,
+                                          dq_i, dk_i, dv_i, b, y, x, blk, H, W, n_near, n_far,
+                                          pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i, nht));
 }
 
 // High-occupancy single-kernel deterministic FP32 reduction for dpq / dpk (Standard Window)
@@ -1367,10 +1684,11 @@ __global__ void bifocal_unpack_gate_std_fwd_kernel(
     int B, int H, int W,
     int n_near, int n_far,
     int pt_n, int pl_n, int nh_n, int nw_n,
-    int pt_f, int pl_f, int nh_f, int nw_f) {
+    int pt_f, int pl_f, int nh_f, int nw_f,
+    int nht) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t pix = idx >> 4;   // 16 Vec8 per pixel
-    const int c8 = static_cast<int>(idx & 15);
+    const int64_t pix = idx / (4 * nht);   // 16 Vec8 per pixel
+    const int c8 = static_cast<int>(idx % (4 * nht));
     const int64_t total_pix = static_cast<int64_t>(B) * H * W;
     if (pix >= total_pix) return;
 
@@ -1398,14 +1716,14 @@ __global__ void bifocal_unpack_gate_std_fwd_kernel(
         const int64_t off = ((wid * n_far + fh) * 1024 + ((ly << 5) | lx)) * 32 + sub;
         ov = *reinterpret_cast<const Vec8<T>*>(o_far + off);
     }
-    const Vec8<T> gv = ld_vec8_cs(gate + pix * 128 + c8 * 8);
+    const Vec8<T> gv = ld_vec8_cs(gate + pix * (32 * nht) + c8 * 8);
     Vec8<T> out;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float sig = to_f32(from_f32<T>(sigmoid_f32(to_f32(gv.v[k]))));
         out.v[k] = from_f32<T>(to_f32(ov.v[k]) * sig);
     }
-    st_vec8_cs(gated_out + pix * 128 + c8 * 8, out);
+    st_vec8_cs(gated_out + pix * (32 * nht) + c8 * 8, out);
 }
 
 template <typename T>
@@ -1419,10 +1737,11 @@ __global__ void bifocal_unpack_gate_w32compact_fwd_kernel(
     int B, int H, int W,
     int n_near, int n_far,
     int pt_n, int pl_n, int nh_n, int nw_n,
-    int nh_f, int nw_f, int n_e, int n_i) {
+    int nh_f, int nw_f, int n_e, int n_i,
+    int nht) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t pix = idx >> 4;
-    const int c8 = static_cast<int>(idx & 15);
+    const int64_t pix = idx / (4 * nht);
+    const int c8 = static_cast<int>(idx % (4 * nht));
     const int64_t total_pix = static_cast<int64_t>(B) * H * W;
     if (pix >= total_pix) return;
 
@@ -1456,14 +1775,14 @@ __global__ void bifocal_unpack_gate_w32compact_fwd_kernel(
         const int64_t off = ((wid * n_far + fh) * q_len + qi) * 32 + sub;
         ov = *reinterpret_cast<const Vec8<T>*>(src + off);
     }
-    const Vec8<T> gv = ld_vec8_cs(gate + pix * 128 + c8 * 8);
+    const Vec8<T> gv = ld_vec8_cs(gate + pix * (32 * nht) + c8 * 8);
     Vec8<T> out;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float sig = to_f32(from_f32<T>(sigmoid_f32(to_f32(gv.v[k]))));
         out.v[k] = from_f32<T>(to_f32(ov.v[k]) * sig);
     }
-    st_vec8_cs(gated_out + pix * 128 + c8 * 8, out);
+    st_vec8_cs(gated_out + pix * (32 * nht) + c8 * 8, out);
 }
 
 // Backward: compute dgate + (for compact) do_c/do_e/do_i, plus padded do_window writer (zero memset!)
@@ -1479,10 +1798,11 @@ __global__ void unpack_gate_bwd_dgate_std_kernel(
     int B, int H, int W,
     int n_near, int n_far,
     int pt_n, int pl_n, int nh_n, int nw_n,
-    int pt_f, int pl_f, int nh_f, int nw_f) {
+    int pt_f, int pl_f, int nh_f, int nw_f,
+    int nht) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t pix = idx >> 4;
-    const int c8 = static_cast<int>(idx & 15);
+    const int64_t pix = idx / (4 * nht);
+    const int c8 = static_cast<int>(idx % (4 * nht));
     const int64_t total_pix = static_cast<int64_t>(B) * H * W;
     if (pix >= total_pix) return;
 
@@ -1512,8 +1832,8 @@ __global__ void unpack_gate_bwd_dgate_std_kernel(
         ov = *reinterpret_cast<const Vec8<T>*>(o_far + off);
     }
 
-    const Vec8<T> gv = ld_vec8_cs(gate + pix * 128 + c8 * 8);
-    const Vec8<T> dqv = ld_vec8_cs(dgated + pix * 128 + c8 * 8);
+    const Vec8<T> gv = ld_vec8_cs(gate + pix * (32 * nht) + c8 * 8);
+    const Vec8<T> dqv = ld_vec8_cs(dgated + pix * (32 * nht) + c8 * 8);
     Vec8<T> dg_out, do_out;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -1523,7 +1843,7 @@ __global__ void unpack_gate_bwd_dgate_std_kernel(
         float dsig = to_f32(from_f32<T>(dqf * to_f32(ov.v[k])));
         dg_out.v[k] = from_f32<T>(dsig * sig * (1.0f - sig));
     }
-    st_vec8_cs(dgate + pix * 128 + c8 * 8, dg_out);
+    st_vec8_cs(dgate + pix * (32 * nht) + c8 * 8, dg_out);
     if (gh < n_near && do_near != nullptr) {
         st_vec8_cs(do_near + off, do_out);
     } else if (gh >= n_near && do_far != nullptr) {
@@ -1538,7 +1858,8 @@ __global__ void unpack_gate_bwd_padded_do_kernel(
     T* __restrict__ do_win,     // [B*nh*nw, n_h, L, 32]
     int B, int H, int W,
     int ws, int pt, int pl, int nh, int nw,
-    int head_start, int n_h) {
+    int head_start, int n_h,
+    int nht) {
     const int L = ws * ws;
     const int64_t total_toks = static_cast<int64_t>(B) * nh * nw * n_h * L;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1563,7 +1884,7 @@ __global__ void unpack_gate_bwd_padded_do_kernel(
     Vec8<T> out;
     if (y >= 0 && y < H && x >= 0 && x < W) {
         const int gh = head_start + lh;
-        const int64_t off = ((static_cast<int64_t>(b) * H + y) * W + x) * 128 + gh * 32 + sub_c8 * 8;
+        const int64_t off = ((static_cast<int64_t>(b) * H + y) * W + x) * (32 * nht) + gh * 32 + sub_c8 * 8;
         const Vec8<T> dqv = *reinterpret_cast<const Vec8<T>*>(dgated + off);
         const Vec8<T> gv = *reinterpret_cast<const Vec8<T>*>(gate + off);
         #pragma unroll
@@ -1595,10 +1916,11 @@ __global__ void unpack_gate_bwd_w32compact_kernel(
     int B, int H, int W,
     int n_near, int n_far,
     int pt_n, int pl_n, int nh_n, int nw_n,
-    int nh_f, int nw_f, int n_e, int n_i) {
+    int nh_f, int nw_f, int n_e, int n_i,
+    int nht) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t pix = idx >> 4;
-    const int c8 = static_cast<int>(idx & 15);
+    const int64_t pix = idx / (4 * nht);
+    const int c8 = static_cast<int>(idx % (4 * nht));
     const int64_t total_pix = static_cast<int64_t>(B) * H * W;
     if (pix >= total_pix) return;
 
@@ -1609,8 +1931,8 @@ __global__ void unpack_gate_bwd_w32compact_kernel(
 
     const int gh = c8 >> 2;
     const int sub = (c8 & 3) * 8;
-    const Vec8<T> gv = ld_vec8_cs(gate + pix * 128 + c8 * 8);
-    const Vec8<T> dqv = ld_vec8_cs(dgated + pix * 128 + c8 * 8);
+    const Vec8<T> gv = ld_vec8_cs(gate + pix * (32 * nht) + c8 * 8);
+    const Vec8<T> dqv = ld_vec8_cs(dgated + pix * (32 * nht) + c8 * 8);
 
     if (gh < n_near) {
         const int py = y + pt_n, px = x + pl_n;
@@ -1628,7 +1950,7 @@ __global__ void unpack_gate_bwd_w32compact_kernel(
             float dsig = to_f32(from_f32<T>(dqf * to_f32(ov.v[k])));
             dg_out.v[k] = from_f32<T>(dsig * sig * (1.0f - sig));
         }
-        st_vec8_cs(dgate + pix * 128 + c8 * 8, dg_out);
+        st_vec8_cs(dgate + pix * (32 * nht) + c8 * 8, dg_out);
         if (do_near != nullptr) {
             st_vec8_cs(do_near + off, do_out);
         }
@@ -1656,7 +1978,7 @@ __global__ void unpack_gate_bwd_w32compact_kernel(
             float dsig = to_f32(from_f32<T>(dqf * to_f32(ov.v[k])));
             dg_out.v[k] = from_f32<T>(dsig * sig * (1.0f - sig));
         }
-        st_vec8_cs(dgate + pix * 128 + c8 * 8, dg_out);
+        st_vec8_cs(dgate + pix * (32 * nht) + c8 * 8, dg_out);
         st_vec8_cs(do_dst + off, do_out);
     }
 }
@@ -2978,11 +3300,139 @@ __global__ void iet_unpack_bwd_padded_do_kernel(
     *reinterpret_cast<Vec8<T>*>(do_iet + tok * 32 + sub_c8 * 8) = out;
 }
 
+// Standalone v2 Q/K bound norm over a whole qkvg row (for paths that need the normalized Q/K before
+// packing, e.g. IET routing): out = qkvg with each head's 24 Q and K channels normalized, V and gate
+// copied. BWD: out = dqkvg from dy (= d out) and the pre-norm qkvg. 16 * nht threads per pixel: aligned
+// 4-lane groups for the 2 * nht Q/K heads, then 8 * nht Vec8 copies of the V and gate channels.
+template <typename T, bool BWD>
+__global__ void qk_bound_norm_kernel(
+    const T* __restrict__ a,      // fwd: qkvg; bwd: dy
+    const T* __restrict__ x,      // bwd: pre-norm qkvg (unused in fwd)
+    T* __restrict__ out,
+    int64_t npix, int nht,
+    float qkn_mf,  // qkn_mf: PyTorch's mean factor float(n_out) / numel for the Q/K norm (QKN only)
+    const float* __restrict__ qgain = nullptr,  // raw per-head Q gain p [nht]: Q *= 4**tanh(p)
+    float* __restrict__ dgain_part = nullptr) {  // bwd with qgain: [npix, nht] per-pixel dL/dp
+    const int per_pix = 16 * nht;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t pix = idx / per_pix;
+    const int item = static_cast<int>(idx - pix * per_pix);
+    if (pix >= npix) return;
+    const int64_t row = pix * (112 * nht);
+    if (item < 8 * nht) {
+        const int c8 = item & 3;
+        const bool act = c8 < 3;
+        const int ch = (item >> 2) * 24 + (act ? c8 : 0) * 8;
+        Vec8<T> v = vec8_zero<T>();
+        if (act) v = ld_vec8_cs(a + row + ch);
+        const int grp = item >> 2;  // groups 0..nht-1: Q heads
+        const bool gq = qgain != nullptr && grp < nht;
+        if constexpr (BWD) {
+            Vec8<T> xv = vec8_zero<T>();
+            if (act) xv = ld_vec8_cs(x + row + ch);
+            if (gq) {
+                const float praw = qgain[grp];
+                float dgn;
+                v = qkn_bwd_vec8(v, xv, act, qkn_mf, qgain_from_raw(praw), &dgn);
+                if (c8 == 0) dgain_part[pix * nht + grp] = dgn * qgain_dgdp(praw);
+            } else {
+                v = qkn_bwd_vec8(v, xv, act, qkn_mf);
+            }
+        } else {
+            qkn_fwd_vec8(v, act, qkn_mf, gq ? qgain_from_raw(qgain[grp]) : 1.f);
+        }
+        if (act) st_vec8_cs(out + row + ch, v);
+        return;
+    }
+    const int ch = 48 * nht + (item - 8 * nht) * 8;
+    st_vec8_cs(out + row + ch, ld_vec8_cs(a + row + ch));
+}
+
+// v2 bounded RMS conditioning R(x) = x * rsqrt(1 + mean_c(x^2)) over a contiguous channel dim of C = 64 or
+// 128 (NHWC, or NCHW in channels_last memory), and its backward, bit-identical to the PyTorch
+// `_rms_cond_*` path: one warp per row, summing in PyTorch's order for that width (C = 64: lane l holds
+// c_l + c_{l+32}; C = 128: ((c_4l + c_4l+1) + c_4l+2) + c_4l+3; then a shfl_down tree 16..1).
+template <int C>
+__device__ __forceinline__ float rms_row_sum(const float (&v)[C / 32]) {
+    float s;
+    if constexpr (C == 64) {
+        s = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f, v[0]), __fadd_rn(0.f, v[1])), 0.f), 0.f);
+    } else {
+        s = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f, v[0]), __fadd_rn(0.f, v[1])), __fadd_rn(0.f, v[2])),
+                      __fadd_rn(0.f, v[3]));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, off));
+    return __shfl_sync(0xffffffffu, s, 0);
+}
+
+template <typename T, int C>
+__device__ __forceinline__ void rms_row_load(const T* __restrict__ row, int lane, float (&v)[C / 32]) {
+    if constexpr (C == 64) {
+        v[0] = to_f32(row[lane]);
+        v[1] = to_f32(row[lane + 32]);
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) v[k] = to_f32(row[4 * lane + k]);
+    }
+}
+
+template <typename T, int C>
+__device__ __forceinline__ void rms_row_store(T* __restrict__ row, int lane, const float (&v)[C / 32]) {
+    if constexpr (C == 64) {
+        row[lane] = from_f32<T>(v[0]);
+        row[lane + 32] = from_f32<T>(v[1]);
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) row[4 * lane + k] = from_f32<T>(v[k]);
+    }
+}
+
+// FWD: out = R(a). BWD: out = dx from dy = a and the input x.
+template <typename T, int C, bool BWD>
+__global__ void rms_cond_kernel(const T* __restrict__ a, const T* __restrict__ x, T* __restrict__ out,
+                                int64_t rows, float mf) {
+    constexpr int E = C / 32;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) return;  // warp-uniform
+    const int64_t off = row * C;
+    float xv[E], sq[E];
+    rms_row_load<T, C>((BWD ? x : a) + off, lane, xv);
+    #pragma unroll
+    for (int k = 0; k < E; ++k) sq[k] = __fmul_rn(xv[k], xv[k]);
+    const float r = rsqrtf(__fadd_rn(1.f, __fmul_rn(rms_row_sum<C>(sq), mf)));
+    float o[E];
+    if constexpr (BWD) {
+        float g[E], gx[E];
+        rms_row_load<T, C>(a + off, lane, g);
+        #pragma unroll
+        for (int k = 0; k < E; ++k) gx[k] = __fmul_rn(g[k], xv[k]);
+        const float d_r = rms_row_sum<C>(gx);
+        const float d_u = __fmul_rn(__fmul_rn(-0.5f, d_r), __fmul_rn(__fmul_rn(r, r), r));
+        const float d_sq = __fmul_rn(d_u, 1.f / C);
+        #pragma unroll
+        for (int k = 0; k < E; ++k) o[k] = __fadd_rn(__fmul_rn(g[k], r), __fmul_rn(d_sq, __fmul_rn(2.f, xv[k])));
+    } else {
+        #pragma unroll
+        for (int k = 0; k < E; ++k) o[k] = __fmul_rn(xv[k], r);
+    }
+    rms_row_store<T, C>(out + off, lane, o);
+}
+
 // ===========================================================================
 // C++ Launch Wrappers
 // ===========================================================================
-template <typename T, typename PtrT>
+// PyTorch's mean over the 24 channels of each Q/K head scales the sum by float(n_out) / float(numel)
+// (not always exactly 1/24 for large tensors); the fused Q/K norm uses the same factor.
+static inline float qkn_mean_factor(int64_t npix, int nht) {
+    const int64_t n_out = npix * 2 * nht;
+    return static_cast<float>(n_out) / static_cast<float>(n_out * 24);
+}
+
+template <typename T, typename PtrT, bool QKN>
 static inline void launch_bifocal_pack_std_fwd_impl(
+    const float* qgain,
     const torch::Tensor& qkvg, const torch::Tensor& pq_n, const torch::Tensor& pk_n,
     const torch::Tensor& pq_f, const torch::Tensor& pk_f,
     torch::Tensor& q_n, torch::Tensor& k_n, torch::Tensor& v_n,
@@ -2992,9 +3442,11 @@ static inline void launch_bifocal_pack_std_fwd_impl(
     int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
     int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f,
     cudaStream_t stream) {
+    const int nht = n_near + n_far;
     const bool unpadded = (pt_n == 0 && pb_n == 0 && pl_n == 0 && pr_n == 0 &&
                            (n_far == 0 || (pt_f == 0 && pb_f == 0 && pl_f == 0 && pr_f == 0)));
-    const bool fast_smem8 = ((W & 7) == 0) &&
+    // smem8 fast path: 4 heads (448-channel qkvg) only; FR tiny (2 heads) takes the generic kernels.
+    const bool fast_smem8 = (nht == 4) && ((W & 7) == 0) &&
                             (H > pt_n && H > pb_n && W > pl_n && W > pr_n) &&
                             (n_far == 0 || (H > pt_f && H > pb_f && W > pl_f && W > pr_f));
     if (fast_smem8) {
@@ -3005,7 +3457,7 @@ static inline void launch_bifocal_pack_std_fwd_impl(
         T* kf_p = (n_far > 0) ? reinterpret_cast<T*>(k_f.data_ptr<PtrT>()) : nullptr;
         T* vf_p = (n_far > 0) ? reinterpret_cast<T*>(v_f.data_ptr<PtrT>()) : nullptr;
         if (unpadded) {
-            bifocal_pack_std_smem8_fwd_kernel<T, false><<<strips, 256, 0, stream>>>(
+            bifocal_pack_std_smem8_fwd_kernel<T, false, QKN><<<strips, 256, 0, stream>>>(
                 reinterpret_cast<const T*>(qkvg.data_ptr<PtrT>()),
                 pq_n.data_ptr<float>(), pk_n.data_ptr<float>(), pqf_p, pkf_p,
                 reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
@@ -3015,9 +3467,9 @@ static inline void launch_bifocal_pack_std_fwd_impl(
                 reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
                 B, H, W, n_near, n_far,
                 pt_n, pb_n, pl_n, pr_n, nh_n, nw_n,
-                pt_f, pb_f, pl_f, pr_f, nh_f, nw_f);
+                pt_f, pb_f, pl_f, pr_f, nh_f, nw_f, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht), qgain);
         } else {
-            bifocal_pack_std_smem8_fwd_kernel<T, true><<<strips, 256, 0, stream>>>(
+            bifocal_pack_std_smem8_fwd_kernel<T, true, QKN><<<strips, 256, 0, stream>>>(
                 reinterpret_cast<const T*>(qkvg.data_ptr<PtrT>()),
                 pq_n.data_ptr<float>(), pk_n.data_ptr<float>(), pqf_p, pkf_p,
                 reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
@@ -3027,38 +3479,158 @@ static inline void launch_bifocal_pack_std_fwd_impl(
                 reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
                 B, H, W, n_near, n_far,
                 pt_n, pb_n, pl_n, pr_n, nh_n, nw_n,
-                pt_f, pb_f, pl_f, pr_f, nh_f, nw_f);
+                pt_f, pb_f, pl_f, pr_f, nh_f, nw_f, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht), qgain);
         }
         return;
     }
     {
         int64_t n = static_cast<int64_t>(B) * nh_n * nw_n * n_near * 64 * 4;
-        pack_window_qkv_fwd_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(
+        pack_window_qkv_fwd_kernel<T, QKN><<<(n + 255) / 256, 256, 0, stream>>>(
             reinterpret_cast<const T*>(qkvg.data_ptr<PtrT>()),
             pq_n.data_ptr<float>(), pk_n.data_ptr<float>(),
             reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
             reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
             reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
-            B, H, W, 8, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, 0, n_near);
+            B, H, W, 8, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, 0, n_near, nht, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht), qgain);
     }
     if (n_far > 0) {
         int64_t n = static_cast<int64_t>(B) * nh_f * nw_f * n_far * 1024 * 4;
-        pack_window_qkv_fwd_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(
+        pack_window_qkv_fwd_kernel<T, QKN><<<(n + 255) / 256, 256, 0, stream>>>(
             reinterpret_cast<const T*>(qkvg.data_ptr<PtrT>()),
             pq_f.data_ptr<float>(), pk_f.data_ptr<float>(),
             reinterpret_cast<T*>(q_f.data_ptr<PtrT>()),
             reinterpret_cast<T*>(k_f.data_ptr<PtrT>()),
             reinterpret_cast<T*>(v_f.data_ptr<PtrT>()),
-            B, H, W, 32, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f, n_near, n_far);
+            B, H, W, 32, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f, n_near, n_far, nht, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht), qgain);
     }
     {
         int64_t npix = static_cast<int64_t>(B) * H * W;
-        int64_t n = npix * 16;
+        int64_t n = npix * 4 * nht;
         copy_gate_from_qkvg_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(
             reinterpret_cast<const T*>(qkvg.data_ptr<PtrT>()),
             reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
-            npix);
+            npix, nht);
     }
+}
+
+static torch::Tensor qk_bound_norm_launch(const torch::Tensor& a, const torch::Tensor* x, bool bwd,
+                                          const float* qgain = nullptr, float* dgain_part = nullptr) {
+    const c10::cuda::CUDAGuard device_guard(a.device());
+    auto a_c = a.contiguous();
+    TORCH_CHECK(a_c.dim() == 4, "qk_bound_norm: expected [B, H, W, 112 * heads]");
+    const int nht = static_cast<int>(a_c.size(3) / 112);
+    TORCH_CHECK(a_c.size(3) == 112 * nht && nht >= 1, "qk_bound_norm: channel width must be 112 * heads");
+    TORCH_CHECK(a_c.scalar_type() == torch::kBFloat16 || a_c.scalar_type() == torch::kHalf, "qk_bound_norm: bf16/fp16 only");
+    torch::Tensor x_c;
+    if (bwd) {
+        x_c = x->contiguous();
+        TORCH_CHECK(x_c.sizes() == a_c.sizes() && x_c.scalar_type() == a_c.scalar_type(), "qk_bound_norm_bwd: qkvg must match dy");
+    }
+    auto out = torch::empty_like(a_c);
+    const int64_t npix = a_c.numel() / a_c.size(3);
+    const int64_t n = npix * 16 * nht;
+    if (n == 0) return out;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    auto go = [&](auto dummy_t, auto dummy_pt) {
+        using T = decltype(dummy_t);
+        using PtrT = decltype(dummy_pt);
+        const T* ap = reinterpret_cast<const T*>(a_c.data_ptr<PtrT>());
+        T* op = reinterpret_cast<T*>(out.data_ptr<PtrT>());
+        if (bwd) {
+            qk_bound_norm_kernel<T, true><<<(n + 255) / 256, 256, 0, stream>>>(
+                ap, reinterpret_cast<const T*>(x_c.data_ptr<PtrT>()), op, npix, nht, qkn_mean_factor(npix, nht),
+                qgain, dgain_part);
+        } else {
+            qk_bound_norm_kernel<T, false><<<(n + 255) / 256, 256, 0, stream>>>(
+                ap, nullptr, op, npix, nht, qkn_mean_factor(npix, nht), qgain);
+        }
+    };
+    if (a_c.scalar_type() == torch::kBFloat16) {
+        go(__nv_bfloat16{}, at::BFloat16{});
+    } else {
+        go(__half{}, at::Half{});
+    }
+    return out;
+}
+
+torch::Tensor qk_bound_norm_fwd(const torch::Tensor& qkvg) {
+    return qk_bound_norm_launch(qkvg, nullptr, false);
+}
+
+torch::Tensor qk_bound_norm_bwd(const torch::Tensor& dy, const torch::Tensor& qkvg) {
+    return qk_bound_norm_launch(dy, &qkvg, true);
+}
+
+static torch::Tensor qgain_raw_checked(const torch::Tensor& p, const torch::Tensor& qkvg) {
+    const int64_t nht = qkvg.size(3) / 112;
+    auto pc = p.to(torch::kFloat32).contiguous();
+    TORCH_CHECK(pc.numel() == nht && pc.device() == qkvg.device(), "q_gain must be [heads] on the qkvg device");
+    return pc;
+}
+
+// Q/K norm with the per-head Q gain 4**tanh(p) (raw p): forward, and backward -> (dqkvg, dp).
+torch::Tensor qk_bound_norm_gain_fwd(const torch::Tensor& qkvg, const torch::Tensor& p) {
+    auto pc = qgain_raw_checked(p, qkvg);
+    return qk_bound_norm_launch(qkvg, nullptr, false, pc.data_ptr<float>());
+}
+
+std::tuple<torch::Tensor, torch::Tensor> qk_bound_norm_gain_bwd(
+    const torch::Tensor& dy, const torch::Tensor& qkvg, const torch::Tensor& p) {
+    auto pc = qgain_raw_checked(p, qkvg);
+    const int64_t nht = qkvg.size(3) / 112;
+    auto part = torch::empty({qkvg.numel() / qkvg.size(3), nht}, qkvg.options().dtype(torch::kFloat32));
+    auto dx = qk_bound_norm_launch(dy, &qkvg, true, pc.data_ptr<float>(), part.data_ptr<float>());
+    return {dx, part.sum(0)};
+}
+
+// x: a 4-D tensor whose channel dim `cdim` (1 or 3) is innermost in memory and dense (NHWC contiguous,
+// or NCHW in channels_last), C = 64 or 128.
+static torch::Tensor rms_cond_launch(const torch::Tensor& a, const torch::Tensor* x, int64_t cdim, bool bwd) {
+    const c10::cuda::CUDAGuard device_guard(a.device());
+    TORCH_CHECK(a.dim() == 4 && (cdim == 1 || cdim == 3), "rms_cond: 4-D input, channel dim 1 or 3");
+    const auto mf_layout = cdim == 3 ? at::MemoryFormat::Contiguous : at::MemoryFormat::ChannelsLast;
+    TORCH_CHECK(a.is_contiguous(mf_layout), "rms_cond: channel dim must be innermost and dense");
+    TORCH_CHECK(a.scalar_type() == torch::kBFloat16 || a.scalar_type() == torch::kHalf, "rms_cond: bf16/fp16 only");
+    const int64_t C = a.size(cdim);
+    TORCH_CHECK(C == 64 || C == 128, "rms_cond: channel width must be 64 or 128");
+    if (bwd) {
+        TORCH_CHECK(x->sizes() == a.sizes() && x->strides() == a.strides() && x->scalar_type() == a.scalar_type(),
+                    "rms_cond_bwd: x must match dy");
+    }
+    auto out = torch::empty_like(a);
+    const int64_t rows = a.numel() / C;
+    if (rows == 0) return out;
+    const float mf = static_cast<float>(rows) / static_cast<float>(rows * C);  // PyTorch's mean factor
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int64_t blocks = (rows + 7) / 8;
+    auto go = [&](auto dummy_t, auto dummy_pt) {
+        using T = decltype(dummy_t);
+        using PtrT = decltype(dummy_pt);
+        const T* ap = reinterpret_cast<const T*>(a.data_ptr<PtrT>());
+        const T* xp = bwd ? reinterpret_cast<const T*>(x->data_ptr<PtrT>()) : nullptr;
+        T* op = reinterpret_cast<T*>(out.data_ptr<PtrT>());
+        if (C == 64) {
+            if (bwd) rms_cond_kernel<T, 64, true><<<blocks, 256, 0, stream>>>(ap, xp, op, rows, mf);
+            else rms_cond_kernel<T, 64, false><<<blocks, 256, 0, stream>>>(ap, xp, op, rows, mf);
+        } else {
+            if (bwd) rms_cond_kernel<T, 128, true><<<blocks, 256, 0, stream>>>(ap, xp, op, rows, mf);
+            else rms_cond_kernel<T, 128, false><<<blocks, 256, 0, stream>>>(ap, xp, op, rows, mf);
+        }
+    };
+    if (a.scalar_type() == torch::kBFloat16) {
+        go(__nv_bfloat16{}, at::BFloat16{});
+    } else {
+        go(__half{}, at::Half{});
+    }
+    return out;
+}
+
+torch::Tensor rms_cond_fwd(const torch::Tensor& x, int64_t cdim) {
+    return rms_cond_launch(x, nullptr, cdim, false);
+}
+
+torch::Tensor rms_cond_bwd(const torch::Tensor& dy, const torch::Tensor& x, int64_t cdim) {
+    return rms_cond_launch(dy, &x, cdim, true);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -3066,13 +3638,24 @@ bifocal_pack_std_fwd(
     const torch::Tensor& qkvg,
     const torch::Tensor& pq_n, const torch::Tensor& pk_n,
     const torch::Tensor& pq_f, const torch::Tensor& pk_f,
-    int64_t n_near, int64_t near_shift, int64_t far_shift) {
+    int64_t n_near, int64_t near_shift, int64_t far_shift, bool qk_norm,
+    const c10::optional<torch::Tensor>& q_gain) {
     const c10::cuda::CUDAGuard device_guard(qkvg.device());
     auto qkvg_c = qkvg.contiguous();
     auto pqn_c = pq_n.contiguous(), pkn_c = pk_n.contiguous();
     auto pqf_c = pq_f.contiguous(), pkf_c = pk_f.contiguous();
     int B = qkvg_c.size(0), H = qkvg_c.size(1), W = qkvg_c.size(2);
-    int nn = static_cast<int>(n_near), nf = 4 - nn;
+    const int nht = static_cast<int>(qkvg_c.size(3) / 112);
+    TORCH_CHECK(qkvg_c.size(3) == 112 * nht && (nht == 2 || nht == 4), "qkvg width must be 112 * heads (2 or 4)");
+    int nn = static_cast<int>(n_near), nf = nht - nn;
+    const float* qgain_p = nullptr;
+    torch::Tensor qgain_c;
+    if (q_gain.has_value() && q_gain->defined()) {
+        TORCH_CHECK(qk_norm, "q_gain needs qk_norm");
+        qgain_c = q_gain->to(torch::kFloat32).contiguous();
+        TORCH_CHECK(qgain_c.numel() == nht && qgain_c.device() == qkvg.device(), "q_gain must be [heads] on the qkvg device");
+        qgain_p = qgain_c.data_ptr<float>();
+    }
 
     int pt_n, pb_n, pl_n, pr_n;
     window_pad_host(H, 8, static_cast<int>(near_shift), pt_n, pb_n);
@@ -3094,33 +3677,58 @@ bifocal_pack_std_fwd(
     auto q_f = torch::empty({nf > 0 ? B * nh_f * nw_f : 0, nf, 1024, 32}, opts);
     auto k_f = torch::empty({nf > 0 ? B * nh_f * nw_f : 0, nf, 1024, 32}, opts);
     auto v_f = torch::empty({nf > 0 ? B * nh_f * nw_f : 0, nf, 1024, 32}, opts);
-    auto gate_out = torch::empty({B, H, W, 128}, opts);
+    auto gate_out = torch::empty({B, H, W, 32 * nht}, opts);
 
     auto stream = at::cuda::getCurrentCUDAStream();
-    if (qkvg_c.scalar_type() == torch::kBFloat16) {
-        launch_bifocal_pack_std_fwd_impl<__nv_bfloat16, at::BFloat16>(
-            qkvg_c, pqn_c, pkn_c, pqf_c, pkf_c, q_n, k_n, v_n, q_f, k_f, v_f, gate_out,
-            B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f, stream);
+    auto run = [&](auto qkn_c) {
+        constexpr bool QKN = decltype(qkn_c)::value;
+        if (qkvg_c.scalar_type() == torch::kBFloat16) {
+            launch_bifocal_pack_std_fwd_impl<__nv_bfloat16, at::BFloat16, QKN>(
+                qgain_p, qkvg_c, pqn_c, pkn_c, pqf_c, pkf_c, q_n, k_n, v_n, q_f, k_f, v_f, gate_out,
+                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f, stream);
+        } else {
+            launch_bifocal_pack_std_fwd_impl<__half, at::Half, QKN>(
+                qgain_p, qkvg_c, pqn_c, pkn_c, pqf_c, pkf_c, q_n, k_n, v_n, q_f, k_f, v_f, gate_out,
+                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f, stream);
+        }
+    };
+    if (qk_norm) {
+        run(std::true_type{});
     } else {
-        launch_bifocal_pack_std_fwd_impl<__half, at::Half>(
-            qkvg_c, pqn_c, pkn_c, pqf_c, pkf_c, q_n, k_n, v_n, q_f, k_f, v_f, gate_out,
-            B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f, stream);
+        run(std::false_type{});
     }
     return {q_n, k_n, v_n, q_f, k_f, v_f, gate_out};
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 bifocal_pack_std_bwd(
     const torch::Tensor& dq_n, const torch::Tensor& dk_n, const torch::Tensor& dv_n,
     const torch::Tensor& dq_f, const torch::Tensor& dk_f, const torch::Tensor& dv_f,
     const torch::Tensor& dgate,
     int64_t B, int64_t H, int64_t W,
-    int64_t n_near, int64_t near_shift, int64_t far_shift) {
+    int64_t n_near, int64_t near_shift, int64_t far_shift,
+    const torch::Tensor& qkvg, bool qk_norm, const c10::optional<torch::Tensor>& q_gain) {
     const c10::cuda::CUDAGuard device_guard(dgate.device());
     auto dqn = dq_n.contiguous(), dkn = dk_n.contiguous(), dvn = dv_n.contiguous();
     auto dqf = dq_f.contiguous(), dkf = dk_f.contiguous(), dvf = dv_f.contiguous();
     auto dg = dgate.contiguous();
-    int nn = static_cast<int>(n_near), nf = 4 - nn;
+    const int nht = static_cast<int>(dg.size(3) / 32);
+    int nn = static_cast<int>(n_near), nf = nht - nn;
+    const float* qgain_p = nullptr;
+    torch::Tensor qgain_c;
+    if (q_gain.has_value() && q_gain->defined()) {
+        TORCH_CHECK(qk_norm, "q_gain needs qk_norm");
+        qgain_c = q_gain->to(torch::kFloat32).contiguous();
+        TORCH_CHECK(qgain_c.numel() == nht && qgain_c.device() == dgate.device(), "q_gain must be [heads] on the qkvg device");
+        qgain_p = qgain_c.data_ptr<float>();
+    }
+    torch::Tensor qkvg_r;
+    if (qk_norm) {
+        qkvg_r = qkvg.contiguous();
+        TORCH_CHECK(qkvg_r.scalar_type() == dg.scalar_type() && qkvg_r.dim() == 4 && qkvg_r.size(0) == B &&
+                        qkvg_r.size(1) == H && qkvg_r.size(2) == W && qkvg_r.size(3) == 112 * nht,
+                    "qk_norm backward needs the pre-norm qkvg [B, H, W, 112 * heads]");
+    }
 
     int pt_n, pb_n, pl_n, pr_n;
     window_pad_host(H, 8, static_cast<int>(near_shift), pt_n, pb_n);
@@ -3135,23 +3743,29 @@ bifocal_pack_std_bwd(
         nw_f = (W + pl_f + pr_f) / 32;
     }
 
-    auto dqkvg = torch::empty({B, H, W, 448}, dg.options());
+    auto dqkvg = torch::empty({B, H, W, 112 * nht}, dg.options());
     auto fopts = dg.options().dtype(torch::kFloat32);
     auto dpq_n = torch::empty({nn, 64, 8}, fopts);
     auto dpk_n = torch::empty({nn, 64, 8}, fopts);
     auto dpq_f = torch::empty({nf, 1024, 8}, fopts);
     auto dpk_f = torch::empty({nf, 1024, 8}, fopts);
 
+    torch::Tensor dgain_part, dgain;
+    if (qgain_p != nullptr) dgain_part = torch::empty({B * H * W, nht}, fopts);
+    float* dgp = qgain_p != nullptr ? dgain_part.data_ptr<float>() : nullptr;
+
     auto stream = at::cuda::getCurrentCUDAStream();
-    const bool fast_smem8 = ((W & 7) == 0) &&
+    const bool fast_smem8 = (nht == 4) && ((W & 7) == 0) &&
                             (H > pt_n && H > pb_n && W > pl_n && W > pr_n) &&
                             (nf == 0 || (H > pt_f && H > pb_f && W > pl_f && W > pr_f));
-    auto launch_bwd = [&](auto dummy_t, auto dummy_pt) {
+    auto launch_bwd = [&](auto dummy_t, auto dummy_pt, auto qkn_c) {
         using T = decltype(dummy_t);
         using PtrT = decltype(dummy_pt);
+        constexpr bool QKN = decltype(qkn_c)::value;
+        const T* qkvg_p = QKN ? reinterpret_cast<const T*>(qkvg_r.data_ptr<PtrT>()) : nullptr;
         if (fast_smem8) {
             const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
-            bifocal_pack_std_smem8_bwd_kernel<T><<<strips, 256, 0, stream>>>(
+            bifocal_pack_std_smem8_bwd_kernel<T, QKN><<<strips, 256, 0, stream>>>(
                 reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
                 reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
                 reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
@@ -3159,11 +3773,12 @@ bifocal_pack_std_bwd(
                 nf > 0 ? reinterpret_cast<const T*>(dkf.data_ptr<PtrT>()) : nullptr,
                 nf > 0 ? reinterpret_cast<const T*>(dvf.data_ptr<PtrT>()) : nullptr,
                 reinterpret_cast<const T*>(dg.data_ptr<PtrT>()),
-                reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()),
-                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f);
+                reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()), qkvg_p,
+                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht),
+                qgain_p, dgp);
         } else {
-            int64_t n_dq = B * H * W * 56;
-            bifocal_pack_std_bwd_dqkvg_kernel<T><<<(n_dq + 255) / 256, 256, 0, stream>>>(
+            int64_t n_dq = B * H * W * (QKN ? 16 : 14) * nht;
+            bifocal_pack_std_bwd_dqkvg_kernel<T, QKN><<<(n_dq + 255) / 256, 256, 0, stream>>>(
                 reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
                 reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
                 reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
@@ -3172,7 +3787,8 @@ bifocal_pack_std_bwd(
                 nf > 0 ? reinterpret_cast<const T*>(dvf.data_ptr<PtrT>()) : nullptr,
                 reinterpret_cast<const T*>(dg.data_ptr<PtrT>()),
                 reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()),
-                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f);
+                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f, qkvg_p, nht, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht),
+                qgain_p, dgp);
         }
         reduce_dpq_dpk_std_kernel<T, 256><<<nn * 64, 256, 0, stream>>>(
             reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
@@ -3187,12 +3803,18 @@ bifocal_pack_std_bwd(
                 static_cast<int>(B * nh_f * nw_f), nf, 1024);
         }
     };
-    if (dg.scalar_type() == torch::kBFloat16) {
-        launch_bwd(__nv_bfloat16{}, at::BFloat16{});
+    const bool bf16 = dg.scalar_type() == torch::kBFloat16;
+    if (bf16 && qk_norm) {
+        launch_bwd(__nv_bfloat16{}, at::BFloat16{}, std::true_type{});
+    } else if (bf16) {
+        launch_bwd(__nv_bfloat16{}, at::BFloat16{}, std::false_type{});
+    } else if (qk_norm) {
+        launch_bwd(__half{}, at::Half{}, std::true_type{});
     } else {
-        launch_bwd(__half{}, at::Half{});
+        launch_bwd(__half{}, at::Half{}, std::false_type{});
     }
-    return {dqkvg, dpq_n, dpk_n, dpq_f, dpk_f};
+    dgain = qgain_p != nullptr ? dgain_part.sum(0) : torch::empty({0}, fopts);
+    return {dqkvg, dpq_n, dpk_n, dpq_f, dpk_f, dgain};
 }
 
 // Compact shifted W32 pack fwd -> returns 13 tensors:
@@ -3201,15 +3823,25 @@ std::vector<torch::Tensor> bifocal_pack_w32compact_fwd(
     const torch::Tensor& qkvg,
     const torch::Tensor& pq_n, const torch::Tensor& pk_n,
     const torch::Tensor& pq_f, const torch::Tensor& pk_f,
-    int64_t n_near, int64_t near_shift) {
+    int64_t n_near, int64_t near_shift, bool qk_norm, const c10::optional<torch::Tensor>& q_gain) {
     const c10::cuda::CUDAGuard device_guard(qkvg.device());
     auto qkvg_c = qkvg.contiguous();
     auto pqn_c = pq_n.contiguous(), pkn_c = pk_n.contiguous();
     auto pqf_c = pq_f.contiguous(), pkf_c = pk_f.contiguous();
     int B = qkvg_c.size(0), H = qkvg_c.size(1), W = qkvg_c.size(2);
     TORCH_CHECK(H >= 64 && W >= 64 && (H % 32 == 0) && (W % 32 == 0), "compact shifted W32 requires H,W>=64 and %32==0");
-    int nn = static_cast<int>(n_near), nf = 4 - nn;
+    const int nht = static_cast<int>(qkvg_c.size(3) / 112);
+    TORCH_CHECK(qkvg_c.size(3) == 112 * nht && (nht == 2 || nht == 4), "qkvg width must be 112 * heads (2 or 4)");
+    int nn = static_cast<int>(n_near), nf = nht - nn;
     TORCH_CHECK(nf > 0, "compact shifted W32 requires n_far > 0");
+    const float* qgain_p = nullptr;
+    torch::Tensor qgain_c;
+    if (q_gain.has_value() && q_gain->defined()) {
+        TORCH_CHECK(qk_norm, "q_gain needs qk_norm");
+        qgain_c = q_gain->to(torch::kFloat32).contiguous();
+        TORCH_CHECK(qgain_c.numel() == nht && qgain_c.device() == qkvg.device(), "q_gain must be [heads] on the qkvg device");
+        qgain_p = qgain_c.data_ptr<float>();
+    }
 
     int pt_n, pb_n, pl_n, pr_n;
     window_pad_host(H, 8, static_cast<int>(near_shift), pt_n, pb_n);
@@ -3233,41 +3865,78 @@ std::vector<torch::Tensor> bifocal_pack_w32compact_fwd(
     auto q_i = torch::empty({B * n_i, nf, 1024, 32}, opts);
     auto k_i = torch::empty({B * n_i, nf, 1024, 32}, opts);
     auto v_i = torch::empty({B * n_i, nf, 1024, 32}, opts);
-    auto gate_out = torch::empty({B, H, W, 128}, opts);
+    auto gate_out = torch::empty({B, H, W, 32 * nht}, opts);
 
     auto stream = at::cuda::getCurrentCUDAStream();
-    auto launch = [&](auto dummy_t, auto dummy_pt) {
+    auto launch = [&](auto dummy_t, auto dummy_pt, auto qkn_c) {
         using T = decltype(dummy_t);
         using PtrT = decltype(dummy_pt);
-        const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
-        w32compact_smem8_fwd_kernel<T><<<strips, 256, 0, stream>>>(
-            reinterpret_cast<const T*>(qkvg_c.data_ptr<PtrT>()),
-            pqn_c.data_ptr<float>(), pkn_c.data_ptr<float>(),
-            pqf_c.data_ptr<float>(), pkf_c.data_ptr<float>(),
-            reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(q_c.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(k_c.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(v_c.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(q_e.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(k_e.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(v_e.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(q_i.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(k_i.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(v_i.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
-            B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i);
+        constexpr bool QKN = decltype(qkn_c)::value;
+        // smem8 kernels assume 4 heads (448-channel qkvg); FR tiny (2 heads) uses the generic kernels.
+        if (nht == 4) {
+            const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+            w32compact_smem8_fwd_kernel<T, QKN><<<strips, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(qkvg_c.data_ptr<PtrT>()),
+                pqn_c.data_ptr<float>(), pkn_c.data_ptr<float>(),
+                pqf_c.data_ptr<float>(), pkf_c.data_ptr<float>(),
+                reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(q_c.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(k_c.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(v_c.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(q_e.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(k_e.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(v_e.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(q_i.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(k_i.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(v_i.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht), qgain_p);
+        } else {
+            const T* qkvg_p = reinterpret_cast<const T*>(qkvg_c.data_ptr<PtrT>());
+            int64_t nn_tot = static_cast<int64_t>(B) * nh_n * nw_n * nn * 64 * 4;
+            pack_window_qkv_fwd_kernel<T, QKN><<<(nn_tot + 255) / 256, 256, 0, stream>>>(
+                qkvg_p, pqn_c.data_ptr<float>(), pkn_c.data_ptr<float>(),
+                reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
+                B, H, W, 8, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, 0, nn, nht, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht), qgain_p);
+            // 3 compact buckets: Q + KV
+            auto launch_bucket = [&](int bkt, int n_u, int qlen, torch::Tensor& qb, torch::Tensor& kb, torch::Tensor& vb) {
+                int64_t nq = static_cast<int64_t>(B) * n_u * nf * qlen * 4;
+                pack_w32compact_q_kernel<T, QKN><<<(nq + 255) / 256, 256, 0, stream>>>(
+                    qkvg_p, pqf_c.data_ptr<float>(), reinterpret_cast<T*>(qb.data_ptr<PtrT>()),
+                    B, H, W, nh_f, nw_f, nn, nf, bkt, n_u, qlen, nht, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht), qgain_p);
+                int64_t nkv = static_cast<int64_t>(B) * n_u * nf * 1024 * 4;
+                pack_w32compact_kv_kernel<T, QKN><<<(nkv + 255) / 256, 256, 0, stream>>>(
+                    qkvg_p, pkf_c.data_ptr<float>(),
+                    reinterpret_cast<T*>(kb.data_ptr<PtrT>()),
+                    reinterpret_cast<T*>(vb.data_ptr<PtrT>()),
+                    B, H, W, nh_f, nw_f, nn, nf, bkt, n_u, nht, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht));
+            };
+            launch_bucket(0, 4, 256, q_c, k_c, v_c);
+            launch_bucket(1, n_e, 512, q_e, k_e, v_e);
+            launch_bucket(2, n_i, 1024, q_i, k_i, v_i);
+            int64_t npix = static_cast<int64_t>(B) * H * W;
+            copy_gate_from_qkvg_kernel<T><<<(npix * 4 * nht + 255) / 256, 256, 0, stream>>>(
+                qkvg_p, reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()), npix, nht);
+        }
     };
-    if (qkvg_c.scalar_type() == torch::kBFloat16) {
-        launch(__nv_bfloat16{}, at::BFloat16{});
+    const bool bf16 = qkvg_c.scalar_type() == torch::kBFloat16;
+    if (bf16 && qk_norm) {
+        launch(__nv_bfloat16{}, at::BFloat16{}, std::true_type{});
+    } else if (bf16) {
+        launch(__nv_bfloat16{}, at::BFloat16{}, std::false_type{});
+    } else if (qk_norm) {
+        launch(__half{}, at::Half{}, std::true_type{});
     } else {
-        launch(__half{}, at::Half{});
+        launch(__half{}, at::Half{}, std::false_type{});
     }
     return {q_n, k_n, v_n, q_c, k_c, v_c, q_e, k_e, v_e, q_i, k_i, v_i, gate_out};
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 bifocal_pack_w32compact_bwd(
     const torch::Tensor& dq_n, const torch::Tensor& dk_n, const torch::Tensor& dv_n,
     const torch::Tensor& dq_c, const torch::Tensor& dk_c, const torch::Tensor& dv_c,
@@ -3275,14 +3944,31 @@ bifocal_pack_w32compact_bwd(
     const torch::Tensor& dq_i, const torch::Tensor& dk_i, const torch::Tensor& dv_i,
     const torch::Tensor& dgate,
     int64_t B, int64_t H, int64_t W,
-    int64_t n_near, int64_t near_shift) {
+    int64_t n_near, int64_t near_shift,
+    const torch::Tensor& qkvg, bool qk_norm, const c10::optional<torch::Tensor>& q_gain) {
     const c10::cuda::CUDAGuard device_guard(dgate.device());
     auto dqn = dq_n.contiguous(), dkn = dk_n.contiguous(), dvn = dv_n.contiguous();
     auto dqc = dq_c.contiguous(), dkc = dk_c.contiguous(), dvc = dv_c.contiguous();
     auto dqe = dq_e.contiguous(), dke = dk_e.contiguous(), dve = dv_e.contiguous();
     auto dqi = dq_i.contiguous(), dki = dk_i.contiguous(), dvi = dv_i.contiguous();
     auto dg = dgate.contiguous();
-    int nn = static_cast<int>(n_near), nf = 4 - nn;
+    const int nht = static_cast<int>(dg.size(3) / 32);
+    int nn = static_cast<int>(n_near), nf = nht - nn;
+    const float* qgain_p = nullptr;
+    torch::Tensor qgain_c;
+    if (q_gain.has_value() && q_gain->defined()) {
+        TORCH_CHECK(qk_norm, "q_gain needs qk_norm");
+        qgain_c = q_gain->to(torch::kFloat32).contiguous();
+        TORCH_CHECK(qgain_c.numel() == nht && qgain_c.device() == dgate.device(), "q_gain must be [heads] on the qkvg device");
+        qgain_p = qgain_c.data_ptr<float>();
+    }
+    torch::Tensor qkvg_r;
+    if (qk_norm) {
+        qkvg_r = qkvg.contiguous();
+        TORCH_CHECK(qkvg_r.scalar_type() == dg.scalar_type() && qkvg_r.dim() == 4 && qkvg_r.size(0) == B &&
+                        qkvg_r.size(1) == H && qkvg_r.size(2) == W && qkvg_r.size(3) == 112 * nht,
+                    "qk_norm backward needs the pre-norm qkvg [B, H, W, 112 * heads]");
+    }
 
     int pt_n, pb_n, pl_n, pr_n;
     window_pad_host(H, 8, static_cast<int>(near_shift), pt_n, pb_n);
@@ -3293,56 +3979,106 @@ bifocal_pack_w32compact_bwd(
     int n_e = 2 * (nh_f - 2) + 2 * (nw_f - 2);
     int n_i = (nh_f - 2) * (nw_f - 2);
 
-    auto dqkvg = torch::empty({B, H, W, 448}, dg.options());
+    auto dqkvg = torch::empty({B, H, W, 112 * nht}, dg.options());
     auto fopts = dg.options().dtype(torch::kFloat32);
     auto dpq_n = torch::empty({nn, 64, 8}, fopts);
     auto dpk_n = torch::empty({nn, 64, 8}, fopts);
     auto dpq_f = torch::empty({nf, 1024, 8}, fopts);
     auto dpk_f = torch::empty({nf, 1024, 8}, fopts);
 
+    torch::Tensor dgain_part, dgain;
+    if (qgain_p != nullptr) dgain_part = torch::empty({B * H * W, nht}, fopts);
+    float* dgp = qgain_p != nullptr ? dgain_part.data_ptr<float>() : nullptr;
+
     auto stream = at::cuda::getCurrentCUDAStream();
-    auto launch = [&](auto dummy_t, auto dummy_pt) {
+    auto launch = [&](auto dummy_t, auto dummy_pt, auto qkn_c) {
         using T = decltype(dummy_t);
         using PtrT = decltype(dummy_pt);
-        const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
-        w32compact_smem8_bwd_kernel<T><<<strips, 256, 0, stream>>>(
-            reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dqc.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dkc.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dvc.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dqe.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dke.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dve.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dqi.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dki.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dvi.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dg.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()),
-            B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i);
-        reduce_dpq_dpk_std_kernel<T, 256><<<nn * 64, 256, 0, stream>>>(
-            reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
-            dpq_n.data_ptr<float>(), dpk_n.data_ptr<float>(),
-            static_cast<int>(B * nh_n * nw_n), nn, 64);
-        int tot_f = nf * 1024 * 8;
-        reduce_dpq_dpk_w32compact_kernel<T><<<(tot_f + 255) / 256, 256, 0, stream>>>(
-            reinterpret_cast<const T*>(dqc.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dkc.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dqe.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dke.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dqi.data_ptr<PtrT>()),
-            reinterpret_cast<const T*>(dki.data_ptr<PtrT>()),
-            dpq_f.data_ptr<float>(), dpk_f.data_ptr<float>(),
-            static_cast<int>(B), nf, nh_f, nw_f, n_e, n_i);
+        constexpr bool QKN = decltype(qkn_c)::value;
+        const T* qkvg_p = QKN ? reinterpret_cast<const T*>(qkvg_r.data_ptr<PtrT>()) : nullptr;
+        // smem8 kernels assume 4 heads (448-channel qkvg); FR tiny (2 heads) uses the generic kernels.
+        if (nht == 4) {
+            const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+            w32compact_smem8_bwd_kernel<T, QKN><<<strips, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dqc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dvc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dqe.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dke.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dve.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dqi.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dki.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dvi.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dg.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()), qkvg_p,
+                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht),
+                qgain_p, dgp);
+            reduce_dpq_dpk_std_kernel<T, 256><<<nn * 64, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
+                dpq_n.data_ptr<float>(), dpk_n.data_ptr<float>(),
+                static_cast<int>(B * nh_n * nw_n), nn, 64);
+            int tot_f = nf * 1024 * 8;
+            reduce_dpq_dpk_w32compact_kernel<T><<<(tot_f + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(dqc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dqe.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dke.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dqi.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dki.data_ptr<PtrT>()),
+                dpq_f.data_ptr<float>(), dpk_f.data_ptr<float>(),
+                static_cast<int>(B), nf, nh_f, nw_f, n_e, n_i);
+        } else {
+            int64_t n_dq = B * H * W * (QKN ? 16 : 14) * nht;
+            bifocal_pack_w32compact_bwd_dqkvg_kernel<T, QKN><<<(n_dq + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dqc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dvc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dqe.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dke.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dve.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dqi.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dki.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dvi.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dg.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i, qkvg_p, nht, qkn_mean_factor(static_cast<int64_t>(B) * H * W, nht),
+                qgain_p, dgp);
+            reduce_dpq_dpk_std_kernel<T, 256><<<nn * 64, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
+                dpq_n.data_ptr<float>(), dpk_n.data_ptr<float>(),
+                static_cast<int>(B * nh_n * nw_n), nn, 64);
+            int tot_f = nf * 1024 * 8;
+            reduce_dpq_dpk_w32compact_kernel<T><<<(tot_f + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(dqc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dqe.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dke.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dqi.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dki.data_ptr<PtrT>()),
+                dpq_f.data_ptr<float>(), dpk_f.data_ptr<float>(),
+                static_cast<int>(B), nf, nh_f, nw_f, n_e, n_i);
+        }
     };
-    if (dg.scalar_type() == torch::kBFloat16) {
-        launch(__nv_bfloat16{}, at::BFloat16{});
+    const bool bf16 = dg.scalar_type() == torch::kBFloat16;
+    if (bf16 && qk_norm) {
+        launch(__nv_bfloat16{}, at::BFloat16{}, std::true_type{});
+    } else if (bf16) {
+        launch(__nv_bfloat16{}, at::BFloat16{}, std::false_type{});
+    } else if (qk_norm) {
+        launch(__half{}, at::Half{}, std::true_type{});
     } else {
-        launch(__half{}, at::Half{});
+        launch(__half{}, at::Half{}, std::false_type{});
     }
-    return {dqkvg, dpq_n, dpk_n, dpq_f, dpk_f};
+    dgain = qgain_p != nullptr ? dgain_part.sum(0) : torch::empty({0}, fopts);
+    return {dqkvg, dpq_n, dpk_n, dpq_f, dpk_f, dgain};
 }
 
 torch::Tensor bifocal_unpack_gate_std_fwd(
@@ -3351,7 +4087,8 @@ torch::Tensor bifocal_unpack_gate_std_fwd(
     const c10::cuda::CUDAGuard device_guard(gate.device());
     auto on = o_near.contiguous(), of = o_far.contiguous(), g = gate.contiguous();
     int B = g.size(0), H = g.size(1), W = g.size(2);
-    int nn = static_cast<int>(n_near), nf = 4 - nn;
+    const int nht = static_cast<int>(g.size(3) / 32);
+    int nn = static_cast<int>(n_near), nf = nht - nn;
 
     int pt_n, pb_n, pl_n, pr_n;
     window_pad_host(H, 8, static_cast<int>(near_shift), pt_n, pb_n);
@@ -3367,11 +4104,12 @@ torch::Tensor bifocal_unpack_gate_std_fwd(
     }
 
     auto out = torch::empty_like(g);
+    int64_t n = static_cast<int64_t>(B) * H * W * 4 * nht;
     auto stream = at::cuda::getCurrentCUDAStream();
     auto launch = [&](auto dummy_t, auto dummy_pt) {
         using T = decltype(dummy_t);
         using PtrT = decltype(dummy_pt);
-        if ((W & 7) == 0) {
+        if (nht == 4 && (W & 7) == 0) {
             const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
             unpack_gate_std_smem8_fwd_kernel<T><<<strips, 128, 0, stream>>>(
                 reinterpret_cast<const T*>(on.data_ptr<PtrT>()),
@@ -3380,13 +4118,13 @@ torch::Tensor bifocal_unpack_gate_std_fwd(
                 reinterpret_cast<T*>(out.data_ptr<PtrT>()),
                 B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, pt_f, pl_f, nh_f, nw_f);
         } else {
-            int64_t n = static_cast<int64_t>(B) * H * W * 16;
+            int64_t n = static_cast<int64_t>(B) * H * W * 4 * nht;
             bifocal_unpack_gate_std_fwd_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(
                 reinterpret_cast<const T*>(on.data_ptr<PtrT>()),
                 nf > 0 ? reinterpret_cast<const T*>(of.data_ptr<PtrT>()) : nullptr,
                 reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
                 reinterpret_cast<T*>(out.data_ptr<PtrT>()),
-                B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, pt_f, pl_f, nh_f, nw_f);
+                B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, pt_f, pl_f, nh_f, nw_f, nht);
         }
     };
     if (g.scalar_type() == torch::kBFloat16) {
@@ -3404,7 +4142,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> bifocal_unpack_gate_std_
     const c10::cuda::CUDAGuard device_guard(gate.device());
     auto dq = dgated.contiguous(), on = o_near.contiguous(), of = o_far.contiguous(), g = gate.contiguous();
     int B = g.size(0), H = g.size(1), W = g.size(2);
-    int nn = static_cast<int>(n_near), nf = 4 - nn;
+    const int nht = static_cast<int>(g.size(3) / 32);
+    int nn = static_cast<int>(n_near), nf = nht - nn;
 
     int pt_n, pb_n, pl_n, pr_n;
     window_pad_host(H, 8, static_cast<int>(near_shift), pt_n, pb_n);
@@ -3430,7 +4169,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> bifocal_unpack_gate_std_
     auto launch = [&](auto dummy_t, auto dummy_pt) {
         using T = decltype(dummy_t);
         using PtrT = decltype(dummy_pt);
-        int64_t n_pix = static_cast<int64_t>(B) * H * W * 16;
+        int64_t n_pix = static_cast<int64_t>(B) * H * W * 4 * nht;
         unpack_gate_bwd_dgate_std_kernel<T><<<(n_pix + 255) / 256, 256, 0, stream>>>(
             reinterpret_cast<const T*>(dq.data_ptr<PtrT>()),
             reinterpret_cast<const T*>(on.data_ptr<PtrT>()),
@@ -3439,14 +4178,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> bifocal_unpack_gate_std_
             reinterpret_cast<T*>(dgate.data_ptr<PtrT>()),
             near_pad ? nullptr : reinterpret_cast<T*>(do_near.data_ptr<PtrT>()),
             (nf == 0 || far_pad) ? nullptr : reinterpret_cast<T*>(do_far.data_ptr<PtrT>()),
-            B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, pt_f, pl_f, nh_f, nw_f);
+            B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, pt_f, pl_f, nh_f, nw_f, nht);
         if (near_pad) {
             int64_t n_w = static_cast<int64_t>(B) * nh_n * nw_n * nn * 64 * 4;
             unpack_gate_bwd_padded_do_kernel<T><<<(n_w + 255) / 256, 256, 0, stream>>>(
                 reinterpret_cast<const T*>(dq.data_ptr<PtrT>()),
                 reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
                 reinterpret_cast<T*>(do_near.data_ptr<PtrT>()),
-                B, H, W, 8, pt_n, pl_n, nh_n, nw_n, 0, nn);
+                B, H, W, 8, pt_n, pl_n, nh_n, nw_n, 0, nn, nht);
         }
         if (nf > 0 && far_pad) {
             int64_t n_w = static_cast<int64_t>(B) * nh_f * nw_f * nf * 1024 * 4;
@@ -3454,7 +4193,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> bifocal_unpack_gate_std_
                 reinterpret_cast<const T*>(dq.data_ptr<PtrT>()),
                 reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
                 reinterpret_cast<T*>(do_far.data_ptr<PtrT>()),
-                B, H, W, 32, pt_f, pl_f, nh_f, nw_f, nn, nf);
+                B, H, W, 32, pt_f, pl_f, nh_f, nw_f, nn, nf, nht);
         }
     };
     if (g.scalar_type() == torch::kBFloat16) {
@@ -3474,7 +4213,8 @@ torch::Tensor bifocal_unpack_gate_w32compact_fwd(
     auto on = o_near.contiguous(), oc = o_c.contiguous(), oe = o_e.contiguous(), oi = o_i.contiguous();
     auto g = gate.contiguous();
     int B = g.size(0), H = g.size(1), W = g.size(2);
-    int nn = static_cast<int>(n_near), nf = 4 - nn;
+    const int nht = static_cast<int>(g.size(3) / 32);
+    int nn = static_cast<int>(n_near), nf = nht - nn;
 
     int pt_n, pb_n, pl_n, pr_n;
     window_pad_host(H, 8, static_cast<int>(near_shift), pt_n, pb_n);
@@ -3485,26 +4225,37 @@ torch::Tensor bifocal_unpack_gate_w32compact_fwd(
     int n_i = (nh_f - 2) * (nw_f - 2);
 
     auto out = torch::empty_like(g);
+    int64_t n = static_cast<int64_t>(B) * H * W * 4 * nht;
     auto stream = at::cuda::getCurrentCUDAStream();
     const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+    auto launch = [&](auto dummy_t, auto dummy_pt) {
+        using T = decltype(dummy_t);
+        using PtrT = decltype(dummy_pt);
+        // smem8 kernel assumes 4 heads (128-channel gate); FR tiny (2 heads) uses the generic kernel.
+        if (nht == 4) {
+            unpack_gate_w32compact_smem8_fwd_kernel<T><<<strips, 128, 0, stream>>>(
+                reinterpret_cast<const T*>(on.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(oc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(oe.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(oi.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(out.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i);
+        } else {
+            bifocal_unpack_gate_w32compact_fwd_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(on.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(oc.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(oe.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(oi.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(out.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i, nht);
+        }
+    };
     if (g.scalar_type() == torch::kBFloat16) {
-        unpack_gate_w32compact_smem8_fwd_kernel<__nv_bfloat16><<<strips, 128, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(on.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(oc.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(oe.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(oi.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(g.data_ptr<at::BFloat16>()),
-            reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
-            B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i);
+        launch(__nv_bfloat16{}, at::BFloat16{});
     } else {
-        unpack_gate_w32compact_smem8_fwd_kernel<__half><<<strips, 128, 0, stream>>>(
-            reinterpret_cast<const __half*>(on.data_ptr<at::Half>()),
-            reinterpret_cast<const __half*>(oc.data_ptr<at::Half>()),
-            reinterpret_cast<const __half*>(oe.data_ptr<at::Half>()),
-            reinterpret_cast<const __half*>(oi.data_ptr<at::Half>()),
-            reinterpret_cast<const __half*>(g.data_ptr<at::Half>()),
-            reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-            B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i);
+        launch(__half{}, at::Half{});
     }
     return out;
 }
@@ -3521,7 +4272,8 @@ bifocal_unpack_gate_w32compact_bwd(
     auto oc = o_c.contiguous(), oe = o_e.contiguous(), oi = o_i.contiguous();
     auto g = gate.contiguous();
     int B = g.size(0), H = g.size(1), W = g.size(2);
-    int nn = static_cast<int>(n_near), nf = 4 - nn;
+    const int nht = static_cast<int>(g.size(3) / 32);
+    int nn = static_cast<int>(n_near), nf = nht - nn;
 
     int pt_n, pb_n, pl_n, pr_n;
     window_pad_host(H, 8, static_cast<int>(near_shift), pt_n, pb_n);
@@ -3542,7 +4294,7 @@ bifocal_unpack_gate_w32compact_bwd(
     auto launch = [&](auto dummy_t, auto dummy_pt) {
         using T = decltype(dummy_t);
         using PtrT = decltype(dummy_pt);
-        int64_t n_pix = static_cast<int64_t>(B) * H * W * 16;
+        int64_t n_pix = static_cast<int64_t>(B) * H * W * 4 * nht;
         unpack_gate_bwd_w32compact_kernel<T><<<(n_pix + 255) / 256, 256, 0, stream>>>(
             reinterpret_cast<const T*>(dq.data_ptr<PtrT>()),
             reinterpret_cast<const T*>(on.data_ptr<PtrT>()),
@@ -3555,14 +4307,14 @@ bifocal_unpack_gate_w32compact_bwd(
             reinterpret_cast<T*>(do_c.data_ptr<PtrT>()),
             reinterpret_cast<T*>(do_e.data_ptr<PtrT>()),
             reinterpret_cast<T*>(do_i.data_ptr<PtrT>()),
-            B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i);
+            B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i, nht);
         if (near_pad) {
             int64_t n_w = static_cast<int64_t>(B) * nh_n * nw_n * nn * 64 * 4;
             unpack_gate_bwd_padded_do_kernel<T><<<(n_w + 255) / 256, 256, 0, stream>>>(
                 reinterpret_cast<const T*>(dq.data_ptr<PtrT>()),
                 reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
                 reinterpret_cast<T*>(do_near.data_ptr<PtrT>()),
-                B, H, W, 8, pt_n, pl_n, nh_n, nw_n, 0, nn);
+                B, H, W, 8, pt_n, pl_n, nh_n, nw_n, 0, nn, nht);
         }
     };
     if (g.scalar_type() == torch::kBFloat16) {
@@ -3633,14 +4385,14 @@ iet_pack_rot_fwd(
                 reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
                 reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
                 reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
-                B, H, W, 8, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, 0, nn);
+                B, H, W, 8, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, 0, nn, 4, 0.f);
             int64_t nqi = static_cast<int64_t>(B) * nf * nt * 256 * 4;
             iet_pack_q_fwd_kernel<T><<<(nqi + 255) / 256, 256, 0, stream>>>(
                 qkvg_p, pql_c.data_ptr<float>(), reinterpret_cast<T*>(q_iet.data_ptr<PtrT>()),
                 B, H, W, pb_i, pr_i, th, tw, nn, nf);
             int64_t npix = static_cast<int64_t>(B) * H * W;
             copy_gate_from_qkvg_kernel<T><<<(npix * 16 + 255) / 256, 256, 0, stream>>>(
-                qkvg_p, reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()), npix);
+                qkvg_p, reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()), npix, 4);
         }
         int64_t nkvi = static_cast<int64_t>(B) * nf * nt * 1024 * 4;
         iet_pack_kv_rot_fwd_kernel<T><<<(nkvi + 255) / 256, 256, 0, stream>>>(
@@ -3874,7 +4626,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> iet_unpack_gate_bwd(
                 reinterpret_cast<const T*>(dq.data_ptr<PtrT>()),
                 reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
                 reinterpret_cast<T*>(do_near.data_ptr<PtrT>()),
-                B, H, W, 8, pt_n, pl_n, nh_n, nw_n, 0, nn);
+                B, H, W, 8, pt_n, pl_n, nh_n, nw_n, 0, nn, 4);
         }
         if (iet_pad) {
             int64_t n_i = static_cast<int64_t>(B) * nf * th * tw * 256 * 4;

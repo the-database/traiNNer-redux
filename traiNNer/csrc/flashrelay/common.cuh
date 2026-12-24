@@ -70,6 +70,12 @@ struct alignas(8) Vec4 {
     T v[4];
 };
 
+// N elements per lane (N = C / 32): Vec4 at C = 128, 2 elements at C = 64
+template <typename T, int N>
+struct alignas(sizeof(T) * N) VecN {
+    T v[N];
+};
+
 template <typename T>
 struct alignas(16) Vec8 {
     T v[8];

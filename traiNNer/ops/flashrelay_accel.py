@@ -37,6 +37,7 @@ _COORD_CACHE: dict[tuple[torch.device, int, int], Tensor] = {}
 _AXIS_CACHE: dict[tuple[torch.device, int], Tensor] = {}
 _SEED_OFF_CACHE: dict[torch.device, Tensor] = {}
 _EMPTY_POS_CACHE: dict[torch.device, Tensor] = {}
+_INV_PERM_CACHE: dict[tuple[torch.device, int], Tensor] = {}
 _SM_MAJOR_CACHE: dict[int, int] = {}
 
 
@@ -148,13 +149,19 @@ def _sm_major(dev: torch.device) -> int:
 
 
 def _packed_sdpa(q: Tensor, k: Tensor, v: Tensor, blk: Any) -> Tensor:
-    """Flatten multi-head SDPA [N, H, L, D] -> [N*H, 1, L, D] and pick optimal backend."""
+    """Flatten multi-head SDPA [N, H, L, D] -> [N*H, 1, L, D] and pick optimal backend.
+
+    `blk` is the attention block (K and V are centred while it trains) or a bare scale, as
+    FlashRelay tiny's accel passes it (no centring, its numerics unchanged)."""
     n, h, lq, d = q.shape
     lk = k.shape[2]
-    scale = float(blk.scale)
+    if isinstance(blk, (int, float)):
+        scale, centre = float(blk), False
+    else:
+        scale, centre = float(blk.scale), bool(blk.training)
 
     v_mean: Tensor | None = None
-    if blk.training:
+    if centre:
         # Center K and V per head in higher precision to eliminate shared-offset cancellation
         # roundoff in attention backward across all backends (FA2, cuDNN, CUTLASS, W8 CUDA).
         calc_dtype = torch.float64 if k.dtype == torch.float64 else torch.float32
@@ -211,6 +218,17 @@ def _fast_conv2d_nhwc(conv: nn.Conv2d, x_nhwc: Tensor) -> Tensor:
             x_nhwc.permute(0, 3, 1, 2), w, b, conv.stride, conv.padding, conv.dilation, conv.groups
         ).permute(0, 2, 3, 1)
     return conv(x_nhwc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+
+
+def _get_inv_perm(perm_idx: Tensor) -> Tensor:
+    dev = _norm_dev(perm_idx.device)
+    key = (dev, id(perm_idx))
+    inv = _INV_PERM_CACHE.get(key)
+    if inv is None or inv.shape != perm_idx.shape:
+        inv = torch.argsort(perm_idx).contiguous()
+        if not torch.compiler.is_compiling():
+            _INV_PERM_CACHE[key] = inv
+    return inv
 
 
 def _norm_dev(dev: torch.device) -> torch.device:
@@ -283,7 +301,7 @@ def _fast_factors_rect(pos: Any, wh: int, ww: int, amp_bound: float) -> tuple[Te
     amp_gain = float(getattr(pos, "amp_gain", 1.0))
     return fops.fourier_factors_rect(
         coords, pos.frequency, pos.amplitude_cos, pos.amplitude_sin,
-        amp_gain, float(pos.content), amp_bound,
+        amp_gain, float(getattr(pos, "content", 24)), amp_bound,
     )
 
 
@@ -327,7 +345,7 @@ def _fast_ln128(mod: nn.LayerNorm, x: Tensor) -> Tensor:
     if (
         x.is_cuda
         and x.dtype in (torch.bfloat16, torch.float16)
-        and x.shape[-1] == 128
+        and x.shape[-1] in (64, 128)
         and mod.weight is not None
         and mod.bias is not None
     ):
@@ -337,17 +355,41 @@ def _fast_ln128(mod: nn.LayerNorm, x: Tensor) -> Tensor:
 
 
 def _fast_ffn(ffn: Any, x: Tensor) -> Tensor:
-    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and ffn.ffn_dim == 128:
+    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and ffn.ffn_dim in (64, 128):
         fc1_out = _fast_linear(x, ffn.fc1.weight, ffn.fc1.bias)
         w_g, w_gain = _ln_weight_and_gain(ffn.norm_g)
         a, gn = fops.gelu_split_ln128(fc1_out, w_g, ffn.norm_g.bias, w_gain, float(ffn.norm_g.eps))
-        dw_gain = float(getattr(ffn.dw, "dw_gain", 1.0))
+        dw_gain = float(getattr(ffn.dw, "dw_gain", getattr(ffn.dw, "w_gain", 1.0)))
         ag = fops.dw3x3_mul_nhwc(gn, a, ffn.dw.weight, ffn.dw.bias, dw_gain)
         return _fast_linear(ag, ffn.fc2.weight, ffn.fc2.bias)
     return ffn(x)
 
 
-def _fast_project_qkvg(blk: Any, y: Tensor, helpers: Any) -> Tensor:
+# v2: bounded RMS conditioning as one fused kernel per direction (False: the PyTorch `_rms_cond_*`).
+FUSE_RMS_COND = True
+
+
+def _fast_rms_cond(x: Tensor, cdim: int, helpers: Any) -> Tensor:
+    """v2 RMS conditioning over channel dim `cdim` (3: NHWC, 1: NCHW); fused where the layout allows."""
+    if (
+        FUSE_RMS_COND
+        and x.is_cuda
+        and x.dim() == 4
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.shape[cdim] in (64, 128)
+        and x.is_contiguous(memory_format=torch.contiguous_format if cdim == 3 else torch.channels_last)
+    ):
+        return fops.rms_cond(x, cdim)
+    return helpers._rms_cond_nhwc(x) if cdim == 3 else helpers._rms_cond_nchw(x)
+
+
+# v2: fuse the per-head Q/K bound norm into the kernels (bifocal packs; a one-pass op before IET routing).
+# False: the PyTorch `_qk_bound_norm`.
+FUSE_QK_NORM = True
+
+
+def _fast_project_qkvg(blk: Any, y: Tensor, helpers: Any, packed_norm: bool = False) -> Tensor:
+    """qkvg projection, Q/K bound-normalized (v2) unless `packed_norm` (the pack kernel normalizes)."""
     if blk.wn_gain is None:
         qkvg = _fast_linear(y, blk.qkvg.weight, blk.qkvg.bias)
     elif getattr(blk, "bounded_wn", False):
@@ -361,23 +403,35 @@ def _fast_project_qkvg(blk: Any, y: Tensor, helpers: Any) -> Tensor:
         code = 0 if y.dtype == torch.bfloat16 else 1
         w_eff = fops.qkvg_wn(blk.qkvg.weight, blk.wn_gain, wn_scale, code)
         qkvg = _fast_linear(y, w_eff, blk.qkvg.bias)
-    if getattr(blk, "qk_norm", False):
-        qkvg = helpers._qk_bound_norm(qkvg)
+    q_gain = getattr(blk, "q_gain", None)  # per-head Q gain 4**tanh(p), after the norm
+    if getattr(blk, "qk_norm", False) and not packed_norm:
+        if FUSE_QK_NORM:
+            qkvg = fops.qk_bound_norm(qkvg) if q_gain is None else fops.qk_bound_norm_gain(qkvg, q_gain)
+        else:
+            qkvg = helpers._qk_bound_norm(qkvg)
+            if q_gain is not None:
+                qkvg = helpers._apply_q_gain(qkvg, q_gain)
+    elif q_gain is not None and not packed_norm:
+        qkvg = helpers._apply_q_gain(qkvg, q_gain)
     return qkvg
 
 
 def _fast_bifocal_block_body(blk: Any, x: Tensor, y: Tensor, amp_bound: float, helpers: Any) -> tuple[Tensor, Tensor]:
     """Run BifocalBlock given precomputed y = norm1(x); returns (z, ffn_out) for inter-block res_ln fusion."""
     _, h, w, _ = x.shape
-    qkvg = _fast_project_qkvg(blk, y, helpers)
-    if getattr(blk, "smooth_q_gate", None) is not None and getattr(blk, "smooth_q_far_head", None) is not None:
+    sq = getattr(blk, "smooth_q_gate", None) is not None and getattr(blk, "smooth_q_far_head", None) is not None
+    # v3 smooth-query blends the normalized queries, so its blocks normalize before the pack kernel
+    qkn = bool(getattr(blk, "qk_norm", False)) and FUSE_QK_NORM and not sq
+    qkvg = _fast_project_qkvg(blk, y, helpers, packed_norm=qkn)
+    if sq:
         qkvg = helpers._apply_smooth_q_w32(qkvg, y, blk.smooth_q_gate, blk.n_near + blk.smooth_q_far_head)
+    qg = getattr(blk, "q_gain", None) if qkn else None  # fused into the pack kernels with the norm
 
     pq_n, pk_n = _fast_factors_rect(blk.near_pos, 8, 8, amp_bound)
     if blk.n_far == 0:
         empty = _get_empty_pos(x.device)
         q_n, k_n, v_n, q_f, _kf, _vf, gate = fops.bifocal_pack_std(
-            qkvg, pq_n, pk_n, empty, empty, blk.n_near, blk.near_shift, 0
+            qkvg, pq_n, pk_n, empty, empty, blk.n_near, blk.near_shift, 0, qkn, qg
         )
         o_n = _packed_sdpa(q_n, k_n, v_n, blk)
         o_gated = fops.bifocal_unpack_gate_std(o_n, q_f, gate, blk.n_near, blk.near_shift, 0)
@@ -386,7 +440,7 @@ def _fast_bifocal_block_body(blk: Any, x: Tensor, y: Tensor, amp_bound: float, h
         use_compact = blk.far_shift and (h >= 64) and (w >= 64) and (h % 32 == 0) and (w % 32 == 0)
         if use_compact:
             q_n, k_n, v_n, q_c, k_c, v_c, q_e, k_e, v_e, q_i, k_i, v_i, gate = fops.bifocal_pack_w32compact(
-                qkvg, pq_n, pk_n, pq_f, pk_f, blk.n_near, blk.near_shift
+                qkvg, pq_n, pk_n, pq_f, pk_f, blk.n_near, blk.near_shift, qkn, qg
             )
             o_n = _packed_sdpa(q_n, k_n, v_n, blk)
             o_c = _packed_sdpa(q_c, k_c, v_c, blk)
@@ -396,7 +450,7 @@ def _fast_bifocal_block_body(blk: Any, x: Tensor, y: Tensor, amp_bound: float, h
         else:
             fsh = 16 if blk.far_shift else 0
             q_n, k_n, v_n, q_f, k_f, v_f, gate = fops.bifocal_pack_std(
-                qkvg, pq_n, pk_n, pq_f, pk_f, blk.n_near, blk.near_shift, fsh
+                qkvg, pq_n, pk_n, pq_f, pk_f, blk.n_near, blk.near_shift, fsh, qkn, qg
             )
             o_n = _packed_sdpa(q_n, k_n, v_n, blk)
             o_f = _packed_sdpa(q_f, k_f, v_f, blk)
@@ -645,7 +699,7 @@ def _fast_phase_crossing(cross: Any, s: Tensor, x_primary: Tensor, helpers: Any)
     b_s = s + j_11
     g_s = F.gelu(b_s)
     if getattr(cross, "rms_cond", False):
-        g_s = helpers._rms_cond_nhwc(g_s)
+        g_s = _fast_rms_cond(g_s, 3, helpers)
     return b_s + _fast_conv2d_nhwc(cross.conv_s, g_s)
 
 
@@ -713,6 +767,25 @@ def _fp32_iet_block(
         return helpers._run_iet_block(blk, xf, role, seed_state, reuse_ids)
 
 
+# DAT-style channel blocks (`chan_blocks`) on the fused kernels. False: `ChannelBlock.forward`.
+FUSE_CHAN_BLOCK = True
+
+
+def _fast_channel_block(cb: Any, x: Tensor) -> Tensor:
+    """`ChannelBlock.forward` on the fused LayerNorm, depthwise, FFN and linear-backward kernels."""
+    if not (
+        FUSE_CHAN_BLOCK and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and x.shape[-1] in (64, 128)
+    ):
+        return cb(x)
+    y = _fast_ln128(cb.norm1, x)
+    a = cb.attend(y)
+    conv = F.gelu(fops.dw3x3_mul_nhwc(y, torch.ones_like(y), cb.dw.weight, cb.dw.bias, 1.0))
+    conv = conv * torch.sigmoid(cb.sg(a))
+    x = x + ((_fast_linear(a, cb.proj.weight, cb.proj.bias) + conv) * (cb.gate1 * cb.gain)).to(x.dtype)
+    d = _fast_ffn(cb.ffn, _fast_ln128(cb.norm2, x))
+    return x + (d * (cb.gate2 * cb.gain)).to(x.dtype)
+
+
 def _run_group(
     group: Any,
     x: Tensor,
@@ -749,8 +822,12 @@ def _run_group(
             if group.mid_conv is not None and i + 1 == group.mid_idx:
                 if lowp_dtype is not None and x.dtype != lowp_dtype:
                     x = x.to(lowp_dtype)
-                xc = helpers._rms_cond_nhwc(x) if rms_cond else x
+                xc = _fast_rms_cond(x, 3, helpers) if rms_cond else x
                 x = x + _fast_conv2d_nhwc(group.mid_conv, xc)
+            if getattr(group, "chan", None) is not None and str(i) in group.chan:
+                if lowp_dtype is not None and x.dtype != lowp_dtype:
+                    x = x.to(lowp_dtype)
+                x = _run_selective_ckpt(partial(_fast_channel_block, group.chan[str(i)]), x)
         if fp32_conv:
             with torch.amp.autocast(device_type=x.device.type, enabled=False):
                 xf = x.float()
@@ -758,7 +835,7 @@ def _run_group(
                 return xf + group.conv(xc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
         if lowp_dtype is not None and x.dtype != lowp_dtype:
             x = x.to(lowp_dtype)
-        xc = helpers._rms_cond_nhwc(x) if rms_cond else x
+        xc = _fast_rms_cond(x, 3, helpers) if rms_cond else x
         return x + _fast_conv2d_nhwc(group.conv, xc)
 
     # Unchecked: chain (z, ffn_out) directly into the next lowp block's res_ln128_gain
@@ -802,8 +879,16 @@ def _run_group(
                 prev_z = prev_d = None
             if lowp_dtype is not None and x.dtype != lowp_dtype:
                 x = x.to(lowp_dtype)
-            xc = helpers._rms_cond_nhwc(x) if rms_cond else x
+            xc = _fast_rms_cond(x, 3, helpers) if rms_cond else x
             x = x + _fast_conv2d_nhwc(group.mid_conv, xc)
+        if getattr(group, "chan", None) is not None and str(i) in group.chan:
+            if prev_z is not None:
+                assert prev_d is not None
+                x = prev_z + prev_d
+                prev_z = prev_d = None
+            if lowp_dtype is not None and x.dtype != lowp_dtype:
+                x = x.to(lowp_dtype)
+            x = _fast_channel_block(group.chan[str(i)], x)
     if prev_z is not None:
         assert prev_d is not None
         x = prev_z + prev_d
@@ -814,5 +899,364 @@ def _run_group(
             return xf + group.conv(xc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
     if lowp_dtype is not None and x.dtype != lowp_dtype:
         x = x.to(lowp_dtype)
-    xc = helpers._rms_cond_nhwc(x) if rms_cond else x
+    xc = _fast_rms_cond(x, 3, helpers) if rms_cond else x
     return x + _fast_conv2d_nhwc(group.conv, xc)
+
+
+def _run_blocks(blocks: Any, roles: Any, x: Tensor, taps: tuple[int, ...], helpers: Any) -> tuple[Tensor, list[Tensor]]:
+    """A chain of blocks without checkpointing, each block's residual sum fused into the next one's LayerNorm
+    (as `_run_group`); also the outputs of the blocks in `taps`."""
+    amp_bound = float(helpers._AMP_BOUND)
+    prev_z: Tensor | None = None
+    prev_d: Tensor | None = None
+    seed_state: tuple[Tensor, Tensor] | None = None
+    reuse_ids: Tensor | None = None
+    out: list[Tensor] = []
+    for i, blk in enumerate(blocks):
+        if prev_z is not None:
+            assert prev_d is not None
+            w1, w_gain1 = _ln_weight_and_gain(blk.norm1)
+            x, y = fops.res_ln128_gain(prev_z, prev_d, w1, blk.norm1.bias, w_gain1, float(blk.norm1.eps))
+        else:
+            y = _fast_ln128(blk.norm1, x)
+        if i - 1 in taps:
+            out.append(x)
+        role = roles.get(i, "std")
+        if role != "std":
+            prev_z, prev_d, seed_state, cur_ids = _fast_iet_block_body(blk, x, y, role, seed_state, reuse_ids, helpers)
+            if role in ("seed", "explore"):
+                reuse_ids = cur_ids
+        else:
+            prev_z, prev_d = _fast_bifocal_block_body(blk, x, y, amp_bound, helpers)
+    assert prev_z is not None and prev_d is not None
+    return prev_z + prev_d, out
+
+
+def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
+    """Fused 5-SM CUDA training forward pass matching `FlashRelay.forward()`."""
+    first, ctx = stem(model, x, helpers)
+    return tail(model, trunk(model, first, ctx, check, helpers), first, ctx, check, helpers)
+
+
+def stem(model: Any, x: Tensor, helpers: Any) -> tuple[Tensor, dict[str, Any]]:
+    """`FlashRelay._stem`: the shallow trunk features (NCHW) and the context. A legacy v1 model
+    runs its high-gain parts in FP32 (`protect`); the trunk and tail read that from the context."""
+    protect = int(getattr(model, "arch_version", 1)) < 2
+    lowp_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
+    _, _, h, w = x.shape
+    pad_h = (model.unit - h % model.unit) % model.unit
+    pad_w = (model.unit - w % model.unit) % model.unit
+    if pad_h or pad_w:
+        mode = "reflect" if (h > pad_h and w > pad_w) else "replicate"
+        xp = F.pad(x, (0, pad_w, 0, pad_h), mode=mode)
+    else:
+        xp = x
+
+    full_f: Tensor | None = None
+    if protect:
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            feat = xp.float() - model.mean.float()
+            full_f = F.gelu(model.stem_full(feat))
+            x_full_f = torch.cat((feat, full_f), dim=1)
+            first = model.stem_pack(F.pixel_unshuffle(x_full_f, 2)).to(lowp_dtype)
+            s_state = (
+                model.stem_pack(helpers._pack_origin11_nchw(x_full_f))
+                .permute(0, 2, 3, 1)
+                .contiguous()
+                .to(lowp_dtype)
+            )
+            full = full_f.to(lowp_dtype)
+    else:
+        feat = xp - model.mean.to(xp.dtype)
+        full = F.gelu(model.stem_full(feat))
+        x_full = torch.cat((feat, full), dim=1)
+        first = model.stem_pack(F.pixel_unshuffle(x_full, 2))
+        s_state = model.stem_pack(helpers._pack_origin11_nchw(x_full)).permute(0, 2, 3, 1).contiguous()
+    ctx = {"x": x, "h": h, "w": w, "full": full, "s": s_state, "protect": protect, "lowp": lowp_dtype}
+    if full_f is not None:
+        ctx["full_f"] = full_f
+    return first, ctx
+
+
+def trunk(model: Any, first: Tensor, ctx: dict[str, Any], check: bool, helpers: Any) -> Tensor:
+    """`FlashRelay._trunk`: groups 0-4 and the G5 synthesis from (possibly fused) shallow
+    features; NHWC out. Leaves the side stream and the G2 taps in ctx for the tail."""
+    full, s_state = ctx["full"], ctx["s"]
+    protect: bool = ctx.get("protect", False)
+    lowp_dtype: torch.dtype = ctx.get("lowp", first.dtype)
+    fp32_g0 = getattr(helpers, "_FP32_G0_BLOCKS", frozenset((0, 1, 2))) if protect else frozenset()
+    fp32_g5 = getattr(helpers, "_FP32_G5_BLOCKS", frozenset((0,))) if protect else frozenset()
+    dev = first.device.type
+    state = first.permute(0, 2, 3, 1).contiguous()
+    x_g2: Tensor | None = None
+    s_g2: Tensor | None = None
+    for g_idx, group in enumerate(model.groups):
+        state = _run_group(
+            group,
+            state,
+            check,
+            helpers,
+            fp32_blocks=fp32_g0 if g_idx == 0 else frozenset(),
+            fp32_conv=(protect and g_idx == 4),
+            lowp_dtype=lowp_dtype if protect else None,
+        )
+        if model.chan_attn is not None:
+            state = model.chan_attn[g_idx](state)
+        if g_idx == 0 and model.restore is not None:
+            state = model.restore(state)
+        if g_idx == 0:
+            s_state = _fast_phase_crossing(model.cross_g0, s_state, state.to(lowp_dtype) if protect else state, helpers)
+        elif g_idx == 2:
+            s_state = _fast_phase_crossing(model.cross_g2, s_state, state, helpers)
+            s_g2 = s_state
+            s_00 = F.pixel_unshuffle(
+                helpers._unpack_origin11_zero(s_state.permute(0, 3, 1, 2)), 2
+            ).permute(0, 2, 3, 1)
+            state = state + model.rev_proj_g2(s_00)
+            x_g2 = state
+        elif g_idx == 4:
+            s_state = s_state + _fast_ffn(model.side_ffn_g4, _fast_ln128(model.side_norm_g4, s_state))
+            s_state = _fast_phase_crossing(model.cross_g4, s_state, state.to(lowp_dtype) if protect else state, helpers)
+            s_00_4 = F.pixel_unshuffle(
+                helpers._unpack_origin11_zero(s_state.permute(0, 3, 1, 2)), 2
+            ).permute(0, 2, 3, 1)
+            if protect:
+                with torch.amp.autocast(device_type=dev, enabled=False):
+                    state = state.float() + model.rev_proj_g4(s_00_4.float())
+                    state = _fast_atd_forward(model.atd_g4, state, helpers)
+            else:
+                state = state + model.rev_proj_g4(s_00_4)
+                state = _fast_atd_forward(model.atd_g4, state, helpers)
+
+    is_v2 = bool(getattr(model, "rms_tail", int(getattr(model, "arch_version", 1)) >= 2))
+    if protect:
+        full_f = ctx["full_f"]
+        with torch.amp.autocast(device_type=dev, enabled=False):
+            sf = state.float()
+            y_state = sf + model.mid_conv_g5(sf.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+            dy_lr = F.pixel_shuffle(model.chart_d(y_state).permute(0, 3, 1, 2), 2)
+            ef_lr = model.chart_e(full_f.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            z0 = F.pixel_unshuffle(dy_lr + ef_lr, 2).permute(0, 2, 3, 1).contiguous()
+    else:
+        st_in = _fast_rms_cond(state, 3, helpers) if is_v2 else state
+        y_state = state + _fast_conv2d_nhwc(model.mid_conv_g5, st_in)
+        dy_lr = F.pixel_shuffle(model.chart_d(y_state).permute(0, 3, 1, 2), 2)
+        ef_lr = model.chart_e(full.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+        z0 = F.pixel_unshuffle(dy_lr + ef_lr, 2).permute(0, 2, 3, 1).contiguous()
+
+    amp_bound = float(helpers._AMP_BOUND)
+    cur = z0
+    h1 = h2 = u = z0
+    seed_state: tuple[Tensor, Tensor] | None = None
+    reuse_ids: Tensor | None = None
+    if check:
+        for idx, blk in enumerate(model.g5_blocks):
+            role = model.g5_roles.get(idx, "std")
+            if idx in fp32_g5:
+                if role != "std":
+                    cur, seed_state, cur_ids = _fp32_iet_block(blk, cur, role, seed_state, reuse_ids, True, helpers)
+                    if role in ("seed", "explore"):
+                        reuse_ids = cur_ids
+                else:
+                    cur = _fp32_bifocal_block(blk, cur, True)
+            else:
+                if protect and cur.dtype != lowp_dtype:
+                    cur = cur.to(lowp_dtype)
+                if role != "std":
+                    cur, seed_state, cur_ids = _fast_iet_block(blk, cur, role, seed_state, reuse_ids, True, helpers)
+                    if role in ("seed", "explore"):
+                        reuse_ids = cur_ids
+                else:
+                    cur = _run_selective_ckpt(partial(_fast_bifocal_block, blk, amp_bound=amp_bound, helpers=helpers), cur)
+            if idx == 3:
+                h1 = cur
+            elif idx == 7:
+                h2 = cur
+            elif idx == 11:
+                u = cur
+        h13 = cur
+    else:
+        prev_z: Tensor | None = None
+        prev_d: Tensor | None = None
+        for idx, blk in enumerate(model.g5_blocks):
+            role = model.g5_roles.get(idx, "std")
+            if idx in fp32_g5:
+                if prev_z is not None:
+                    assert prev_d is not None
+                    cur = prev_z + prev_d
+                    if idx == 4:
+                        h1 = cur
+                    elif idx == 8:
+                        h2 = cur
+                    elif idx == 12:
+                        u = cur
+                    prev_z = prev_d = None
+                if role != "std":
+                    cur, seed_state, cur_ids = _fp32_iet_block(blk, cur, role, seed_state, reuse_ids, False, helpers)
+                    if role in ("seed", "explore"):
+                        reuse_ids = cur_ids
+                else:
+                    cur = _fp32_bifocal_block(blk, cur, False)
+                if idx == 3:
+                    h1 = cur
+                elif idx == 7:
+                    h2 = cur
+                elif idx == 11:
+                    u = cur
+            else:
+                if prev_z is not None:
+                    assert prev_d is not None
+                    w1, w_gain1 = _ln_weight_and_gain(blk.norm1)
+                    cur, y = fops.res_ln128_gain(prev_z, prev_d, w1, blk.norm1.bias, w_gain1, float(blk.norm1.eps))
+                    if idx == 4:
+                        h1 = cur
+                    elif idx == 8:
+                        h2 = cur
+                    elif idx == 12:
+                        u = cur
+                    prev_z = prev_d = None
+                else:
+                    if protect and cur.dtype != lowp_dtype:
+                        cur = cur.to(lowp_dtype)
+                    y = _fast_ln128(blk.norm1, cur)
+                if role != "std":
+                    prev_z, prev_d, seed_state, cur_ids = _fast_iet_block_body(
+                        blk, cur, y, role, seed_state, reuse_ids, helpers
+                    )
+                    if role in ("seed", "explore"):
+                        reuse_ids = cur_ids
+                else:
+                    prev_z, prev_d = _fast_bifocal_block_body(blk, cur, y, amp_bound, helpers)
+        if prev_z is not None:
+            assert prev_d is not None
+            h13 = prev_z + prev_d
+        else:
+            h13 = cur
+
+    g_state_f: Tensor | None = None
+    if protect:
+        with torch.amp.autocast(device_type=dev, enabled=False):
+            a_minus_1 = 0.5 * torch.tanh(model.cell2_theta.float())
+            h2_f, u_f, z0_f = h2.float(), u.float(), z0.float()
+            d1 = 0.5 * (h2_f + u_f) - z0_f + (0.5 * a_minus_1) * (u_f - h2_f)
+            x5_prime = (
+                y_state.float()
+                + 0.5 * (model.synth_0(h1.float() - z0_f) + model.synth_1(d1))
+                + 0.25 * model.g5_proj13(h13.float() - u_f)
+            )
+            g_state_f = x5_prime + model.conv_g5(x5_prime.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+            g_state = g_state_f.to(lowp_dtype)
+    else:
+        a_minus_1 = (0.5 * torch.tanh(model.cell2_theta)).to(u.dtype)
+        d1 = 0.5 * (h2 + u) - z0 + (0.5 * a_minus_1) * (u - h2)
+        x5_prime = y_state + 0.5 * (model.synth_0(h1 - z0) + model.synth_1(d1)) + 0.25 * model.g5_proj13(h13 - u)
+        x5_in = _fast_rms_cond(x5_prime, 3, helpers) if is_v2 else x5_prime
+        g_state = x5_prime + _fast_conv2d_nhwc(model.conv_g5, x5_in)
+    s_state = _fast_phase_crossing(model.cross_g5, s_state, g_state, helpers)
+    ctx.update(s=s_state, x_g2=x_g2, s_g2=s_g2)
+    if g_state_f is not None:
+        # FP32 copy for the tail's no-affine LN; RVSR passes this trunk output to the tail unchanged.
+        ctx["g_f"] = g_state_f
+    return g_state
+
+
+def _exit_tower(
+    model: Any, ng: Tensor, k_32: Tensor, protect: bool, check: bool, lowp_dtype: torch.dtype, dtype: torch.dtype, helpers: Any
+) -> Tensor:
+    """`FlashRelay._exit_tower`: the 2-block exit refinement tower on one PixelUnshuffle-2 lattice."""
+    amp_bound = float(helpers._AMP_BOUND)
+    k00 = k_32[:, :, 0::2, 0::2]
+    k01 = k_32[:, :, 0::2, 1::2]
+    k10 = k_32[:, :, 1::2, 0::2]
+    k11 = k_32[:, :, 1::2, 1::2]
+    h_lr = 0.5 * torch.cat(
+        (k00 + k01 + k10 + k11, k00 - k01 + k10 - k11, k00 + k01 - k10 - k11, k00 - k01 - k10 + k11),
+        dim=1,
+    ).permute(0, 2, 3, 1)
+    nh = helpers._ln_noaffine_fp32(h_lr)
+    if nh.is_cuda and nh.dtype == torch.float32 and nh.shape[-1] == 128:
+        pi_nh = fops.signed_permute128(nh, model.perm_idx, _get_inv_perm(model.perm_idx), model.perm_sgn.float())
+    else:
+        pi_nh = nh[..., model.perm_idx] * model.perm_sgn
+    src_f = helpers._SQRT_7_8 * ng + helpers._SQRT_1_8 * pi_nh
+
+    if protect:
+        p1 = _fp32_bifocal_block(model.priv_block, src_f, check)
+        p1_lowp = p1.to(lowp_dtype)
+        if check:
+            p_out = _run_selective_ckpt(
+                partial(_fast_bifocal_block, model.priv_block_2, amp_bound=amp_bound, helpers=helpers), p1_lowp
+            )
+        else:
+            p_out = _fast_bifocal_block(model.priv_block_2, p1_lowp, amp_bound, helpers)
+        return model.priv_proj(p_out - src_f.to(lowp_dtype))
+    else:
+        src = src_f.to(dtype)
+        if check:
+            p1 = _run_selective_ckpt(
+                partial(_fast_bifocal_block, model.priv_block, amp_bound=amp_bound, helpers=helpers), src
+            )
+            p_out = _run_selective_ckpt(
+                partial(_fast_bifocal_block, model.priv_block_2, amp_bound=amp_bound, helpers=helpers), p1
+            )
+        else:
+            z1, f1 = _fast_bifocal_block_body(
+                model.priv_block, src, _fast_ln128(model.priv_block.norm1, src), amp_bound, helpers
+            )
+            w_p2, w_gain_p2 = _ln_weight_and_gain(model.priv_block_2.norm1)
+            p1, y2 = fops.res_ln128_gain(
+                z1, f1, w_p2, model.priv_block_2.norm1.bias, w_gain_p2, float(model.priv_block_2.norm1.eps)
+            )
+            z2, f2 = _fast_bifocal_block_body(model.priv_block_2, p1, y2, amp_bound, helpers)
+            p_out = z2 + f2
+        return model.priv_proj(p_out - src)
+
+
+def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check: bool, helpers: Any) -> Tensor:
+    """`FlashRelay._tail`: the dual-origin tail, exit tower and Haar head."""
+    x, h, w, full = ctx["x"], ctx["h"], ctx["w"], ctx["full"]
+    s_state, x_g2, s_g2 = ctx["s"], ctx["x_g2"], ctx["s_g2"]
+    protect: bool = ctx.get("protect", False)
+    lowp_dtype: torch.dtype = ctx.get("lowp", g_state.dtype)
+    g_state_f: Tensor | None = ctx.get("g_f")
+    if g_state_f is not None and g_state_f.shape != g_state.shape:
+        g_state_f = None
+    is_v2 = bool(getattr(model, "rms_tail", int(getattr(model, "arch_version", 1)) >= 2))
+    amp_bound = float(helpers._AMP_BOUND)
+    g_in = _fast_rms_cond(g_state, 3, helpers) if is_v2 else g_state
+    body = _fast_conv2d_nhwc(model.conv_after, g_in).permute(0, 3, 1, 2) + first
+    body_in = _fast_rms_cond(body, 1, helpers) if is_v2 else body
+    up_0 = F.pixel_shuffle(model.pu_hp(model.tail_unpack(body_in)), 2)
+    s_in = _fast_rms_cond(s_state, 3, helpers) if is_v2 else s_state
+    up_1 = helpers._unpack_origin11_fill(model.pu_hp(model.side_unpack(s_in).permute(0, 3, 1, 2)), up_0)
+    raw_0 = model.tail_mix(torch.cat((up_0, full), dim=1))
+    raw_1 = model.tail_mix(torch.cat((up_1, full), dim=1))
+    ob = getattr(model, "tail_origin_bias", None)
+    if ob is not None:
+        raw_0 = raw_0 + ob[0].to(raw_0.dtype).view(1, 32, 1, 1)
+        raw_1 = raw_1 + ob[1].to(raw_1.dtype).view(1, 32, 1, 1)
+    tlb = float(getattr(model, "tail_linear_blend", 0.0))
+    t_0 = helpers._tail_act(raw_0, tlb)
+    t_1 = helpers._tail_act(raw_1, tlb)
+    t_act = 0.5 * (t_0 + t_1)
+
+    assert x_g2 is not None and s_g2 is not None
+    p_0 = model.phase_head.tap_origin0(x_g2)
+    p_1 = model.phase_head.tap_origin11_fill(s_g2, p_0)
+    p_bar = 0.5 * (p_0 + p_1)
+
+    ng = helpers._ln_noaffine_fp32(g_state_f if g_state_f is not None else g_state)
+    k_32 = torch.cat((t_act[:, :16], p_bar[:, :8], full[:, :8]), dim=1)
+    dv_pu = _exit_tower(model, ng, k_32, protect, check, lowp_dtype, g_state.dtype, helpers)
+    d_0 = F.pixel_shuffle(model.pu_hp(dv_pu.permute(0, 3, 1, 2)), 2)
+    if getattr(model, "dual_tower", False):
+        ns = helpers._ln_noaffine_fp32(s_state)
+        k_32_11 = F.pad(k_32[:, :, 1:, 1:], (0, 1, 0, 1), mode="replicate")
+        dv_11 = _exit_tower(model, ns, k_32_11, protect, check, lowp_dtype, g_state.dtype, helpers)
+        d_0 = 0.5 * (d_0 + helpers._unpack_origin11_fill(model.pu_hp(dv_11.permute(0, 3, 1, 2)), d_0))
+    t_prime = t_act + 0.125 * d_0
+    out = model.tail_out(t_act) + model.phase_head(t_prime, full, p_bar)
+
+    out = F.pixel_shuffle(out, model.scale)[:, :, : h * model.scale, : w * model.scale]
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        return (model.out_hp(out.float()) + model.output_base(x.float())).to(x.dtype)

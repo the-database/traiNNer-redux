@@ -1947,9 +1947,10 @@ def _cross(mod: PhaseCrossing, side: Tensor, state: Tensor, fast: bool) -> Tenso
 
 
 def _conv_skip(mod: nn.Module, state: Tensor, fast: bool) -> Tensor:
-    x = _rms_cond_nhwc(state)
     if fast and _CUDA_ACCEL is not None:
+        x = _CUDA_ACCEL._fast_rms_cond(state, 3, sys.modules[__name__])
         return state + _CUDA_ACCEL._fast_conv2d_nhwc(mod, x)
+    x = _rms_cond_nhwc(state)
     return state + mod(x.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
 
 
@@ -2341,7 +2342,10 @@ class FlashRelay(nn.Module):
         cur = z
         h1 = h2 = u = z
         seed = reuse = None
-        for i, blk in enumerate(self.g5_blocks):
+        chained = fast and not check and _CUDA_ACCEL is not None
+        if chained:
+            cur, (h1, h2, u) = _CUDA_ACCEL._run_blocks(self.g5_blocks, self.g5_roles, z, (3, 7, 11), helpers)
+        for i, blk in enumerate(() if chained else self.g5_blocks):
             assert isinstance(blk, BifocalBlock)
             role = self.g5_roles.get(i, "std")
             if role == "std":
@@ -2393,12 +2397,20 @@ class FlashRelay(nn.Module):
                 mode="reflect" if min(h - dh, w - dw) > 0 else "replicate",
             )
         g, full, first = self._features(xp, fast, grad and self.use_check)
-        body = self.conv_after(_rms_cond_nhwc(g).permute(0, 3, 1, 2)) + first
+        rms = (
+            partial(_CUDA_ACCEL._fast_rms_cond, cdim=3, helpers=sys.modules[__name__])
+            if fast and _CUDA_ACCEL is not None
+            else _rms_cond_nhwc
+        )
+        body = self.conv_after(rms(g).permute(0, 3, 1, 2)) + first
         body = body.permute(0, 2, 3, 1).contiguous()
-        for blk in self.refine:
+        chained = fast and not (grad and self.use_check) and _CUDA_ACCEL is not None
+        if chained:
+            body, _ = _CUDA_ACCEL._run_blocks(self.refine, {}, body, (), sys.modules[__name__])
+        for blk in () if chained else self.refine:
             assert isinstance(blk, BifocalBlock)
             body = _block(blk, body, fast, grad and self.use_check)
-        detail = self.finish(_rms_cond_nhwc(body).permute(0, 3, 1, 2), full, x)
+        detail = self.finish(rms(body).permute(0, 3, 1, 2), full, x)
         with torch.autocast(x.device.type, enabled=False):
             base = F.interpolate(x.float(), scale_factor=2, mode="bicubic", align_corners=False)
             return (base + detail.float()).to(x.dtype)
