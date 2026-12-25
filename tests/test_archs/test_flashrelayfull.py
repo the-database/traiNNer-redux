@@ -1,0 +1,38 @@
+import copy
+
+import pytest
+import torch
+from traiNNer.archs.flashrelayfull_arch import FlashRelayFull
+
+
+@pytest.mark.parametrize(("dim", "depth"), [(128, 1), (192, 2)])
+def test_prepare_for_export_keeps_the_output(dim: int, depth: int) -> None:
+    torch.manual_seed(0)
+    model = FlashRelayFull(scale=2, dim=dim, depth=depth).eval()
+    with torch.inference_mode():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p) * 0.02)
+        x = torch.rand(1, 3, 34, 41)
+        expected = model(x)
+        folded = copy.deepcopy(model).prepare_for_export()
+        assert expected.shape == (1, 3, 68, 82)
+        torch.testing.assert_close(folded(x), expected, atol=1e-4, rtol=1e-4)
+    with pytest.raises(RuntimeError, match="raw weights"):
+        folded.train()
+
+
+def test_checkpointing_keeps_the_gradients() -> None:
+    torch.manual_seed(0)
+    model = FlashRelayFull(scale=2, dim=128).train()
+    x = torch.rand(1, 3, 32, 32)
+    grads = []
+    for check in (False, True):
+        model.use_check = check
+        model.zero_grad()
+        model(x).square().mean().backward()
+        grads.append(
+            torch.cat(
+                [p.grad.flatten() for p in model.parameters() if p.grad is not None]
+            )
+        )
+    torch.testing.assert_close(grads[1], grads[0], atol=1e-5, rtol=1e-3)

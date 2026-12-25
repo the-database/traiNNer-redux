@@ -842,22 +842,28 @@ img_range: 1.0
 ```yaml
 type: flashrelay
 use_check: false
-arch_version: ~
-v2_ablate: []
-qk_gain: false
-head_zero_sum: false
-tail_zero_sum: false
-pu_zero_sum: false
-grid_fix: 0
-grid_fix_pu: 0
-grid_fix_tent: false
-grid_fix_out: 0
-chan_attn: false
-chan_blocks: 0
-chan_gate_init: 0.0
-trunk_keep: []
-base_blur: 0.0
-restore_blocks: []
+```
+### FlashRelayFull
+#### flashrelayfull_l
+
+
+```yaml
+type: flashrelayfull_l
+use_check: false
+```
+#### flashrelayfull_m
+
+
+```yaml
+type: flashrelayfull_m
+use_check: false
+```
+#### flashrelayfull_s
+
+
+```yaml
+type: flashrelayfull_s
+use_check: false
 ```
 ### FlexNet
 #### flexnet

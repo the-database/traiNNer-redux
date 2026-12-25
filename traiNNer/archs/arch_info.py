@@ -1342,6 +1342,13 @@ ALL_ARCHS: list[ArchInfo] = [
         },
     },
     {
+        "names": ["FlashRelayFull_S", "FlashRelayFull_M", "FlashRelayFull_L"],
+        "scales": ALL_SCALES,
+        "extras": {
+            "use_check": "false  # Selective checkpointing: much less activation VRAM for more compute."
+        },
+    },
+    {
         "names": ["DAT", "DAT_2", "DAT_S", "DAT_light"],
         "scales": ALL_SCALES,
         "extras": {
