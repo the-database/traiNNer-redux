@@ -1072,9 +1072,9 @@ def trunk(model: Any, first: Tensor, ctx: dict[str, Any], check: bool, helpers: 
             fp32_conv=(protect and g_idx == 4),
             lowp_dtype=lowp_dtype if protect else None,
         )
-        if model.chan_attn is not None:
+        if getattr(model, "chan_attn", None) is not None:
             state = model.chan_attn[g_idx](state)
-        if g_idx == 0 and model.restore is not None:
+        if g_idx == 0 and getattr(model, "restore", None) is not None:
             state = model.restore(state)
         if g_idx == 0:
             s_state = _fast_phase_crossing(model.cross_g0, s_state, state.to(lowp_dtype) if protect else state, helpers)
@@ -1332,3 +1332,25 @@ def tail(model: Any, g_state: Tensor, first: Tensor, ctx: dict[str, Any], check:
     out = F.pixel_shuffle(out, model.scale)[:, :, : h * model.scale, : w * model.scale]
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
         return (model.out_hp(out.float()) + model.output_base(x.float())).to(x.dtype)
+
+
+def features312(model: Any, x: Tensor, check: bool, helpers: Any) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Upstream dd66e6c's `reads(*trunk(x))`: the primary and paired tails, the paired tail with the exit
+    tower's detail, the paired G2 side tap and the full-resolution stem features."""
+    first, ctx = stem(model, x, helpers)
+    g = trunk(model, first, ctx, check, helpers)
+    full, side, x_g2, s_g2 = ctx["full"], ctx["s"], ctx["x_g2"], ctx["s_g2"]
+    body = _fast_conv2d_nhwc(model.conv_after, _fast_rms_cond(g, 3, helpers)).permute(0, 3, 1, 2) + first
+    u0 = F.pixel_shuffle(model.tail_unpack(_fast_rms_cond(body, 1, helpers)), 2)
+    u1 = helpers._unpack_origin11_fill(
+        model.side_unpack(_fast_rms_cond(side, 3, helpers)).permute(0, 3, 1, 2), u0
+    )
+    bias = model.tail_origin_bias.to(u0.dtype).view(2, 1, 32, 1, 1)
+    t0 = helpers._tail_act(model.tail_mix(torch.cat((u0, full), 1)) + bias[0], model.tail_linear_blend)
+    t1 = helpers._tail_act(model.tail_mix(torch.cat((u1, full), 1)) + bias[1], model.tail_linear_blend)
+    t = 0.5 * (t0 + t1)
+    p0 = model.phase_head.tap_origin0(x_g2)
+    p = 0.5 * (p0 + model.phase_head.tap_origin11_fill(s_g2, p0))
+    k = torch.cat((t[:, :16], p[:, :8], full[:, :8]), 1)
+    dv = _exit_tower(model, helpers._ln_noaffine_fp32(g), k, False, check, ctx["lowp"], g.dtype, helpers)
+    return t0, t, t + 0.125 * F.pixel_shuffle(dv.permute(0, 3, 1, 2), 2), p, full

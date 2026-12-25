@@ -36,6 +36,7 @@ import copy
 from functools import partial
 from importlib.util import find_spec
 import math
+import sys
 from typing import Any
 
 import torch
@@ -58,6 +59,12 @@ _SDPA_OPS = (
     torch.ops.aten._scaled_dot_product_cudnn_attention.default,
     torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default,
 )
+
+
+try:  # fused training kernels (traiNNer/csrc/flashrelay); plain PyTorch without them
+    from traiNNer.ops import flashrelay_accel as _CUDA_ACCEL
+except Exception:
+    _CUDA_ACCEL = None
 
 
 def _selective_checkpoint_policy(ctx: Any, op: Any, *args: Any, **kwargs: Any) -> CheckpointPolicy:
@@ -1771,6 +1778,7 @@ class FlashRelay(nn.Module):
     compile_fullgraph = True
     compile_dynamic = False
     _cuda_accel_ready = False
+    arch_version = 3  # flashrelay_accel: no FP32-protected blocks, RMS-conditioned tail
     scale = 2
     unit = 4
 
@@ -1958,8 +1966,27 @@ class FlashRelay(nn.Module):
     ) -> None:
         """Prewarm static device tables before torch.compile or CUDA Graph capture."""
         del input_shape, input_dtype
+        if self.use_check and _CUDA_ACCEL is not None:
+            _CUDA_ACCEL.enable_checkpoint_compile()
         if self.mean.is_cuda:
             _get_seed_offsets(self.mean.device)
+            self._load_kernels()
+            if self._cuda_accel_ready and _CUDA_ACCEL is not None:
+                _CUDA_ACCEL.prewarm_device_tables(self.mean.device, _SEED_OFFSETS)
+
+    def _load_kernels(self) -> None:
+        if self.training and self.mean.is_cuda and _CUDA_ACCEL is not None and not self._cuda_accel_ready:
+            self._cuda_accel_ready = bool(_CUDA_ACCEL.ensure_loaded(allow_jit=True))
+
+    def _apply(self, fn: Any, recurse: bool = True) -> FlashRelay:
+        super()._apply(fn, recurse)
+        self._load_kernels()
+        return self
+
+    def train(self, mode: bool = True) -> FlashRelay:
+        super().train(mode)
+        self._load_kernels()
+        return self
 
     def _load_from_state_dict(
         self,
@@ -2271,7 +2298,20 @@ class FlashRelay(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         check = self.use_check and self.training and torch.is_grad_enabled()
-        t0, t, prime, p, full = self.reads(*self.trunk(x, check), check)
+        fast = (
+            self._cuda_accel_ready
+            and _CUDA_ACCEL is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and x.is_cuda
+            and self.stem_full.weight.dtype == torch.float32
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        )
+        if fast and _CUDA_ACCEL is not None:
+            t0, t, prime, p, full = _CUDA_ACCEL.features312(self, x, check, sys.modules[__name__])
+        else:
+            t0, t, prime, p, full = self.reads(*self.trunk(x, check), check)
         h, w = x.shape[-2:]
         dy = self.predict_y(t, prime, p, full)[..., :h, :w]
         z = self.native.analyse(x)
