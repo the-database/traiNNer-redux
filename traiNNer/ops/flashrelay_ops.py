@@ -1075,8 +1075,9 @@ def _(
     qkvg: Tensor, tile_ids: Tensor, pq_n: Tensor, pk_n: Tensor, pq_loc: Tensor, pk_loc: Tensor,
     cy: Tensor, sy: Tensor, cx: Tensor, sx: Tensor, n_near: int, near_shift: int,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    B, H, W, _ = qkvg.shape
-    nf = 4 - n_near
+    B, H, W, cq = qkvg.shape
+    nht = cq // 112
+    nf = nht - n_near
     ptn, pbn = _win_pad(H, 8, near_shift)
     pln, prn = _win_pad(W, 8, near_shift)
     nwn = B * ((H + ptn + pbn) // 8) * ((W + pln + prn) // 8)
@@ -1091,7 +1092,7 @@ def _(
         torch.empty((B * nf * nt, 1, 256, 32), device=dev, dtype=dt),
         torch.empty((B * nf * nt, 1, 1024, 32), device=dev, dtype=dt),
         torch.empty((B * nf * nt, 1, 1024, 32), device=dev, dtype=dt),
-        torch.empty((B, H, W, 128), device=dev, dtype=dt),
+        torch.empty((B, H, W, 32 * nht), device=dev, dtype=dt),
     )
 
 
@@ -1117,10 +1118,11 @@ def _(
     cy: Tensor, sy: Tensor, cx: Tensor, sx: Tensor,
     B: int, H: int, W: int, n_near: int, near_shift: int,
 ) -> list[Tensor]:
-    nf = 4 - n_near
+    nht = dgate.shape[-1] // 32
+    nf = nht - n_near
     dev, dt = dgate.device, dgate.dtype
     return [
-        torch.empty((B, H, W, 448), device=dev, dtype=dt),
+        torch.empty((B, H, W, 112 * nht), device=dev, dtype=dt),
         torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
         torch.empty((n_near, 64, 8), device=dev, dtype=torch.float32),
         torch.empty((nf, 256, 8), device=dev, dtype=torch.float32),
@@ -1136,6 +1138,7 @@ def _iet_pack_setup(ctx: Any, inputs: Any, output: Any) -> None:
     qkvg, tile_ids, _pqn, _pkn, _pql, pk_loc, cy, sy, cx, sx, n_near, near_shift = inputs
     ctx.save_for_backward(tile_ids, pk_loc, cy, sy, cx, sx)
     ctx.shape = (qkvg.shape[0], qkvg.shape[1], qkvg.shape[2])
+    ctx.nht = qkvg.shape[3] // 112
     ctx.meta = (n_near, near_shift)
     ctx.dev = qkvg.device
     ctx.dt = qkvg.dtype
@@ -1148,7 +1151,7 @@ def _iet_pack_backward(
     tile_ids, pk_loc, cy, sy, cx, sx = ctx.saved_tensors
     B, H, W = ctx.shape
     n_near, near_shift = ctx.meta
-    nf = 4 - n_near
+    nf = ctx.nht - n_near
     dev, dt = ctx.dev, ctx.dt
     ptn, pbn = _win_pad(H, 8, near_shift)
     pln, prn = _win_pad(W, 8, near_shift)
@@ -1162,7 +1165,7 @@ def _iet_pack_backward(
     if dq_iet is None: dq_iet = torch.zeros((B * nf * nt, 1, 256, 32), device=dev, dtype=dt)
     if dk_iet is None: dk_iet = torch.zeros((B * nf * nt, 1, 1024, 32), device=dev, dtype=dt)
     if dv_iet is None: dv_iet = torch.zeros((B * nf * nt, 1, 1024, 32), device=dev, dtype=dt)
-    if dgate is None: dgate = torch.zeros((B, H, W, 128), device=dev, dtype=dt)
+    if dgate is None: dgate = torch.zeros((B, H, W, 32 * ctx.nht), device=dev, dtype=dt)
     dqkvg, dpq_n, dpk_n, dpq_loc, dpk_loc, dcy, dsy, dcx, dsx = _iet_pack_rot_bwd(
         dq_n, dk_n, dv_n, dq_iet, dk_iet, dv_iet, dgate, tile_ids, pk_loc, cy, sy, cx, sx,
         B, H, W, n_near, near_shift,

@@ -70,9 +70,9 @@ struct alignas(8) Vec4 {
     T v[4];
 };
 
-// N elements per lane (N = C / 32): Vec4 at C = 128, 2 elements at C = 64
+// N elements per lane (N = C / 32): Vec4 at C = 128, 2 elements at C = 64, 6 at C = 192
 template <typename T, int N>
-struct alignas(sizeof(T) * N) VecN {
+struct alignas((N & (N - 1)) == 0 ? sizeof(T) * N : 2 * sizeof(T)) VecN {
     T v[N];
 };
 

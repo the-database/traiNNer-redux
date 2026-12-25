@@ -13,11 +13,15 @@ synthesis stage with taps, the bounded training parameterization) and changes th
 - a pixel-shuffle upsampler (`Upsampler`, on its own so it can be replaced) over a bicubic skip.
 
 `prepare_for_export()` folds the training parameterization of an eval copy into plain weights.
+
+Mixed-precision CUDA training at 128 or 192 channels runs on FlashRelay's fused kernels
+(traiNNer/ops/flashrelay_accel.py) when they are built, and on plain PyTorch otherwise.
 """
 
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Sequence
 from contextlib import nullcontext
 from functools import partial
@@ -33,6 +37,11 @@ from torch.utils.checkpoint import (
 )
 
 from traiNNer.utils.registry import ARCH_REGISTRY
+
+try:
+    from traiNNer.ops import flashrelay_accel as _accel
+except (ImportError, AttributeError, RuntimeError):  # unsupported PyTorch build
+    _accel = None
 
 _RGB_MEAN = (0.4488, 0.4371, 0.4040)
 _AMP_BOUND = 2.0
@@ -424,6 +433,10 @@ class BifocalBlock(nn.Module):
             raise ValueError("smooth_q needs far heads without a shift")
         # the first far head's queries blended with their window's mean
         self.smooth_q_gate = nn.Linear(dim, 1) if smooth_q else None
+        # how flashrelay_accel reads the block
+        self.smooth_q_far_head = 0 if smooth_q else None
+        self.qk_norm = True
+        self.bounded_wn = True
 
         self.norm1 = LayerNorm32(dim)
         self.qkvg = nn.Linear(dim, 2 * self.qk_all + 2 * dim)
@@ -444,12 +457,15 @@ class BifocalBlock(nn.Module):
         self.norm2 = LayerNorm32(dim)
         self.ffn = SpatialGatedFFN(dim, dim)
 
+    def effective_wn_gain(self) -> Tensor | None:
+        return None if self.wn_gain is None else _pos_bound_gain(self.wn_gain.float())
+
     def folded_qkvg(self) -> Tensor:
         """qkvg's weight with the per-row Q / K / gate weight norms applied (fp32)."""
         wf = self.qkvg.weight.float()
-        if self.wn_gain is None:
+        g = self.effective_wn_gain()
+        if g is None:
             return wf
-        g = _pos_bound_gain(self.wn_gain.float())
         a, b = 2 * self.qk_all, 2 * self.qk_all + self.dim
         rows = torch.linalg.vector_norm(wf, dim=1).clamp_min(1e-6)
         return torch.cat(
@@ -698,8 +714,10 @@ def _select_top3_lex(
     cand_ids: Tensor,
     tw: int,
     loc_lambda: float,
+    exact_ties: bool = True,
 ) -> Tensor:
     """Deterministic top-3 donor tile selection with exact lexicographic tie-breaking plus self."""
+    del exact_ties  # flashrelay_accel passes it; ties are always exact here
     bsz, nf, nt, n_cand = cand_ids.shape
     dev = cand_ids.device
     valid = cand_ids >= 0
@@ -733,6 +751,19 @@ def _select_top3_lex(
     return torch.cat((q_self.expand(bsz, nf, nt, 1), chosen), dim=-1)
 
 
+_SEED_OFFSETS_CACHE: dict[torch.device, Tensor] = {}
+
+
+def _get_seed_offsets(dev: torch.device) -> Tensor:
+    """_SEED_OFFSETS on `dev`, copied once: a recorded CUDA graph can't copy from the CPU."""
+    offs = _SEED_OFFSETS_CACHE.get(dev)
+    if offs is None:
+        offs = torch.tensor(_SEED_OFFSETS, device=dev, dtype=torch.long)
+        if dev.type == "cuda":
+            _SEED_OFFSETS_CACHE[dev] = offs
+    return offs
+
+
 @torch.no_grad()
 def _route_seed_tiles(dq: Tensor, dk: Tensor, th: int, tw: int) -> Tensor:
     bsz, nf, nt, _ = dq.shape
@@ -740,7 +771,7 @@ def _route_seed_tiles(dq: Tensor, dk: Tensor, th: int, tw: int) -> Tensor:
     q_idx = torch.arange(nt, device=dev, dtype=torch.long)
     qy = (q_idx // tw).unsqueeze(-1)
     qx = (q_idx % tw).unsqueeze(-1)
-    offs = torch.tensor(_SEED_OFFSETS, device=dev, dtype=torch.long)
+    offs = _get_seed_offsets(dev)
     cy = qy + offs[:, 0].unsqueeze(0)
     cx = qx + offs[:, 1].unsqueeze(0)
     in_bounds = (cy >= 0) & (cy < th) & (cx >= 0) & (cx < tw)
@@ -758,7 +789,9 @@ def _route_explore_tiles(
     seed_ids: Tensor,
     seed_mass: Tensor,
     tw: int,
+    exact_ties: bool = True,
 ) -> Tensor:
+    del exact_ties
     bsz, nf, nt, _ = dq.shape
     m_key = _fp32_lex_key(seed_mass[..., 1:4].float(), seed_ids[..., 1:4])
     top2_slot = torch.topk(m_key, k=2, dim=-1, largest=True, sorted=True).indices + 1
@@ -1055,6 +1088,9 @@ class RegionalFlashATD(nn.Module):
             self.gate_folded = True
 
     def forward(self, x: Tensor) -> Tensor:
+        accel = _fused(x, self.training)
+        if accel is not None:
+            return accel._fast_atd_forward(self, x, sys.modules[__name__])  # noqa: SLF001
         bsz, h, w, c = x.shape
         pb = (32 - (h % 32)) % 32
         pr = (32 - (w % 32)) % 32
@@ -1211,7 +1247,23 @@ def _near_heads(dim: int, n_near: int) -> int:
     return -(-n_near * (dim // 32) // 4)
 
 
-def _conv_skip(conv: nn.Module, x: Tensor) -> Tensor:
+def _fused(x: Tensor, training: bool) -> Any:
+    """flashrelay_accel if its kernels can train on `x` (NHWC), else None."""
+    ok = (
+        training
+        and _accel is not None
+        and x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.shape[-1] in (128, 192)
+        and _accel.is_available()
+    )
+    return _accel if ok else None
+
+
+def _conv_skip(conv: nn.Module, x: Tensor, training: bool = False) -> Tensor:
+    accel = _fused(x, training)
+    if accel is not None:
+        return accel._conv_skip(conv, x, sys.modules[__name__])  # noqa: SLF001
     return x + conv(_rms_cond_nhwc(x).permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
 
 
@@ -1243,6 +1295,9 @@ class BlockChain(nn.Module):
 
     def tapped(self, x: Tensor, taps: Sequence[int], check: bool) -> list[Tensor]:
         """The outputs of the blocks at `taps`."""
+        accel = _fused(x, self.training)
+        if accel is not None:
+            return accel.run_chain(self, x, taps, check, sys.modules[__name__])
         out = []
         seed_state: tuple[Tensor, Tensor] | None = None
         reuse_ids: Tensor | None = None
@@ -1272,7 +1327,7 @@ class Group(nn.Module):
         self.conv = nn.Conv2d(dim, dim, 3, padding=1)
 
     def forward(self, x: Tensor, check: bool = False) -> Tensor:
-        return _conv_skip(self.conv, self.chain(x, check))
+        return _conv_skip(self.conv, self.chain(x, check), self.training)
 
 
 class SideStage(nn.Module):
@@ -1338,6 +1393,8 @@ class FlashRelayFull(nn.Module):
         self.scale = scale
         self.dim = dim
         self.use_check = use_check
+        if use_check and _accel is not None:
+            _accel.enable_checkpoint_compile()
         self._folded = False
         self.mean: Tensor
         self.register_buffer(
@@ -1474,6 +1531,16 @@ class FlashRelayFull(nn.Module):
                 "Use raw weights to train; prepare_for_export is irreversible"
             )
         super().train(mode)
+        self._load_kernels()
+        return self
+
+    def _load_kernels(self) -> None:
+        if self.training and self.mean.is_cuda and _accel is not None:
+            _accel.ensure_loaded(allow_jit=True)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> FlashRelayFull:
+        super()._apply(fn, recurse)
+        self._load_kernels()
         return self
 
     def forward_features(self, x: Tensor) -> Tensor:
@@ -1495,7 +1562,7 @@ class FlashRelayFull(nn.Module):
                 side, state = self.sides[str(i)](side, state, check)
         state = self.atd(state)
 
-        y = _conv_skip(self.mid_conv_synth, state)
+        y = _conv_skip(self.mid_conv_synth, state, self.training)
         z = self.chart_d(y) + self.chart_e(full.permute(0, 2, 3, 1))
         h1, h2, u, cur = self.synth.tapped(z, self.synth_taps, check)
         a = (0.5 * torch.tanh(self.theta)).to(u.dtype)
@@ -1505,7 +1572,7 @@ class FlashRelayFull(nn.Module):
             + 0.5 * (self.synth_0(h1 - z) + self.synth_1(d))
             + 0.25 * self.synth_2(cur - u)
         )
-        g = _conv_skip(self.conv_synth, g)
+        g = _conv_skip(self.conv_synth, g, self.training)
         body = self.conv_after(_rms_cond_nhwc(g).permute(0, 3, 1, 2)) + first
         body = self.refine(body.permute(0, 2, 3, 1).contiguous(), check)
         return _rms_cond_nhwc(body).permute(0, 3, 1, 2)

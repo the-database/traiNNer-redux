@@ -345,7 +345,7 @@ def _fast_ln128(mod: nn.LayerNorm, x: Tensor) -> Tensor:
     if (
         x.is_cuda
         and x.dtype in (torch.bfloat16, torch.float16)
-        and x.shape[-1] in (64, 128)
+        and x.shape[-1] in (64, 128, 192)
         and mod.weight is not None
         and mod.bias is not None
     ):
@@ -355,7 +355,7 @@ def _fast_ln128(mod: nn.LayerNorm, x: Tensor) -> Tensor:
 
 
 def _fast_ffn(ffn: Any, x: Tensor) -> Tensor:
-    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and ffn.ffn_dim in (64, 128):
+    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and ffn.ffn_dim in (64, 128, 192):
         fc1_out = _fast_linear(x, ffn.fc1.weight, ffn.fc1.bias)
         w_g, w_gain = _ln_weight_and_gain(ffn.norm_g)
         a, gn = fops.gelu_split_ln128(fc1_out, w_g, ffn.norm_g.bias, w_gain, float(ffn.norm_g.eps))
@@ -376,7 +376,7 @@ def _fast_rms_cond(x: Tensor, cdim: int, helpers: Any) -> Tensor:
         and x.is_cuda
         and x.dim() == 4
         and x.dtype in (torch.bfloat16, torch.float16)
-        and x.shape[cdim] in (64, 128)
+        and x.shape[cdim] in (64, 128, 192)
         and x.is_contiguous(memory_format=torch.contiguous_format if cdim == 3 else torch.channels_last)
     ):
         return fops.rms_cond(x, cdim)
@@ -472,8 +472,9 @@ def _fast_bifocal_block(blk: Any, x: Tensor, amp_bound: float, helpers: Any) -> 
 def _fast_pool_descriptors_from_qkvg(qkvg: Tensor, n_near: int, n_far: int, helpers: Any) -> tuple[Tensor, Tensor, int, int]:
     bsz, h, w, _ = qkvg.shape
     pt, pb, pl, pr = helpers._iet_pad_to_16(h, w)
-    q_f = qkvg[..., n_near * 24 : 96]
-    k_f = qkvg[..., 96 + n_near * 24 : 192]
+    qk_all = (n_near + n_far) * 24
+    q_f = qkvg[..., n_near * 24 : qk_all]
+    k_f = qkvg[..., qk_all + n_near * 24 : 2 * qk_all]
     if pb or pr:
         qk = helpers._mirror_pad_bhwc(torch.cat((q_f, k_f), dim=-1), pt, pb, pl, pr)
         q_f, k_f = qk.split((n_far * 24, n_far * 24), dim=-1)
@@ -930,6 +931,49 @@ def _run_blocks(blocks: Any, roles: Any, x: Tensor, taps: tuple[int, ...], helpe
             prev_z, prev_d = _fast_bifocal_block_body(blk, x, y, amp_bound, helpers)
     assert prev_z is not None and prev_d is not None
     return prev_z + prev_d, out
+
+
+def _conv_skip(conv: nn.Conv2d, x: Tensor, helpers: Any) -> Tensor:
+    return x + _fast_conv2d_nhwc(conv, _fast_rms_cond(x, 3, helpers))
+
+
+def run_chain(chain: Any, x: Tensor, taps: Any, check: bool, helpers: Any) -> list[Tensor]:
+    """FlashRelayFull's `BlockChain.tapped` on the fused kernels: the outputs of the blocks at `taps`.
+    Without checkpointing each block's residual sum is fused into the next one's LayerNorm."""
+    amp_bound = float(helpers._AMP_BOUND)
+    seed_state: tuple[Tensor, Tensor] | None = None
+    reuse_ids: Tensor | None = None
+    prev_d: Tensor | None = None  # the last block's FFN output, not yet added to x
+    last = len(chain.blocks) - 1
+    out: list[Tensor] = []
+    for i, (blk, role) in enumerate(zip(chain.blocks, chain.roles, strict=True)):
+        if check:
+            if role:
+                x, seed_state, reuse_ids = _fast_iet_block(blk, x, role, seed_state, reuse_ids, True, helpers)
+            else:
+                x = _run_selective_ckpt(partial(_fast_bifocal_block, blk, amp_bound=amp_bound, helpers=helpers), x)
+        else:
+            if prev_d is None:
+                y = _fast_ln128(blk.norm1, x)
+            else:
+                w1, w_gain1 = _ln_weight_and_gain(blk.norm1)
+                x, y = fops.res_ln128_gain(x, prev_d, w1, blk.norm1.bias, w_gain1, float(blk.norm1.eps))
+                if i - 1 in taps:
+                    out.append(x)
+            if role:
+                x, prev_d, seed_state, reuse_ids = _fast_iet_block_body(
+                    blk, x, y, role, seed_state, reuse_ids, helpers
+                )
+            else:
+                x, prev_d = _fast_bifocal_block_body(blk, x, y, amp_bound, helpers)
+        mid = chain.mid_conv is not None and i == 2
+        if prev_d is not None and (mid or i == last):
+            x, prev_d = x + prev_d, None
+        if mid:
+            x = _conv_skip(chain.mid_conv, x, helpers)
+        if prev_d is None and i in taps:
+            out.append(x)
+    return out
 
 
 def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:

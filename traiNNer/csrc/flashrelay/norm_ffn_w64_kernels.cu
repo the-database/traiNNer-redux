@@ -1,5 +1,5 @@
-// Width-generic (C=64) SlowGain LN / gated-FFN / dw3x3 / qkvg weight-norm kernels used by
-// FlashRelay tiny. The C=128 path lives in norm_ffn_kernels.cu (upstream); its host functions
+// Width-generic (C=64 or 192) SlowGain LN / gated-FFN / dw3x3 / qkvg weight-norm kernels used by
+// FlashRelay tiny and FlashRelayFull. The C=128 path lives in norm_ffn_kernels.cu (upstream); its host functions
 // forward here when the channel width is not 128.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -865,7 +865,7 @@ __global__ void qkvg_wn_fwd_kernel(
     const float* __restrict__ wn_gain, // [5C/2] FP32
     T* __restrict__ w_eff,             // [7C/2, C] BF16/FP16
     float wn_scale) {
-    static_assert(CC == 64 || CC == 128, "qkvg_wn: C must be 64 or 128");
+    static_assert(CC == 64 || CC == 128 || CC == 192, "qkvg_wn: C must be 64, 128 or 192");
     constexpr int NV = CC / 32, QK = 3 * CC / 2, ROWS = 7 * CC / 2;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -886,7 +886,9 @@ __global__ void qkvg_wn_fwd_kernel(
         if constexpr (NV == 4) {
             sq = wf[0] * wf[0] + wf[1] * wf[1] + wf[2] * wf[2] + wf[3] * wf[3];  // C=128: original rounding
         } else {
-            sq = wf[0] * wf[0] + wf[1] * wf[1];
+            sq = wf[0] * wf[0];
+            #pragma unroll
+            for (int i = 1; i < NV; ++i) sq += wf[i] * wf[i];
         }
         float norm = sqrtf(warp_sum(sq));
         float denom = fmaxf(norm, 1e-6f);
@@ -906,7 +908,7 @@ __global__ void qkvg_wn_bwd_kernel(
     float* __restrict__ dw_raw,        // [7C/2, C] FP32
     float* __restrict__ dwn_gain,      // [5C/2] FP32
     float wn_scale) {
-    static_assert(CC == 64 || CC == 128, "qkvg_wn: C must be 64 or 128");
+    static_assert(CC == 64 || CC == 128 || CC == 192, "qkvg_wn: C must be 64, 128 or 192");
     constexpr int NV = CC / 32, QK = 3 * CC / 2, ROWS = 7 * CC / 2;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -930,7 +932,9 @@ __global__ void qkvg_wn_bwd_kernel(
         if constexpr (NV == 4) {
             sq = wf[0] * wf[0] + wf[1] * wf[1] + wf[2] * wf[2] + wf[3] * wf[3];  // C=128: original rounding
         } else {
-            sq = wf[0] * wf[0] + wf[1] * wf[1];
+            sq = wf[0] * wf[0];
+            #pragma unroll
+            for (int i = 1; i < NV; ++i) sq += wf[i] * wf[i];
         }
         float norm = sqrtf(warp_sum(sq));
         bool clamped = (norm < 1e-6f);
@@ -1006,7 +1010,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ln128_gain_fwd(
     double w_gain,
     double eps) {
     const int64_t cc = x.size(-1);
-    TORCH_CHECK(cc == 64 || cc == 128, "ln128_gain_fwd: channel width must be 64 or 128");
+    TORCH_CHECK(cc == 64 || cc == 128 || cc == 192, "ln128_gain_fwd: channel width must be 64, 128 or 192");
+    if (cc == 192) return ln128_gain_fwd_impl<192>(x, w_raw, b, w_gain, eps);
     return cc == 64 ? ln128_gain_fwd_impl<64>(x, w_raw, b, w_gain, eps) : ln128_gain_fwd_impl<128>(x, w_raw, b, w_gain, eps);
 }
 
@@ -1096,7 +1101,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ln128_gain_bwd(
     const torch::Tensor& w_raw,
     double w_gain) {
     const int64_t cc = x.size(-1);
-    TORCH_CHECK(cc == 64 || cc == 128, "ln128_gain_bwd: channel width must be 64 or 128");
+    TORCH_CHECK(cc == 64 || cc == 128 || cc == 192, "ln128_gain_bwd: channel width must be 64, 128 or 192");
+    if (cc == 192) return ln128_gain_bwd_impl<192>(dy, x, mean, rstd, w_raw, w_gain);
     return cc == 64 ? ln128_gain_bwd_impl<64>(dy, x, mean, rstd, w_raw, w_gain) : ln128_gain_bwd_impl<128>(dy, x, mean, rstd, w_raw, w_gain);
 }
 
@@ -1151,7 +1157,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> res_ln128
     double w_gain,
     double eps) {
     const int64_t cc = x.size(-1);
-    TORCH_CHECK(cc == 64 || cc == 128, "res_ln128_gain_fwd: channel width must be 64 or 128");
+    TORCH_CHECK(cc == 64 || cc == 128 || cc == 192, "res_ln128_gain_fwd: channel width must be 64, 128 or 192");
+    if (cc == 192) return res_ln128_gain_fwd_impl<192>(x, delta, w_raw, b, w_gain, eps);
     return cc == 64 ? res_ln128_gain_fwd_impl<64>(x, delta, w_raw, b, w_gain, eps) : res_ln128_gain_fwd_impl<128>(x, delta, w_raw, b, w_gain, eps);
 }
 
@@ -1217,7 +1224,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> res_ln128_gain_bwd(
     const torch::Tensor& w_raw,
     double w_gain) {
     const int64_t cc = z_saved.size(-1);
-    TORCH_CHECK(cc == 64 || cc == 128, "res_ln128_gain_bwd: channel width must be 64 or 128");
+    TORCH_CHECK(cc == 64 || cc == 128 || cc == 192, "res_ln128_gain_bwd: channel width must be 64, 128 or 192");
+    if (cc == 192) return res_ln128_gain_bwd_impl<192>(dz_skip, dy, z_saved, mean, rstd, w_raw, w_gain);
     return cc == 64 ? res_ln128_gain_bwd_impl<64>(dz_skip, dy, z_saved, mean, rstd, w_raw, w_gain) : res_ln128_gain_bwd_impl<128>(dz_skip, dy, z_saved, mean, rstd, w_raw, w_gain);
 }
 
@@ -1270,7 +1278,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> gelu_spli
     double w_gain,
     double eps) {
     const int64_t cc = fc1.size(-1) / 2;
-    TORCH_CHECK(cc == 64 || cc == 128, "gelu_split_ln128_fwd: channel width must be 64 or 128");
+    TORCH_CHECK(cc == 64 || cc == 128 || cc == 192, "gelu_split_ln128_fwd: channel width must be 64, 128 or 192");
+    if (cc == 192) return gelu_split_ln128_fwd_impl<192>(fc1, w_raw, b, w_gain, eps);
     return cc == 64 ? gelu_split_ln128_fwd_impl<64>(fc1, w_raw, b, w_gain, eps) : gelu_split_ln128_fwd_impl<128>(fc1, w_raw, b, w_gain, eps);
 }
 
@@ -1336,7 +1345,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> gelu_split_ln128_bwd(
     const torch::Tensor& w_raw,
     double w_gain) {
     const int64_t cc = fc1.size(-1) / 2;
-    TORCH_CHECK(cc == 64 || cc == 128, "gelu_split_ln128_bwd: channel width must be 64 or 128");
+    TORCH_CHECK(cc == 64 || cc == 128 || cc == 192, "gelu_split_ln128_bwd: channel width must be 64, 128 or 192");
+    if (cc == 192) return gelu_split_ln128_bwd_impl<192>(da, dgn, fc1, mean, rstd, w_raw, w_gain);
     return cc == 64 ? gelu_split_ln128_bwd_impl<64>(da, dgn, fc1, mean, rstd, w_raw, w_gain) : gelu_split_ln128_bwd_impl<128>(da, dgn, fc1, mean, rstd, w_raw, w_gain);
 }
 
@@ -1392,7 +1402,8 @@ torch::Tensor dw3x3_mul_nhwc_fwd(
     const torch::Tensor& bias,
     double dw_gain) {
     const int64_t cc = gn.size(-1);
-    TORCH_CHECK(cc == 64 || cc == 128, "dw3x3_mul_nhwc_fwd: channel width must be 64 or 128");
+    TORCH_CHECK(cc == 64 || cc == 128 || cc == 192, "dw3x3_mul_nhwc_fwd: channel width must be 64, 128 or 192");
+    if (cc == 192) return dw3x3_mul_nhwc_fwd_impl<192>(gn, a, weight, bias, dw_gain);
     return cc == 64 ? dw3x3_mul_nhwc_fwd_impl<64>(gn, a, weight, bias, dw_gain) : dw3x3_mul_nhwc_fwd_impl<128>(gn, a, weight, bias, dw_gain);
 }
 
@@ -1470,7 +1481,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> dw3x3_mul
     const torch::Tensor& bias,
     double dw_gain) {
     const int64_t cc = gn.size(-1);
-    TORCH_CHECK(cc == 64 || cc == 128, "dw3x3_mul_nhwc_bwd: channel width must be 64 or 128");
+    TORCH_CHECK(cc == 64 || cc == 128 || cc == 192, "dw3x3_mul_nhwc_bwd: channel width must be 64, 128 or 192");
+    if (cc == 192) return dw3x3_mul_nhwc_bwd_impl<192>(dout, gn, a, weight, bias, dw_gain);
     return cc == 64 ? dw3x3_mul_nhwc_bwd_impl<64>(dout, gn, a, weight, bias, dw_gain) : dw3x3_mul_nhwc_bwd_impl<128>(dout, gn, a, weight, bias, dw_gain);
 }
 
@@ -1511,7 +1523,8 @@ torch::Tensor qkvg_wn_fwd(
     double wn_scale,
     int64_t out_dtype_code) {
     const int64_t cc = w_raw.size(1);
-    TORCH_CHECK(cc == 64 || cc == 128, "qkvg_wn_fwd: channel width must be 64 or 128");
+    TORCH_CHECK(cc == 64 || cc == 128 || cc == 192, "qkvg_wn_fwd: channel width must be 64, 128 or 192");
+    if (cc == 192) return qkvg_wn_fwd_impl<192>(w_raw, wn_gain, wn_scale, out_dtype_code);
     return cc == 64 ? qkvg_wn_fwd_impl<64>(w_raw, wn_gain, wn_scale, out_dtype_code) : qkvg_wn_fwd_impl<128>(w_raw, wn_gain, wn_scale, out_dtype_code);
 }
 
@@ -1554,7 +1567,8 @@ std::tuple<torch::Tensor, torch::Tensor> qkvg_wn_bwd(
     const torch::Tensor& wn_gain,
     double wn_scale) {
     const int64_t cc = w_raw.size(1);
-    TORCH_CHECK(cc == 64 || cc == 128, "qkvg_wn_bwd: channel width must be 64 or 128");
+    TORCH_CHECK(cc == 64 || cc == 128 || cc == 192, "qkvg_wn_bwd: channel width must be 64, 128 or 192");
+    if (cc == 192) return qkvg_wn_bwd_impl<192>(dw_eff, w_raw, wn_gain, wn_scale);
     return cc == 64 ? qkvg_wn_bwd_impl<64>(dw_eff, w_raw, wn_gain, wn_scale) : qkvg_wn_bwd_impl<128>(dw_eff, w_raw, wn_gain, wn_scale);
 }
 
