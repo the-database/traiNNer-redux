@@ -464,6 +464,126 @@ def _(dy: Tensor, x: Tensor, out_fp32: bool = False) -> tuple[Tensor, Tensor]:
 
 
 # ---------------------------------------------------------------------------
+# 5a. K / V centring around attention, and the positive gain bound
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::center_kv_fwd", mutates_args=())
+def center_kv(k: Tensor, v: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """k and v [N, heads, L, 32] minus their mean over L, and v's mean (fp32)."""
+    return _require_ext().center_kv_fwd(k, v)
+
+
+@center_kv.register_fake
+def _(k: Tensor, v: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    return (
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+        torch.empty((*v.shape[:2], 1, 32), device=v.device, dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("flashrelay_train::center_kv_bwd", mutates_args=())
+def _center_kv_bwd(dk: Tensor, dv: Tensor, dv_mean: Tensor) -> tuple[Tensor, Tensor]:
+    return _require_ext().center_kv_bwd(dk, dv, dv_mean)
+
+
+@_center_kv_bwd.register_fake
+def _(dk: Tensor, dv: Tensor, dv_mean: Tensor) -> tuple[Tensor, Tensor]:
+    del dv_mean
+    return (
+        torch.empty_like(dk, memory_format=torch.contiguous_format),
+        torch.empty_like(dv, memory_format=torch.contiguous_format),
+    )
+
+
+def _center_kv_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    del output
+    k = inputs[0]
+    ctx.shape, ctx.dev, ctx.dt = tuple(k.shape), k.device, k.dtype
+
+
+def _center_kv_backward(
+    ctx: Any, dk: Tensor | None, dv: Tensor | None, dv_mean: Tensor | None
+) -> tuple[Tensor, Tensor]:
+    if dk is None:
+        dk = torch.zeros(ctx.shape, device=ctx.dev, dtype=ctx.dt)
+    if dv is None:
+        dv = torch.zeros(ctx.shape, device=ctx.dev, dtype=ctx.dt)
+    if dv_mean is None:
+        dv_mean = torch.zeros((*ctx.shape[:2], 1, 32), device=ctx.dev, dtype=torch.float32)
+    return _center_kv_bwd(dk, dv, dv_mean)
+
+
+center_kv.register_autograd(_center_kv_backward, setup_context=_center_kv_setup)
+
+
+@torch.library.custom_op("flashrelay_train::add_token_mean_fwd", mutates_args=())
+def add_token_mean(x: Tensor, mean: Tensor) -> Tensor:
+    """x [N, heads, L, 32] + mean [N, heads, 1, 32] (fp32), rounded to x's dtype."""
+    return _require_ext().add_token_mean_fwd(x, mean)
+
+
+@add_token_mean.register_fake
+def _(x: Tensor, mean: Tensor) -> Tensor:
+    del mean
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
+
+
+@torch.library.custom_op("flashrelay_train::add_token_mean_bwd", mutates_args=())
+def _add_token_mean_bwd(dy: Tensor) -> Tensor:
+    return _require_ext().add_token_mean_bwd(dy)
+
+
+@_add_token_mean_bwd.register_fake
+def _(dy: Tensor) -> Tensor:
+    return torch.empty((*dy.shape[:2], 1, 32), device=dy.device, dtype=torch.float32)
+
+
+def _add_token_mean_backward(ctx: Any, dy: Tensor | None) -> tuple[Tensor | None, Tensor | None]:
+    del ctx
+    return (None, None) if dy is None else (dy, _add_token_mean_bwd(dy))
+
+
+add_token_mean.register_autograd(_add_token_mean_backward)
+
+
+@torch.library.custom_op("flashrelay_train::pos_bound_gain_fwd", mutates_args=())
+def pos_bound_gain(g: Tensor, lo: float, span: float, inv_slope: float, bias: float) -> Tensor:
+    """lo + span * sigmoid((g - 1) * inv_slope + bias) (fp32)."""
+    return _require_ext().pos_bound_gain_fwd(g, lo, span, inv_slope, bias)
+
+
+@pos_bound_gain.register_fake
+def _(g: Tensor, lo: float, span: float, inv_slope: float, bias: float) -> Tensor:
+    del lo, span, inv_slope, bias
+    return torch.empty_like(g, memory_format=torch.contiguous_format)
+
+
+@torch.library.custom_op("flashrelay_train::pos_bound_gain_bwd", mutates_args=())
+def _pos_bound_gain_bwd(dy: Tensor, g: Tensor, span: float, inv_slope: float, bias: float) -> Tensor:
+    return _require_ext().pos_bound_gain_bwd(dy, g, span, inv_slope, bias)
+
+
+@_pos_bound_gain_bwd.register_fake
+def _(dy: Tensor, g: Tensor, span: float, inv_slope: float, bias: float) -> Tensor:
+    del dy, span, inv_slope, bias
+    return torch.empty_like(g, memory_format=torch.contiguous_format)
+
+
+def _pos_bound_gain_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    del output
+    g, _lo, *ctx.consts = inputs
+    ctx.save_for_backward(g)
+
+
+def _pos_bound_gain_backward(ctx: Any, dy: Tensor | None) -> tuple[Any, ...]:
+    dg = None if dy is None else _pos_bound_gain_bwd(dy, ctx.saved_tensors[0], *ctx.consts)
+    return dg, None, None, None, None
+
+
+pos_bound_gain.register_autograd(_pos_bound_gain_backward, setup_context=_pos_bound_gain_setup)
+
+
+# ---------------------------------------------------------------------------
 # 5b. Custom FlashAttention-Style Tensor Core W8 (64x64, D=32) SDPA
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("flashrelay_train::w8_flash_fwd", mutates_args=())

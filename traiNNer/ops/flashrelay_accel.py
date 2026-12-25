@@ -148,6 +148,21 @@ def _sm_major(dev: torch.device) -> int:
     return val
 
 
+def _fused_tokens(x: Tensor) -> bool:
+    """Whether the token-mean kernels take x [N, heads, L, D]."""
+    return (
+        x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and x.shape[-1] == 32 and x.shape[-2] % 64 == 0
+    )
+
+
+def _add_v_mean(out: Tensor, v_mean: Tensor | None) -> Tensor:
+    if v_mean is None:
+        return out
+    if _fused_tokens(out) and v_mean.dtype == torch.float32:
+        return fops.add_token_mean(out, v_mean)
+    return (out + v_mean).to(out.dtype)
+
+
 def _packed_sdpa(q: Tensor, k: Tensor, v: Tensor, blk: Any) -> Tensor:
     """Flatten multi-head SDPA [N, H, L, D] -> [N*H, 1, L, D] and pick optimal backend.
 
@@ -164,11 +179,14 @@ def _packed_sdpa(q: Tensor, k: Tensor, v: Tensor, blk: Any) -> Tensor:
     if centre:
         # Center K and V per head in higher precision to eliminate shared-offset cancellation
         # roundoff in attention backward across all backends (FA2, cuDNN, CUTLASS, W8 CUDA).
-        calc_dtype = torch.float64 if k.dtype == torch.float64 else torch.float32
-        k_mean = k.mean(dim=-2, keepdim=True, dtype=calc_dtype)
-        v_mean = v.mean(dim=-2, keepdim=True, dtype=calc_dtype)
-        k = (k - k_mean).to(k.dtype)
-        v = (v - v_mean).to(v.dtype)
+        if _fused_tokens(k):
+            k, v, v_mean = fops.center_kv(k, v)
+        else:
+            calc_dtype = torch.float64 if k.dtype == torch.float64 else torch.float32
+            k_mean = k.mean(dim=-2, keepdim=True, dtype=calc_dtype)
+            v_mean = v.mean(dim=-2, keepdim=True, dtype=calc_dtype)
+            k = (k - k_mean).to(k.dtype)
+            v = (v - v_mean).to(v.dtype)
 
     if q.is_cuda and lq == 64 and lk == 64 and d == 32 and q.dtype in (torch.bfloat16, torch.float16):
         major = _sm_major(q.device)
@@ -177,7 +195,7 @@ def _packed_sdpa(q: Tensor, k: Tensor, v: Tensor, blk: Any) -> Tensor:
             out = fops.w8_flash_attn(
                 q.reshape(n * h, 64, 32), k.reshape(n * h, 64, 32), v.reshape(n * h, 64, 32), scale
             ).reshape(n, h, 64, 32)
-            return (out + v_mean).to(out.dtype) if v_mean is not None else out
+            return _add_v_mean(out, v_mean)
         if major < 8:
             # Turing (SM75): CUTLASS EFFICIENT_ATTENTION avoids FA2 unavailability / slow fallback
             if h == 1 or (n * h) > 65535:
@@ -189,7 +207,7 @@ def _packed_sdpa(q: Tensor, k: Tensor, v: Tensor, blk: Any) -> Tensor:
                 v2 = v.reshape(n * h, 1, lk, d)
                 with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
                     out = F.scaled_dot_product_attention(q2, k2, v2, scale=scale).reshape(n, h, lq, d)
-            return (out + v_mean).to(out.dtype) if v_mean is not None else out
+            return _add_v_mean(out, v_mean)
 
     if h == 1 or (n * h) > 65535:
         out = F.scaled_dot_product_attention(q, k, v, scale=scale)
@@ -198,7 +216,7 @@ def _packed_sdpa(q: Tensor, k: Tensor, v: Tensor, blk: Any) -> Tensor:
         k2 = k.reshape(n * h, 1, lk, d)
         v2 = v.reshape(n * h, 1, lk, d)
         out = F.scaled_dot_product_attention(q2, k2, v2, scale=scale).reshape(n, h, lq, d)
-    return (out + v_mean).to(out.dtype) if v_mean is not None else out
+    return _add_v_mean(out, v_mean)
 
 
 def _fast_conv2d_nhwc(conv: nn.Conv2d, x_nhwc: Tensor) -> Tensor:
@@ -332,8 +350,15 @@ def _fast_fourier_local_and_axis(
         return pq_loc, pk_loc, phy.cos(), phy.sin(), phx.cos(), phx.sin()
 
 
+def _pos_bound_gain(g: Tensor) -> Tensor:
+    """The arches' `_pos_bound_gain` in (0.1, 2.5), as one kernel."""
+    return fops.pos_bound_gain(g.float(), 0.1, 2.4, 1.0 / 0.5625, math.log(0.6))
+
+
 def _ln_weight_and_gain(mod: nn.LayerNorm) -> tuple[Tensor, float]:
     if hasattr(mod, "effective_weight"):
+        if mod.weight is not None and mod.weight.is_cuda and getattr(mod, "pos_bound", True):
+            return _pos_bound_gain(mod.weight), 1.0
         w = mod.effective_weight()
         assert w is not None
         return w, 1.0
@@ -393,7 +418,10 @@ def _fast_project_qkvg(blk: Any, y: Tensor, helpers: Any, packed_norm: bool = Fa
     if blk.wn_gain is None:
         qkvg = _fast_linear(y, blk.qkvg.weight, blk.qkvg.bias)
     elif getattr(blk, "bounded_wn", False):
-        g_eff = blk.effective_wn_gain()
+        if blk.wn_gain.is_cuda and getattr(blk, "pos_bound", True) and getattr(blk, "_bridge_wn_hi", None) is None:
+            g_eff = _pos_bound_gain(blk.wn_gain)
+        else:
+            g_eff = blk.effective_wn_gain()
         assert g_eff is not None
         code = 0 if y.dtype == torch.bfloat16 else 1
         w_eff = fops.qkvg_wn(blk.qkvg.weight, g_eff, 1.0, code)

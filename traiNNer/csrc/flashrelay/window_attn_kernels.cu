@@ -296,4 +296,211 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> win64_attn_bwd(const tor
     return {dq, dk, dv};
 }
 
+namespace {
+
+// Sum of [L, 32] over its rows (L a multiple of 64), by all 256 threads: thread tid holds channels (tid & 3) * 8 .. + 7.
+template <typename T>
+__device__ __forceinline__ void token_sum(float (&out)[8], const T* __restrict__ x, int L, int tid, float (&sm)[8][32]) {
+    const int c = (tid & 3) * 8, w = tid >> 5, lane = tid & 31;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int r = tid >> 2; r < L; r += 64) {
+        const Vec8<T> v = *reinterpret_cast<const Vec8<T>*>(x + static_cast<int64_t>(r) * 32 + c);
+#pragma unroll
+        for (int k = 0; k < 8; k++) acc[k] += to_f32(v.v[k]);
+    }
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+#pragma unroll
+        for (int d = 4; d < 32; d *= 2) acc[k] += __shfl_xor_sync(0xffffffffu, acc[k], d);
+        if (lane < 4) sm[w][c + k] = acc[k];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        out[k] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) out[k] += sm[i][c + k];
+    }
+}
+
+// Block 2n: ko = k - mean(k) over head n's tokens. Block 2n + 1: the same for v, which also writes its mean to
+// v_mean (forward) or adds dv_mean / L (backward).
+template <typename T>
+__global__ void center_kv_kernel(const T* __restrict__ k, const T* __restrict__ v, T* __restrict__ ko,
+                                 T* __restrict__ vo, float* __restrict__ v_mean, const float* __restrict__ dv_mean,
+                                 int L) {
+    __shared__ float sm[8][32];
+    const int tid = threadIdx.x, c = (tid & 3) * 8;
+    const int64_t n = blockIdx.x >> 1;
+    const bool is_v = blockIdx.x & 1;
+    const T* x = (is_v ? v : k) + n * L * 32;
+    T* o = (is_v ? vo : ko) + n * L * 32;
+    float mean[8];
+    token_sum(mean, x, L, tid, sm);
+    const float inv = 1.f / L;
+#pragma unroll
+    for (int i = 0; i < 8; i++) mean[i] *= inv;
+    if (is_v && v_mean != nullptr && tid < 4) {
+#pragma unroll
+        for (int i = 0; i < 8; i++) v_mean[n * 32 + c + i] = mean[i];
+    }
+    if (is_v && dv_mean != nullptr) {
+#pragma unroll
+        for (int i = 0; i < 8; i++) mean[i] -= dv_mean[n * 32 + c + i] * inv;
+    }
+    for (int r = tid >> 2; r < L; r += 64) {
+        Vec8<T> a = *reinterpret_cast<const Vec8<T>*>(x + static_cast<int64_t>(r) * 32 + c);
+#pragma unroll
+        for (int i = 0; i < 8; i++) a.v[i] = from_f32<T>(to_f32(a.v[i]) - mean[i]);
+        *reinterpret_cast<Vec8<T>*>(o + static_cast<int64_t>(r) * 32 + c) = a;
+    }
+}
+
+template <typename T>
+__global__ void add_token_mean_fwd_kernel(const T* __restrict__ x, const float* __restrict__ mean, T* __restrict__ o,
+                                          int64_t n8, int L) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    const float* m = mean + (i >> 2) / L * 32 + (i & 3) * 8;
+    Vec8<T> a = *reinterpret_cast<const Vec8<T>*>(x + i * 8);
+#pragma unroll
+    for (int k = 0; k < 8; k++) a.v[k] = from_f32<T>(to_f32(a.v[k]) + m[k]);
+    *reinterpret_cast<Vec8<T>*>(o + i * 8) = a;
+}
+
+template <typename T>
+__global__ void token_sum_kernel(const T* __restrict__ x, float* __restrict__ o, int L) {
+    __shared__ float sm[8][32];
+    const int tid = threadIdx.x;
+    const int64_t n = blockIdx.x;
+    float acc[8];
+    token_sum(acc, x + n * L * 32, L, tid, sm);
+    if (tid < 4) {
+#pragma unroll
+        for (int k = 0; k < 8; k++) o[n * 32 + tid * 8 + k] = acc[k];
+    }
+}
+
+// lo + span * sigmoid((g - 1) * inv_slope + bias), or its gradient dy * d/dg
+template <bool BWD>
+__global__ void pos_bound_gain_kernel(const float* __restrict__ g, const float* __restrict__ dy, float* __restrict__ o,
+                                      int64_t n, float lo, float span, float inv_slope, float bias) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float s = 1.f / (1.f + expf(-((g[i] - 1.f) * inv_slope + bias)));
+    o[i] = BWD ? dy[i] * (span * inv_slope) * s * (1.f - s) : lo + span * s;
+}
+
+// f(kernel element type, ATen element type)
+template <typename F>
+void with_half_type(const torch::Tensor& x, F&& f) {
+    if (x.scalar_type() == torch::kBFloat16) {
+        f(__nv_bfloat16{}, at::BFloat16{});
+    } else {
+        TORCH_CHECK(x.scalar_type() == torch::kHalf, "expected bf16 or fp16");
+        f(__half{}, at::Half{});
+    }
+}
+
+int checked_tokens(const torch::Tensor& x) {
+    TORCH_CHECK(x.dim() == 4 && x.size(3) == 32 && x.size(2) % 64 == 0, "expected [N, heads, 64 * m, 32]");
+    return static_cast<int>(x.size(2));
+}
+
+std::tuple<torch::Tensor, torch::Tensor> center_kv(const torch::Tensor& k_in, const torch::Tensor& v_in, float* v_mean,
+                                                   const float* dv_mean) {
+    auto k = k_in.contiguous(), v = v_in.contiguous();
+    const int L = checked_tokens(k);
+    TORCH_CHECK(k.sizes() == v.sizes() && k.scalar_type() == v.scalar_type(), "k and v must match");
+    auto ko = torch::empty_like(k), vo = torch::empty_like(v);
+    const int64_t heads = k.size(0) * k.size(1);
+    if (heads == 0) return {ko, vo};
+    auto stream = at::cuda::getCurrentCUDAStream();
+    with_half_type(k, [&](auto t, auto pt) {
+        using T = decltype(t);
+        using P = decltype(pt);
+        center_kv_kernel<T><<<2 * heads, 256, 0, stream>>>(
+            reinterpret_cast<const T*>(k.data_ptr<P>()), reinterpret_cast<const T*>(v.data_ptr<P>()),
+            reinterpret_cast<T*>(ko.data_ptr<P>()), reinterpret_cast<T*>(vo.data_ptr<P>()), v_mean, dv_mean, L);
+    });
+    return {ko, vo};
+}
+
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> center_kv_fwd(const torch::Tensor& k, const torch::Tensor& v) {
+    const c10::cuda::CUDAGuard device_guard(k.device());
+    auto v_mean = torch::empty({v.size(0), v.size(1), 1, 32}, v.options().dtype(torch::kFloat32));
+    auto [ko, vo] = center_kv(k, v, v_mean.data_ptr<float>(), nullptr);
+    return {ko, vo, v_mean};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> center_kv_bwd(const torch::Tensor& dk, const torch::Tensor& dv,
+                                                       const torch::Tensor& dv_mean) {
+    const c10::cuda::CUDAGuard device_guard(dk.device());
+    auto m = dv_mean.contiguous();
+    TORCH_CHECK(m.scalar_type() == torch::kFloat32 && m.numel() == dv.size(0) * dv.size(1) * 32, "bad dv_mean");
+    return center_kv(dk, dv, nullptr, m.data_ptr<float>());
+}
+
+torch::Tensor add_token_mean_fwd(const torch::Tensor& x_in, const torch::Tensor& mean_in) {
+    const c10::cuda::CUDAGuard device_guard(x_in.device());
+    auto x = x_in.contiguous(), mean = mean_in.contiguous();
+    const int L = checked_tokens(x);
+    TORCH_CHECK(mean.scalar_type() == torch::kFloat32 && mean.numel() == x.size(0) * x.size(1) * 32, "bad mean");
+    auto o = torch::empty_like(x);
+    const int64_t n8 = x.numel() / 8;
+    if (n8 == 0) return o;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    with_half_type(x, [&](auto t, auto pt) {
+        using T = decltype(t);
+        using P = decltype(pt);
+        add_token_mean_fwd_kernel<T><<<(n8 + 255) / 256, 256, 0, stream>>>(
+            reinterpret_cast<const T*>(x.data_ptr<P>()), mean.data_ptr<float>(), reinterpret_cast<T*>(o.data_ptr<P>()),
+            n8, L);
+    });
+    return o;
+}
+
+torch::Tensor add_token_mean_bwd(const torch::Tensor& dy_in) {
+    const c10::cuda::CUDAGuard device_guard(dy_in.device());
+    auto dy = dy_in.contiguous();
+    const int L = checked_tokens(dy);
+    auto o = torch::empty({dy.size(0), dy.size(1), 1, 32}, dy.options().dtype(torch::kFloat32));
+    const int64_t heads = dy.size(0) * dy.size(1);
+    if (heads == 0) return o;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    with_half_type(dy, [&](auto t, auto pt) {
+        using T = decltype(t);
+        using P = decltype(pt);
+        token_sum_kernel<T><<<heads, 256, 0, stream>>>(reinterpret_cast<const T*>(dy.data_ptr<P>()),
+                                                       o.data_ptr<float>(), L);
+    });
+    return o;
+}
+
+torch::Tensor pos_bound_gain_fwd(const torch::Tensor& g_in, double lo, double span, double inv_slope, double bias) {
+    const c10::cuda::CUDAGuard device_guard(g_in.device());
+    auto g = g_in.contiguous();
+    TORCH_CHECK(g.scalar_type() == torch::kFloat32, "pos_bound_gain takes fp32");
+    auto o = torch::empty_like(g);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    pos_bound_gain_kernel<false><<<(g.numel() + 255) / 256, 256, 0, stream>>>(
+        g.data_ptr<float>(), nullptr, o.data_ptr<float>(), g.numel(), lo, span, inv_slope, bias);
+    return o;
+}
+
+torch::Tensor pos_bound_gain_bwd(const torch::Tensor& dy_in, const torch::Tensor& g_in, double span, double inv_slope,
+                                 double bias) {
+    const c10::cuda::CUDAGuard device_guard(g_in.device());
+    auto g = g_in.contiguous(), dy = dy_in.contiguous();
+    TORCH_CHECK(g.scalar_type() == torch::kFloat32 && dy.scalar_type() == torch::kFloat32 && g.numel() == dy.numel(),
+                "pos_bound_gain takes fp32");
+    auto o = torch::empty_like(g);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    pos_bound_gain_kernel<true><<<(g.numel() + 255) / 256, 256, 0, stream>>>(
+        g.data_ptr<float>(), dy.data_ptr<float>(), o.data_ptr<float>(), g.numel(), 0.f, span, inv_slope, bias);
+    return o;
+}
+
 }  // namespace fr_train

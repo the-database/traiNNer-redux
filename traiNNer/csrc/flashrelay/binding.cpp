@@ -43,6 +43,14 @@ torch::Tensor signed_permute128_bwd(
     const torch::Tensor& dy, const torch::Tensor& inv_perm_idx, const torch::Tensor& perm_sgn);
 torch::Tensor iet_qk_to_masses(
     const torch::Tensor& q_iet, const torch::Tensor& k_iet, double scale);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> center_kv_fwd(const torch::Tensor& k, const torch::Tensor& v);
+std::tuple<torch::Tensor, torch::Tensor> center_kv_bwd(
+    const torch::Tensor& dk, const torch::Tensor& dv, const torch::Tensor& dv_mean);
+torch::Tensor add_token_mean_fwd(const torch::Tensor& x, const torch::Tensor& mean);
+torch::Tensor add_token_mean_bwd(const torch::Tensor& dy);
+torch::Tensor pos_bound_gain_fwd(const torch::Tensor& g, double lo, double span, double inv_slope, double bias);
+torch::Tensor pos_bound_gain_bwd(
+    const torch::Tensor& dy, const torch::Tensor& g, double span, double inv_slope, double bias);
 std::tuple<torch::Tensor, torch::Tensor> w8_flash_fwd(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, double scale);
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> w8_flash_bwd(
@@ -167,6 +175,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("signed_permute128_fwd", &fr_train::signed_permute128_fwd);
     m.def("signed_permute128_bwd", &fr_train::signed_permute128_bwd);
     m.def("iet_qk_to_masses", &fr_train::iet_qk_to_masses);
+    m.def("center_kv_fwd", &fr_train::center_kv_fwd);
+    m.def("center_kv_bwd", &fr_train::center_kv_bwd);
+    m.def("add_token_mean_fwd", &fr_train::add_token_mean_fwd);
+    m.def("add_token_mean_bwd", &fr_train::add_token_mean_bwd);
+    m.def("pos_bound_gain_fwd", &fr_train::pos_bound_gain_fwd);
+    m.def("pos_bound_gain_bwd", &fr_train::pos_bound_gain_bwd);
     m.def("w8_flash_fwd", &fr_train::w8_flash_fwd);
     m.def("w8_flash_bwd", &fr_train::w8_flash_bwd);
     m.def("bifocal_pack_std_fwd", &fr_train::bifocal_pack_std_fwd);
