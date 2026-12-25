@@ -216,6 +216,7 @@ def _tile_gather(x: Tensor, ids: Tensor) -> Tensor:
 # ---------------------------------------------------------------------------
 
 _SCHEMA_ID = 312
+_PHASE_LOCK_SCHEMA_ID = 1312  # ours: 312 with phase-locked unpacking layers
 _RGB_MEAN = (0.4488, 0.4371, 0.4040)
 _AMP_BOUND = 2.0
 _SQRT_2 = math.sqrt(2.0)
@@ -1592,6 +1593,58 @@ class SpectralConv2d(nn.Conv2d):
         )
 
 
+class PhaseLockedConv2d(nn.Conv2d):
+    """3x3 convolution whose response to flat features is the same in the four phases of each 2x2 cell.
+
+    Without this, a layer that writes a 2x2 cell can learn a fixed offset per phase, and GAN training
+    turns it into a grid. `zero_sum` drops the flat response altogether (for Haar detail bands).
+    """
+
+    spectral_rho: float | None = None
+    zero_sum: bool = False
+    nhwc: bool = False
+
+    @classmethod
+    def replacing(cls, mod: nn.Conv2d | nn.Linear, *, zero_sum: bool = False) -> PhaseLockedConv2d:
+        """The locked version of an unpacking layer; a Linear becomes the centre tap of an NHWC 3x3 convolution."""
+        w = mod.weight.detach()
+        new = cls(w.shape[1], w.shape[0], 3, padding=1, bias=mod.bias is not None, padding_mode="replicate")
+        new.zero_sum = zero_sum
+        new.nhwc = isinstance(mod, nn.Linear)
+        new.spectral_rho = getattr(mod, "spectral_rho", None)
+        with torch.no_grad():
+            new.weight.copy_(F.pad(w[:, :, None, None], (1,) * 4) if new.nhwc else w)
+            if mod.bias is not None and new.bias is not None:
+                new.bias.copy_(mod.bias)
+        return new
+
+    def effective(self) -> tuple[Tensor, Tensor | None]:
+        with torch.autocast(self.weight.device.type, enabled=False):
+            w, b = self.weight.float(), self.bias
+            flat = w.mean((-2, -1), keepdim=True)
+            w = w - flat
+            if not self.zero_sum:
+                w = w + flat.unflatten(0, (-1, 4)).mean(1).repeat_interleave(4, 0)
+            if b is not None:
+                b = b.float().unflatten(0, (-1, 4)).mean(1).repeat_interleave(4, 0)
+            if self.spectral_rho is not None:
+                w = _spectral_bound_weight(w, self.spectral_rho)
+            return w, b
+
+    @torch.no_grad()
+    def fold(self) -> None:
+        w, b = self.effective()
+        self.weight.copy_(w)
+        if self.bias is not None and b is not None:
+            self.bias.copy_(b)
+        self.spectral_rho = None
+
+    def forward(self, input: Tensor) -> Tensor:
+        if self.nhwc:
+            return self._conv_forward(input.permute(0, 3, 1, 2), *self.effective()).permute(0, 2, 3, 1)
+        return self._conv_forward(input, *self.effective())
+
+
 class SpectralLinear(nn.Linear):
     """Training-only Schatten-8 spectral-bounded Linear (folded losslessly into nn.Linear on export)."""
 
@@ -1699,6 +1752,8 @@ def _fold_conditioning_wrappers(model: nn.Module) -> None:
                 mod.weight.data.mul_(g)
             mod.__class__ = nn.Conv2d
             mod.__dict__.pop("dw_gain", None)
+        elif isinstance(mod, PhaseLockedConv2d):
+            mod.fold()
         elif isinstance(mod, SpectralConv2d):
             with torch.no_grad():
                 mod.weight.data.copy_(mod.effective_weight())
@@ -1782,14 +1837,15 @@ class FlashRelay(nn.Module):
     scale = 2
     unit = 4
 
-    def __init__(self, scale: int = 2, use_check: bool = False) -> None:
+    def __init__(self, scale: int = 2, use_check: bool = False, phase_lock: bool = False) -> None:
         super().__init__()
         if scale != 2:
             raise ValueError(f"FlashRelay currently supports scale=2, got {scale}.")
         self.scale = 2
         self.dim = 128
         self.unit = 4
-        self.schema = _SCHEMA_ID
+        self.phase_lock = bool(phase_lock)
+        self.schema = _PHASE_LOCK_SCHEMA_ID if phase_lock else _SCHEMA_ID
         self.use_check = bool(use_check)
         self.g5_roles = dict(_G5_IET_ROLES)
         self.tail_linear_blend = float(_TAIL_LINEAR_BLEND)
@@ -1797,7 +1853,7 @@ class FlashRelay(nn.Module):
         self._flashrelay_schema: Tensor
         self.register_buffer(
             "_flashrelay_schema",
-            torch.tensor([_SCHEMA_ID, 0, 0], dtype=torch.int32),
+            torch.tensor([self.schema, 0, 0], dtype=torch.int32),
             persistent=True,
         )
         self.mean: Tensor
@@ -1914,6 +1970,15 @@ class FlashRelay(nn.Module):
         with torch.no_grad():
             self.ink.read.weight.zero_()
             self.ink.balance.coeff.zero_()
+
+        if phase_lock:
+            lock = PhaseLockedConv2d.replacing
+            self.tail_unpack = lock(self.tail_unpack)
+            self.side_unpack = lock(self.side_unpack)
+            self.priv_proj = lock(self.priv_proj)
+            self.phase_head.side_tap = lock(self.phase_head.side_tap)
+            self.phase_head.out_y = lock(self.phase_head.out_y, zero_sum=True)
+            self.tail_y = lock(self.tail_y)
 
     def _init_core_weights(self) -> None:
         _init_linear_and_ln(self)
@@ -2083,14 +2148,14 @@ class FlashRelay(nn.Module):
     @torch.no_grad()
     def prepare_for_export(self) -> FoldedFlashRelay:
         """Return a deep-copied, frozen CPU FP32 inference model with all gains and heads folded."""
-        if type(self) is not FlashRelay or self.training or self._flashrelay_schema.tolist() != [_SCHEMA_ID, 0, 0]:
-            raise ValueError(f"Expected an unfused eval FlashRelay [{_SCHEMA_ID}, 0, 0] model.")
+        if type(self) is not FlashRelay or self.training or self._flashrelay_schema.tolist() != [self.schema, 0, 0]:
+            raise ValueError(f"Expected an unfused eval FlashRelay [{self.schema}, 0, 0] model.")
         if any(p.dtype != torch.float32 or p.device.type != "cpu" for p in self.parameters()):
             raise ValueError("prepare_for_export() requires canonical FP32 parameters on CPU.")
         m = copy.deepcopy(self)
         m.fold_for_export()
         m.fold_weight_norms()
-        if m._flashrelay_schema.tolist() != [_SCHEMA_ID, 1, 1]:
+        if m._flashrelay_schema.tolist() != [m.schema, 1, 1]:
             raise RuntimeError(f"Unexpected folded schema marker: {m._flashrelay_schema.tolist()}")
         m.ink = InferenceInk(m.ink)
         ph = m.phase_head
@@ -2345,7 +2410,10 @@ class FoldedFlashRelay(FlashRelay):
         raw = phase.gate_norm(b.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
         gate = F.conv2d(raw, self.gate_w, self.gate_b, padding=1, groups=48)
         detail = F.gelu(a) * torch.sigmoid(gate)
-        return F.conv2d(torch.cat((t, detail), dim=1), self.luma_w, padding=1)
+        source = torch.cat((t, detail), dim=1)
+        if self.phase_lock:
+            return F.conv2d(F.pad(source, (1,) * 4, mode="replicate"), self.luma_w)
+        return F.conv2d(source, self.luma_w, padding=1)
 
 
 # ---------------------------------------------------------------------------
@@ -2353,9 +2421,9 @@ class FoldedFlashRelay(FlashRelay):
 # ---------------------------------------------------------------------------
 
 
-def flashrelay(scale: int = 2, use_check: bool = False) -> FlashRelay:
-    """FlashRelay 2x super-resolution model."""
-    return FlashRelay(scale=scale, use_check=use_check)
+def flashrelay(scale: int = 2, use_check: bool = False, phase_lock: bool = False) -> FlashRelay:
+    """FlashRelay 2x super-resolution model. `phase_lock` keeps flat areas free of a per-phase grid."""
+    return FlashRelay(scale=scale, use_check=use_check, phase_lock=phase_lock)
 
 
 try:

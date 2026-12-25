@@ -842,6 +842,7 @@ img_range: 1.0
 ```yaml
 type: flashrelay
 use_check: false
+phase_lock: false
 ```
 ### FlashRelayFull
 #### flashrelayfull_l
