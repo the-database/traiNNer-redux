@@ -1,5 +1,7 @@
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 from torch.nn.functional import interpolate
 from traiNNer.ops.thin_lines import ThinLines
 
@@ -9,13 +11,19 @@ def _pair(n: int, scale: int = 2, size: int = 48) -> tuple[torch.Tensor, torch.T
     gt = interpolate(
         torch.rand(n, 3, 6, 6) * 0.4 + 0.3, size=(size * scale,) * 2, mode="bilinear"
     )
-    gt = (gt * 255).round() / 255
+    gt = (gt.clamp(0, 1) * 255).round() / 255
     return _down(gt, scale), gt
 
 
 def _down(x: torch.Tensor, scale: int) -> torch.Tensor:
-    x = interpolate(x, scale_factor=1 / scale, mode="bicubic", antialias=True)
-    return (x.clamp(0, 1) * 255).round() / 255
+    out = []
+    for i in x:
+        im = Image.fromarray((i.permute(1, 2, 0) * 255).round().byte().numpy())
+        im = im.resize(
+            (im.width // scale, im.height // scale), Image.Resampling.BICUBIC
+        )
+        out.append(torch.from_numpy(np.array(im)).permute(2, 0, 1).float() / 255)
+    return torch.stack(out)
 
 
 @pytest.mark.parametrize("scale", [2, 4])
@@ -31,8 +39,8 @@ def test_lq_matches_a_downscale_of_the_new_gt(scale: int) -> None:
         assert x.min() >= 0 and x.max() <= 1
         assert torch.allclose((x * 255).round() / 255, x)
     # the crop's edge is left out: there the drawn lines go on outside the crop
-    d = (new_lq - _down(new_gt, scale)).abs()[..., 4:-4, 4:-4] * 255
-    assert d.mean() < 0.5 and d.flatten().quantile(0.999) < 2.1
+    d = (new_lq - _down(new_gt, scale)).abs()[..., 2:-2, 2:-2] * 255
+    assert d.max() < 1.01 and d.mean() < 0.01
 
 
 def test_lines_have_soft_edges() -> None:

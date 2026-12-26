@@ -682,7 +682,7 @@
   Type: int
 ### line_prob
 
-  Chance for each training image to get thin smooth curves in random colours drawn on its GT, with the matching change made to its LQ. Together with `lq_chroma_prob` it teaches a model to restore the colour of thin lines, which photos rarely show. Needs LQ images that are plain bicubic downscales of the GT, so it suits pretraining, not datasets with other degradations. Applied before all `lq_` options. 0 turns it off.
+  Chance for each training image to get thin smooth curves in random colours drawn on its GT, and a new LQ made from that GT with a bicubic downscale. Together with `lq_chroma_prob` it teaches a model to restore the colour of thin lines, which photos rarely show. Needs LQ images that are plain bicubic downscales of the GT, so it suits pretraining, not datasets with other degradations. Applied before all `lq_` options. 0 turns it off.
 
   Type: float
 ### line_flat_prob

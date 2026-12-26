@@ -8,6 +8,20 @@ MAX_RADIUS = 3.5  # GT px at scale 2
 MAX_EDGE = 2.9
 
 
+def _shrink(x: Tensor, scale: int) -> Tensor:
+    """Bicubic downscale as Pillow does it: width first, rounded to 8 bits after each direction."""
+    h, w = x.shape[2:]
+    x = (
+        x * 255
+    ).round()  # whole numbers, so that halves are exact and round up as in Pillow
+    for size in ((h, w // scale), (h // scale, w // scale)):
+        x = F.interpolate(
+            x, size=size, mode="bicubic", antialias=True, align_corners=False
+        )
+        x = (x + 0.5).floor().clamp(0, 255)
+    return x / 255
+
+
 class ThinLines(nn.Module):
     """Draws thin smooth curves in random colours on a random part of a batch (RGB in [0, 1]).
 
@@ -17,9 +31,9 @@ class ThinLines(nn.Module):
     colour behind the lines. The lines are antialiased, 1.5 to 7 GT px wide at scale 2 (scaled along with
     `scale`), taper towards their ends and have edges 1.4 to 2.9 px wide, as clean digital drawings do.
 
-    The LQ gets the bicubic downscale of the change made to the GT. Downscaling is linear, so this equals
-    a downscale of the new GT as long as the LQ is a plain bicubic downscale. Don't use it on LQs with
-    other degradations: the lines would look clean there.
+    The LQ of a picked sample is the bicubic downscale of its new GT, lines and image together, the way
+    Pillow makes it. So the given LQs must be plain bicubic downscales too: other degradations would be
+    lost on the picked samples.
     """
 
     def __init__(self, prob: float, scale: int, flat_prob: float = 0.5) -> None:
@@ -133,14 +147,14 @@ class ThinLines(nn.Module):
                     new, colour(), self.coverage(k, hh, ww, dev) * (g < groups)
                 )
             new = (new * 255).round() / 255
-            change = F.interpolate(
-                new - old,
-                scale_factor=1 / s,
-                mode="bicubic",
-                antialias=True,
-                align_corners=False,
-            )[..., 4:-4, 4:-4]
-            small = ((lq[pick].float() + change).clamp(0, 1) * 255).round() / 255
+            small = _shrink(new, s)[..., 4:-4, 4:-4]
+            # next to the crop's edge the downscale needs pixels the crop doesn't have; the
+            # given LQ has seen them, so there it only gets the change
+            edge = torch.ones_like(small[:1, :1], dtype=torch.bool)
+            edge[..., 2:-2, 2:-2] = False
+            change = small - _shrink(old, s)[..., 4:-4, 4:-4]
+            changed = lq[pick].float() + change
+            small = torch.where(edge, (changed.clamp(0, 1) * 255).round() / 255, small)
         lq, gt = lq.clone(), gt.clone()
         lq[pick] = small.to(lq.dtype)
         gt[pick] = new[..., m:-m, m:-m].to(gt.dtype)
