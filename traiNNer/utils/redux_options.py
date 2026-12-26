@@ -595,6 +595,13 @@ class TrainOptions(StrictStruct):
         ),
     ] = 100
 
+    lq_chroma_prob: Annotated[
+        float,
+        Meta(
+            description="Chance for each LQ training image to get half resolution chroma, as 4:2:0 images have, scaled back up with nearest neighbour or bilinear, with the GT unchanged. Teaches a model to restore chroma. Applied after `lq_halftone_prob` and before `lq_noise_prob`. 0 turns it off."
+        ),
+    ] = 0
+
     lq_noise_prob: Annotated[
         float,
         Meta(

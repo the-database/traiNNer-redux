@@ -680,6 +680,11 @@
   The max number of iterations to save augmentation images for.
 
   Type: int
+### lq_chroma_prob
+
+  Chance for each LQ training image to get half resolution chroma, as 4:2:0 images have, scaled back up with nearest neighbour or bilinear, with the GT unchanged. Teaches a model to restore chroma. Applied after `lq_halftone_prob` and before `lq_noise_prob`. 0 turns it off.
+
+  Type: float
 ### lq_noise_prob
 
   Chance for each LQ training image to get random colour noise (half of the time followed by JPEG compression), with the GT unchanged. Helps a restoration model remove noise its dataset doesn't contain. 0 turns it off.

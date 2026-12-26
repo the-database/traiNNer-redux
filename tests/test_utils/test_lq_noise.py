@@ -1,6 +1,56 @@
 import pytest
 import torch
-from traiNNer.ops.lq_noise import ColorNoise, RandomHalftone
+from traiNNer.ops.lq_noise import ChromaSubsample, ColorNoise, RandomHalftone
+
+
+def test_chroma_subsample_blocks_luma_and_parity() -> None:
+    torch.manual_seed(0)
+    x = (torch.rand(64, 3, 32, 32) * 0.4 + 0.3).to(memory_format=torch.channels_last)
+    y = ChromaSubsample(1.0)(x)
+    assert y.shape == x.shape and y.is_contiguous(memory_format=torch.channels_last)
+    w = torch.tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+    luma = (y * w).sum(1, True)
+    assert (luma - (x * w).sum(1, True)).abs().max() < 1.01 * 0.5 / 255
+    c = (y - luma)[:, ::2]
+    kinds = set()
+    for s in c:
+        found = [
+            (r, k)
+            for r in (0, 1)
+            for k in (0, 1)
+            if (s[:, r:-1:2] - s[:, r + 1 :: 2]).abs().max() < 2.1 / 255
+            and (s[:, :, k:-1:2] - s[:, :, k + 1 :: 2]).abs().max() < 2.1 / 255
+        ]
+        assert len(found) <= 1  # one 2x2 lattice when nearest, none when bilinear
+        kinds.update(found or [None])
+    assert kinds == {None, (0, 0), (0, 1), (1, 0), (1, 1)}
+
+
+def test_chroma_subsample_matches_box_then_resize() -> None:
+    torch.manual_seed(1)
+    x = torch.rand(48, 3, 16, 16) * 0.4 + 0.3
+    y = ChromaSubsample(1.0)(x)
+    w = torch.tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+    c = x - (x * w).sum(1, True)
+    small = torch.nn.functional.avg_pool2d(c, 2)
+    refs = [
+        x - c + torch.nn.functional.interpolate(small, scale_factor=2, mode=m)
+        for m in ("nearest", "bilinear")
+    ]
+    hit = [((r - y).abs().amax((1, 2, 3)) < 0.51 / 255).sum().item() for r in refs]
+    assert min(hit) > 0  # samples whose pairs start at 0, 0
+
+
+def test_chroma_subsample_probability_and_checks() -> None:
+    torch.manual_seed(0)
+    x = torch.rand(400, 3, 8, 8)
+    changed = (ChromaSubsample(0.5)(x) != x).flatten(1).any(1)
+    assert 0.42 < changed.float().mean() < 0.58
+    assert torch.equal(ChromaSubsample(0.0)(x), x)
+    with pytest.raises(ValueError):
+        ChromaSubsample(1.5)
+    with pytest.raises(ValueError):
+        ChromaSubsample(1.0)(torch.rand(1, 1, 8, 8))
 
 
 def _luma_std(d: torch.Tensor) -> torch.Tensor:

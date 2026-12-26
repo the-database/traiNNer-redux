@@ -6,6 +6,70 @@ from traiNNer.ops.photoshop_resize import FILTERS, photoshop_resize
 from traiNNer.utils.diffjpeg import DiffJPEG
 
 
+class ChromaSubsample(nn.Module):
+    """Halves the chroma resolution of a random part of an LQ batch (RGB in [0, 1]), as 4:2:0 images do.
+
+    Per picked sample the chroma of every 2x2 pixels is averaged, then scaled back up with nearest
+    neighbour (half of the time) or bilinear. The 2x2 pixels start at a random row and column parity,
+    as they do in an image cropped or resized after its subsampling. Luma stays as it is and the result
+    is rounded to 8 bits.
+    """
+
+    def __init__(self, prob: float) -> None:
+        super().__init__()
+        if not 0 <= prob <= 1:
+            raise ValueError(f"lq_chroma_prob must be from 0 to 1, got {prob}")
+        self.prob = prob
+        self.luma: Tensor
+        self.register_buffer(
+            "luma", torch.tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1), False
+        )
+
+    @staticmethod
+    def _halve(x: Tensor, dim: int, bilinear: Tensor) -> Tensor:
+        """Averages pairs along `dim` and scales them back up, with a random pair start per sample."""
+        n, size = x.shape[0], x.shape[dim]
+        shape = [n, 1, 1, 1]
+        shape[dim] = size
+        pos = torch.arange(size, device=x.device).expand(n, -1)
+        second = (pos + torch.randint(0, 2, (n, 1), device=x.device)) % 2
+        start = pos - second
+
+        def pair(first: Tensor) -> Tensor:
+            a, b = (
+                x.gather(dim, i.clamp(0, size - 1).view(shape).expand_as(x))
+                for i in (first, first + 1)
+            )
+            return (a + b) / 2
+
+        near = start + 4 * second - 2
+        near = torch.where((near < -1) | (near >= size), start, near)  # past the edge
+        own, near = pair(start), pair(near)
+        return torch.where(bilinear, 0.75 * own + 0.25 * near, own)
+
+    @torch.no_grad()
+    def forward(self, lq: Tensor) -> Tensor:
+        n, c = lq.shape[:2]
+        if c != 3:
+            raise ValueError(f"lq_chroma_prob needs RGB inputs, got {c} channels")
+        x = lq.float()
+        y = (x * self.luma).sum(1, keepdim=True)
+        bilinear = torch.rand(n, 1, 1, 1, device=lq.device) < 0.5
+        # the luma of `x - y` is 0 and stays 0 when averaged, so only chroma changes
+        chroma = self._halve(self._halve(x - y, 2, bilinear), 3, bilinear)
+        out = ((y + chroma).clamp(0, 1) * 255).round() / 255
+        pick = torch.rand(n, 1, 1, 1, device=lq.device) < self.prob
+        return (
+            torch.where(pick, out, x)
+            .to(lq.dtype)
+            .contiguous(
+                memory_format=torch.channels_last
+                if lq.is_contiguous(memory_format=torch.channels_last)
+                else torch.contiguous_format
+            )
+        )
+
+
 class ColorNoise(nn.Module):
     """Adds colour noise to a random part of an LQ batch (RGB in [0, 1]), as unwanted noise to remove.
 

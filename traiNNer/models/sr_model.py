@@ -1149,6 +1149,8 @@ class SRModel(BaseModel):
 
         if self.lq_halftone is not None:
             self.lq = self.lq_halftone(self.lq, self.gt)
+        if self.lq_chroma is not None:
+            self.lq = self.lq_chroma(self.lq)
         if self.lq_noise is not None:
             self.lq = self.lq_noise(self.lq)
 
