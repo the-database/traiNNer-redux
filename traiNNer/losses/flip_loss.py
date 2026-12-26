@@ -137,6 +137,13 @@ class FLIPLoss(nn.Module):
         self.eps = 1e-4
         self.pixels_per_degree = pixels_per_degree
         self.loss_weight = loss_weight
+        self.cmax = _cached_cmax(self.qc, self.eps)
+        # filters are built once here: torch.compile would otherwise trace NumPy code
+        csf, self.by_1 = _spatial_filters_1d(pixels_per_degree)
+        rows, cols = _feature_filters_1d(pixels_per_degree)
+        self.csf = nn.Buffer(csf, persistent=False)
+        self.feature_rows = nn.Buffer(rows, persistent=False)
+        self.feature_cols = nn.Buffer(cols, persistent=False)
 
     @torch.amp.custom_fwd(cast_inputs=torch.float32, device_type="cuda")  # pyright: ignore[reportPrivateImportUsage] # https://github.com/pytorch/pytorch/issues/131765
     def forward(
@@ -164,7 +171,9 @@ class FLIPLoss(nn.Module):
         deltaE = compute_ldrflip(
             test_opponent,
             reference_opponent,
-            self.pixels_per_degree,
+            (self.csf, self.by_1),
+            (self.feature_rows, self.feature_cols),
+            self.cmax,
             self.qc,
             self.qf,
             self.pc,
@@ -175,7 +184,9 @@ class FLIPLoss(nn.Module):
         return torch.mean(deltaE)
 
 
-def compute_ldrflip(test, reference, pixels_per_degree, qc, qf, pc, pt, eps):
+def compute_ldrflip(
+    test, reference, csf, feature_filters, cmax, qc, qf, pc, pt, eps
+):
     """
     Computes the LDR-FLIP error map between two LDR images,
     assuming the images are observed at a certain number of
@@ -183,8 +194,9 @@ def compute_ldrflip(test, reference, pixels_per_degree, qc, qf, pc, pt, eps):
 
     :param reference: reference tensor (with NxCxHxW layout with values in the YCxCz color space)
     :param test: test tensor (with NxCxHxW layout with values in the YCxCz color space)
-    :param pixels_per_degree: float describing the number of pixels per degree of visual angle of the observer,
-                                                      default corresponds to viewing the images on a 0.7 meters wide 4K monitor at 0.7 meters from the display
+    :param csf: 1D factors of the contrast sensitivity filters, see _spatial_filters_1d
+    :param feature_filters: 1D factors of the edge and point detectors, see _feature_filters_1d
+    :param cmax: float containing the exponentiated, maximum HyAB difference between two colors
     :param qc: float describing the q_c exponent in the LDR-FLIP color pipeline (see FLIP paper for details)
     :param qf: float describing the q_f exponent in the LDR-FLIP feature pipeline (see FLIP paper for details)
     :param pc: float describing the p_c exponent in the LDR-FLIP color pipeline (see FLIP paper for details)
@@ -194,16 +206,11 @@ def compute_ldrflip(test, reference, pixels_per_degree, qc, qf, pc, pt, eps):
     """
     # --- Color pipeline ---
     # Spatial filtering
-    device = test.device
-    s_a, radius_a = generate_spatial_filter(pixels_per_degree, "A", device)
-    s_rg, radius_rg = generate_spatial_filter(pixels_per_degree, "RG", device)
-    s_by, radius_by = generate_spatial_filter(pixels_per_degree, "BY", device)
-    radius = max(radius_a, radius_rg, radius_by)
-    filtered_reference = spatial_filter(reference, s_a, s_rg, s_by, radius)
+    filtered_reference = spatial_filter(reference, *csf)
     preprocessed_reference = hunt_adjustment(
         color_space_transform(filtered_reference, "linrgb2lab")
     )
-    filtered_test = spatial_filter(test, s_a, s_rg, s_by, radius)
+    filtered_test = spatial_filter(test, *csf)
 
     # Perceptually Uniform Color Space
     preprocessed_test = hunt_adjustment(
@@ -213,19 +220,16 @@ def compute_ldrflip(test, reference, pixels_per_degree, qc, qf, pc, pt, eps):
     # Color metric
     deltaE_hyab = hyab(preprocessed_reference, preprocessed_test, eps)
     power_deltaE_hyab = torch.pow(deltaE_hyab, qc)
-    cmax = _cached_cmax(qc, eps)
     deltaE_c = redistribute_errors(power_deltaE_hyab, cmax, pc, pt)
 
     # --- Feature pipeline ---
     # Extract and normalize Yy component
     ref_y = (reference[:, 0:1, :, :] + 16) / 116
-    edges_reference = feature_detection(ref_y, pixels_per_degree, "edge")
-    points_reference = feature_detection(ref_y, pixels_per_degree, "point")
+    edges_reference, points_reference = feature_detection(ref_y, *feature_filters)
     test_y = (test[:, 0:1, :, :] + 16) / 116
 
     # Edge and point detection
-    edges_test = feature_detection(test_y, pixels_per_degree, "edge")
-    points_test = feature_detection(test_y, pixels_per_degree, "point")
+    edges_test, points_test = feature_detection(test_y, *feature_filters)
 
     # Feature metric
     deltaE_f = torch.max(
@@ -245,88 +249,53 @@ def compute_ldrflip(test, reference, pixels_per_degree, qc, qf, pc, pt, eps):
     return torch.pow(deltaE_c, 1 - deltaE_f)
 
 
-@lru_cache(maxsize=32)
-def generate_spatial_filter(pixels_per_degree, channel, device=None):
+def _spatial_filters_1d(pixels_per_degree):
     """
-    Generates spatial contrast sensitivity filters with width depending on
-    the number of pixels per degree of visual angle of the observer
+    1D factors of the spatial contrast sensitivity filters, whose width depends on
+    the number of pixels per degree of visual angle of the observer. The achromatic
+    and red-green filters are Gaussians and the blue-yellow filter is the sum of two,
+    so filtering rows and then columns gives the 2D result with far fewer samples.
 
     :param pixels_per_degree: float indicating number of pixels per degree of visual angle
-    :param channel: string describing what filter should be generated
-    :yield: Filter kernel corresponding to the spatial contrast sensitivity function of the given channel and kernel's radius
+    :return: 4 x (2r+1) Gaussians (A, RG, BY 1, BY 2) that each sum to 1, and the
+             share of BY 1 in the blue-yellow filter
     """
-    if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    a1_A = 1
-    b1_A = 0.0047
-    a2_A = 0
-    b2_A = 1e-5  # avoid division by 0
-    a1_rg = 1
-    b1_rg = 0.0053
-    a2_rg = 0
-    b2_rg = 1e-5  # avoid division by 0
-    a1_by = 34.1
-    b1_by = 0.04
-    a2_by = 13.5
-    b2_by = 0.025
-    if channel == "A":  # Achromatic CSF
-        a1 = a1_A
-        b1 = b1_A
-        a2 = a2_A
-        b2 = b2_A
-    elif channel == "RG":  # Red-Green CSF
-        a1 = a1_rg
-        b1 = b1_rg
-        a2 = a2_rg
-        b2 = b2_rg
-    elif channel == "BY":  # Blue-Yellow CSF
-        a1 = a1_by
-        b1 = b1_by
-        a2 = a2_by
-        b2 = b2_by
+    b = np.array([0.0047, 0.0053, 0.04, 0.025])  # A, RG, BY 1, BY 2
+    a_by = np.array([34.1, 13.5])
 
     # Determine evaluation domain
-    max_scale_parameter = max([b1_A, b2_A, b1_rg, b2_rg, b1_by, b2_by])
-    r = np.ceil(3 * np.sqrt(max_scale_parameter / (2 * np.pi**2)) * pixels_per_degree)
-    r = int(r)
-    deltaX = 1.0 / pixels_per_degree
-    x, y = np.meshgrid(range(-r, r + 1), range(-r, r + 1))
-    z = (x * deltaX) ** 2 + (y * deltaX) ** 2
+    r = int(np.ceil(3 * np.sqrt(b.max() / (2 * np.pi**2)) * pixels_per_degree))
+    x = np.arange(-r, r + 1) / pixels_per_degree
 
     # Generate weights
-    g = a1 * np.sqrt(np.pi / b1) * np.exp(-(np.pi**2) * z / b1) + a2 * np.sqrt(
-        np.pi / b2
-    ) * np.exp(-(np.pi**2) * z / b2)
-    g = g / np.sum(g)
-    with torch.inference_mode(False):
-        g = (
-            torch.tensor(g, dtype=torch.float32, device=device)
-            .unsqueeze(0)
-            .unsqueeze(0)
-        )
-
-    return g, r
+    g = np.exp(-(np.pi**2) * x**2 / b[:, None])
+    total = g.sum(axis=1, keepdims=True)
+    by = a_by * np.sqrt(np.pi / b[2:]) * total[2:, 0] ** 2
+    return torch.tensor(g / total, dtype=torch.float32), float(by[0] / by.sum())
 
 
-def spatial_filter(img, s_a, s_rg, s_by, radius):
+def spatial_filter(img, g, by_1):
     """
     Filters an image with channel specific spatial contrast sensitivity functions
     and clips result to the unit cube in linear RGB
 
     :param img: image tensor to filter (with NxCxHxW layout in the YCxCz color space)
-    :param s_a: spatial filter matrix for the achromatic channel
-    :param s_rg: spatial filter matrix for the red-green channel
-    :param s_by: spatial filter matrix for the blue-yellow channel
+    :param g: 1D Gaussians for A, RG, BY 1 and BY 2
+    :param by_1: float containing the share of BY 1 in the blue-yellow filter
     :return: input image (with NxCxHxW layout) transformed to linear RGB after filtering with spatial contrast sensitivity functions
     """
-    # Prepare image for convolution
-    img_pad = nn.functional.pad(img, (radius, radius, radius, radius), mode="replicate")
+    r = g.shape[1] // 2
 
-    # Apply Gaussian filters in a single grouped conv
-    weight = torch.cat((s_a, s_rg, s_by), dim=0)
-    if weight.device != img.device:
-        weight = weight.to(img.device)
-    img_tilde_opponent = nn.functional.conv2d(img_pad, weight, padding=0, groups=3)
+    # Prepare image for convolution
+    img_pad = nn.functional.pad(img, (r, r, r, r), mode="replicate")
+
+    # Rows, then columns; the blue-yellow channel once per Gaussian
+    x = torch.cat((img_pad, img_pad[:, 2:3]), dim=1)
+    x = nn.functional.conv2d(x, g[:, None, None, :], groups=4)
+    x = nn.functional.conv2d(x, g[:, None, :, None], groups=4)
+    img_tilde_opponent = torch.cat(
+        (x[:, 0:2], by_1 * x[:, 2:3] + (1 - by_1) * x[:, 3:4]), dim=1
+    )
 
     # Transform to linear RGB for clamp
     img_tilde_linear_rgb = color_space_transform(img_tilde_opponent, "ycxcz2linrgb")
@@ -383,49 +352,48 @@ def redistribute_errors(power_deltaE_hyab, cmax, pc, pt):
     return deltaE_c
 
 
-@lru_cache(maxsize=32)
-def _cached_feature_kernel(pixels_per_degree, feature_type, device):
+def _feature_filters_1d(pixels_per_degree):
+    """1D factors of the edge and point detectors: rows give the smoothed image and its
+    first and second derivative, columns give edge x, edge y, point x and point y."""
     w = 0.082
     sd = 0.5 * w * pixels_per_degree
     radius = int(np.ceil(3 * sd))
-    [x, y] = np.meshgrid(range(-radius, radius + 1), range(-radius, radius + 1))
-    g = np.exp(-(x**2 + y**2) / (2 * sd * sd))
-    if feature_type == "edge":
-        Gx = np.multiply(-x, g)
-    else:
-        Gx = np.multiply(x**2 / (sd * sd) - 1, g)
-    negative_weights_sum = -np.sum(Gx[Gx < 0])
-    positive_weights_sum = np.sum(Gx[Gx > 0])
-    with torch.inference_mode(False):
-        Gx_t = torch.tensor(Gx, dtype=torch.float32, device=device)
-        Gx_t = torch.where(
-            Gx_t < 0, Gx_t / negative_weights_sum, Gx_t / positive_weights_sum
-        )
-        Gx_t = Gx_t.unsqueeze(0).unsqueeze(0)
-        Gy_t = torch.transpose(Gx_t, 2, 3).contiguous()
-    return Gx_t, Gy_t, radius
+    x = np.arange(-radius, radius + 1)
+    g = np.exp(-(x**2) / (2 * sd * sd))
+    edge = -x * g
+    point = (x**2 / (sd * sd) - 1) * g
+    # the signs depend on x alone, so scaling positive and negative weights to a sum
+    # of 1 each works in 1D as well
+    edge, point = (
+        np.where(k < 0, k / -k[k < 0].sum(), k / k[k > 0].sum()) for k in (edge, point)
+    )
+    g = g / g.sum()
+    zero = np.zeros_like(g)
+    rows = np.stack((g, edge, point))[:, None, None, :]
+    cols = np.stack(
+        ((zero, g, zero), (edge, zero, zero), (zero, zero, g), (point, zero, zero))
+    )[..., None]
+    return (
+        torch.tensor(rows, dtype=torch.float32),
+        torch.tensor(cols, dtype=torch.float32),
+    )
 
 
-def feature_detection(img_y, pixels_per_degree, feature_type):
+def feature_detection(img_y, rows, cols):
     """
     Detects edges and points (features) in the achromatic image
 
     :param imgy: achromatic image tensor (with Nx1xHxW layout, containing normalized Y-values from YCxCz)
-    :param pixels_per_degree: float describing the number of pixels per degree of visual angle of the observer
-    :param feature_type: string indicating the type of feature to detect
-    :return: image tensor (with Nx2xHxW layout, with values in range [0,1]) containing large values where features were detected
+    :param rows, cols: 1D filters from _feature_filters_1d
+    :return: two image tensors (with Nx2xHxW layout, with values in range [0,1]) containing large values where edges and points were detected
     """
-    Gx, Gy, radius = _cached_feature_kernel(
-        pixels_per_degree, feature_type, img_y.device
-    )
+    r = rows.shape[3] // 2
 
     # Detect features
-    padded = nn.functional.pad(
-        img_y, (radius, radius, radius, radius), mode="replicate"
-    )
-    featuresX = nn.functional.conv2d(padded, Gx, padding=0)
-    featuresY = nn.functional.conv2d(padded, Gy, padding=0)
-    return torch.cat((featuresX, featuresY), dim=1)
+    padded = nn.functional.pad(img_y, (r, r, r, r), mode="replicate")
+    features = nn.functional.conv2d(padded, rows)
+    features = nn.functional.conv2d(features, cols)
+    return features[:, 0:2], features[:, 2:4]
 
 
 def color_space_transform(input_color, fromSpace2toSpace):

@@ -35,6 +35,7 @@ from traiNNer.losses.contextual_loss import ContextualLoss
 from traiNNer.losses.convnext_perceptual_loss import ConvNeXtPerceptualLoss
 from traiNNer.losses.dists_loss import DISTSLoss
 from traiNNer.losses.fdl_loss import FDLLoss
+from traiNNer.losses.flip_loss import FLIPLoss
 from traiNNer.losses.gan_loss import input_gradient_penalty
 from traiNNer.losses.line_distiller_loss import LineDistillerLoss
 from traiNNer.losses.oklab_wavelet_loss import OklabWaveletLoss
@@ -71,10 +72,12 @@ D_CHANCE_ITERS = 3000
 # GAN template), with gradients as close to float64 as eager.
 # The ResNet, ConvNeXt and Oklab losses of the VGG-free stack gain as much
 # (ResNet 32 -> 17 ms and 1.15 -> 0.57 GB, ConvNeXt 46 -> 28 ms and 2.75 -> 1.54 GB,
-# Oklab 2.7 -> 1.2 ms and 1.06 -> 0.19 GB at batch 8, 256 px, fp16).
+# Oklab 2.7 -> 1.2 ms and 1.06 -> 0.19 GB at batch 8, 256 px, fp16), and FLIP goes
+# from 3.8 to 2.7 ms and 0.37 to 0.17 GB at batch 8, 384 px.
 COMPILED_BY_DEFAULT = (
     PerceptualLoss,
     HSLuvLoss,
+    FLIPLoss,
     ResNetPerceptualLoss,
     ConvNeXtPerceptualLoss,
     OklabWaveletLoss,
