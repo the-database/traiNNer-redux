@@ -472,7 +472,17 @@ class BaseModel:
                 net_name,
                 self.opt.compile_mode,
             )
-            net = torch.compile(net, mode=self.opt.compile_mode)  # pyright: ignore[reportAssignmentType]
+            # an arch may load its kernels and move its tables to the GPU first, and
+            # may ask for one graph of fixed shape
+            prepare = getattr(net, "prepare_for_compile", None)
+            if callable(prepare):
+                prepare()
+            net = torch.compile(  # pyright: ignore[reportAssignmentType]
+                net,
+                mode=self.opt.compile_mode,
+                fullgraph=getattr(net, "compile_fullgraph", False),
+                dynamic=getattr(net, "compile_dynamic", None),
+            )
 
         if self.opt.dist:
             if not self.sync_grads_in_step:

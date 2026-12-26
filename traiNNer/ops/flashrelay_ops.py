@@ -1129,11 +1129,16 @@ def _qkbng_backward(ctx: Any, dy: Tensor | None) -> tuple[Tensor | None, Tensor 
 qk_bound_norm_gain.register_autograd(_qkbng_backward, setup_context=_qkbng_setup)
 
 
+def _channels_innermost(x: Tensor, cdim: int) -> Tensor:
+    """torch.compile may pick another memory layout than the traced one, so check when the kernel runs."""
+    return x.contiguous(memory_format=torch.contiguous_format if cdim == 3 else torch.channels_last)
+
+
 @torch.library.custom_op("flashrelay_train::rms_cond_fwd", mutates_args=())
 def rms_cond(x: Tensor, cdim: int) -> Tensor:
     """v2 RMS conditioning x * rsqrt(1 + mean_c(x^2)) over channel dim `cdim` (3: NHWC, 1: NCHW in
     channels_last memory), C = 64 or 128, bf16/fp16; same results as the PyTorch `_rms_cond_*`."""
-    return _require_ext().rms_cond_fwd(x, cdim)
+    return _require_ext().rms_cond_fwd(_channels_innermost(x, cdim), cdim)
 
 
 @rms_cond.register_fake
@@ -1143,7 +1148,7 @@ def _(x: Tensor, cdim: int) -> Tensor:
 
 @torch.library.custom_op("flashrelay_train::rms_cond_bwd", mutates_args=())
 def _rms_cond_bwd(dy: Tensor, x: Tensor, cdim: int) -> Tensor:
-    return _require_ext().rms_cond_bwd(dy, x, cdim)
+    return _require_ext().rms_cond_bwd(_channels_innermost(dy, cdim), _channels_innermost(x, cdim), cdim)
 
 
 @_rms_cond_bwd.register_fake
