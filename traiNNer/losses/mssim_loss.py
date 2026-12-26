@@ -338,7 +338,25 @@ def fspecial(
         )
 
 
-_fspecial_cached = cached_constant(fspecial)
+@cached_constant
+def _gaussian_1d(size: int, sigma: float) -> Tensor:
+    # the 2D window of fspecial is the outer product of this with itself
+    x = np.arange(size) - (size - 1) / 2
+    g = np.exp(-(x * x) / (2 * sigma * sigma))
+    return torch.from_numpy(g / g.sum())
+
+
+def _gaussian_means(
+    maps: tuple[Tensor, ...], same: bool, size: int = 11, sigma: float = 1.5
+) -> tuple[Tensor, ...]:
+    """Local Gaussian means of several maps in one go, rows then columns."""
+    g = _gaussian_1d(size, sigma, like=maps[0])
+    n, c, h, w = maps[0].shape
+    t = torch.stack(maps).reshape(-1, 1, h, w)
+    pad = size // 2 if same else 0
+    t = F.conv2d(t, g.view(1, 1, 1, -1), padding=(0, pad))
+    t = F.conv2d(t, g.view(1, 1, -1, 1), padding=(pad, 0))
+    return t.view(len(maps), n, c, *t.shape[-2:]).unbind(0)
 
 
 def ssim(
@@ -352,11 +370,8 @@ def ssim(
     data_range: float = 1.0,
     include_luminance: bool = True,
 ) -> Tensor | tuple[Tensor, Tensor]:
-    if win is None:
-        win = _fspecial_cached(11, 1.5, x.shape[1], like=x)
-
     filter_shape = "valid"
-    if x.shape[-1] < win.shape[-1]:
+    if x.shape[-1] < (11 if win is None else win.shape[-1]):
         filter_shape = "same"
 
     c1 = (0.01 * data_range) ** 2
@@ -369,14 +384,18 @@ def ssim(
         x = F.avg_pool2d(x, kernel_size=f)
         y = F.avg_pool2d(y, kernel_size=f)
 
-    mu1 = filter2(x, win, filter_shape)
-    mu2 = filter2(y, win, filter_shape)
+    maps = (x, y, x * x, y * y, x * y)
+    if win is None:
+        means = _gaussian_means(maps, filter_shape == "same")
+    else:
+        means = tuple(filter2(m, win, filter_shape) for m in maps)
+    mu1, mu2, xx, yy, xy = means
     mu1_sq = mu1.pow(2)
     mu2_sq = mu2.pow(2)
     mu1_mu2 = mu1 * mu2
-    sigma1_sq = filter2(x * x, win, filter_shape) - mu1_sq
-    sigma2_sq = filter2(y * y, win, filter_shape) - mu2_sq
-    sigma12 = filter2(x * y, win, filter_shape) - mu1_mu2
+    sigma1_sq = xx - mu1_sq
+    sigma2_sq = yy - mu2_sq
+    sigma12 = xy - mu1_mu2
 
     cs_map = (2 * sigma12 + c2) / (sigma1_sq + sigma2_sq + c2)
     cs_map = F.relu(

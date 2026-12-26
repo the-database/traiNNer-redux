@@ -73,7 +73,7 @@ D_CHANCE_ITERS = 3000
 # The ResNet, ConvNeXt and Oklab losses of the VGG-free stack gain as much
 # (ResNet 32 -> 17 ms and 1.15 -> 0.57 GB, ConvNeXt 46 -> 28 ms and 2.75 -> 1.54 GB,
 # Oklab 2.7 -> 1.2 ms and 1.06 -> 0.19 GB at batch 8, 256 px, fp16), and FLIP goes
-# from 3.8 to 2.7 ms and 0.37 to 0.17 GB at batch 8, 384 px.
+# from 3.2 to 2.1 ms and 0.37 to 0.19 GB at batch 8, 384 px.
 COMPILED_BY_DEFAULT = (
     PerceptualLoss,
     HSLuvLoss,
