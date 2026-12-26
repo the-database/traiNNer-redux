@@ -52,7 +52,7 @@ class ThinLines(nn.Module):
             return torch.empty(n, *shape, device=dev).uniform_(lo, hi)
 
         px = self.scale / 2
-        size = torch.tensor([h, w], device=dev, dtype=torch.float32)
+        size = torch.tensor([h, w], dtype=torch.float32).to(dev, non_blocking=True)
         ctrl = u(-0.15, 1.15, 1, 4, 2) * size
         angle = u(0, 2 * torch.pi, 1)
         spacing = u(4, 16, 1) * px
@@ -79,21 +79,20 @@ class ThinLines(nn.Module):
         # signed distance to the nearest line: each point writes to the pixels around it
         far = MAX_EDGE * px
         r = int(MAX_RADIUS * px + far / 2 + 1)
-        off = torch.arange(-r, r + 1, device=dev)
+        off = torch.arange(-r, r + 1)
         off = torch.cartesian_prod(off, off)  # q, 2
-        off = off[(off.square().sum(1) <= r * r)]
-        out = torch.full((n, (h + 2 * r) * (w + 2 * r)), far, device=dev)
+        off = off[off.square().sum(1) <= r * r].to(dev, non_blocking=True)
+        row = w + 2 * r
+        out = torch.full((n, (h + 2 * r) * row), far, device=dev)
         base = pts.round()
         inside = ((base >= -r) & (base <= size - 1 + r)).all(-1) & used
-        by, bx = (base + r).long().clamp_min(0).unbind(-1)
-        by, bx = by.clamp(r, h + r - 1), bx.clamp(r, w + r - 1)
-        frac = pts - torch.stack((by - r, bx - r), -1)
-        dist = far + 1.0
-        for oy, ox in off.tolist():
-            d = torch.hypot(oy - frac[..., 0], ox - frac[..., 1]) - radius
-            d = torch.where(inside, d, dist)
-            idx = (by + oy) * (w + 2 * r) + bx + ox
-            out.scatter_reduce_(1, idx.flatten(1), d.flatten(1), "amin")
+        base = torch.minimum(base.clamp_min(0), size - 1)
+        # one point per row, one pixel around it per column
+        d = torch.hypot(*(off + (base - pts)[..., None, :]).unbind(-1))
+        d = torch.where(inside, -radius, far)[..., None] + d
+        first = (base[..., 0] + r) * row + base[..., 1] + r
+        idx = first.long()[..., None] + off[:, 0] * row + off[:, 1]
+        out.scatter_reduce_(1, idx.flatten(1), d.flatten(1), "amin")
         d = out.view(n, 1, h + 2 * r, w + 2 * r)[:, :, r : r + h, r : r + w]
         x = (0.5 - d / (1.5 * edge)).clamp(0, 1)
         return x * x * (3 - 2 * x)  # steepest slope 1 / edge
@@ -123,11 +122,13 @@ class ThinLines(nn.Module):
             raise ValueError(f"line_prob needs RGB images, got {c} channels")
         if (h, w) != (lq.shape[2] * s, lq.shape[3] * s):
             raise ValueError(f"line_prob needs an LQ of 1/{s} of the GT's size")
-        pick = (torch.rand(n, device=gt.device) < self.prob).nonzero()[:, 0]
+        # picked on the CPU: reading a choice made on the GPU would wait for the last step
+        pick = (torch.rand(n) < self.prob).nonzero()[:, 0]
         k = len(pick)
         if k == 0:
             return lq, gt
         dev = gt.device
+        pick = pick.to(dev, non_blocking=True)
         with torch.autocast(dev.type, enabled=False):
             m = (
                 4 * s
