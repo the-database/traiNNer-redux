@@ -595,6 +595,19 @@ class TrainOptions(StrictStruct):
         ),
     ] = 100
 
+    line_prob: Annotated[
+        float,
+        Meta(
+            description="Chance for each training image to get thin smooth curves in random colours drawn on its GT, with the matching change made to its LQ. Together with `lq_chroma_prob` it teaches a model to restore the colour of thin lines, which photos rarely show. Needs LQ images that are plain bicubic downscales of the GT, so it suits pretraining, not datasets with other degradations. Applied before all `lq_` options. 0 turns it off."
+        ),
+    ] = 0
+    line_flat_prob: Annotated[
+        float,
+        Meta(
+            description="Chance for an image picked by `line_prob` to also get a patch of flat colour behind the lines."
+        ),
+    ] = 0.5
+
     lq_chroma_prob: Annotated[
         float,
         Meta(

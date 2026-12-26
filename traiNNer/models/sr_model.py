@@ -1150,6 +1150,8 @@ class SRModel(BaseModel):
         if self.current_iter != current_iter:
             self.set_current_iter(current_iter)
 
+        if self.thin_lines is not None:
+            self.lq, self.gt = self.thin_lines(self.lq, self.gt)
         if self.lq_halftone is not None:
             self.lq = self.lq_halftone(self.lq, self.gt)
         if self.lq_chroma is not None:

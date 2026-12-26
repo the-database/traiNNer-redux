@@ -680,6 +680,16 @@
   The max number of iterations to save augmentation images for.
 
   Type: int
+### line_prob
+
+  Chance for each training image to get thin smooth curves in random colours drawn on its GT, with the matching change made to its LQ. Together with `lq_chroma_prob` it teaches a model to restore the colour of thin lines, which photos rarely show. Needs LQ images that are plain bicubic downscales of the GT, so it suits pretraining, not datasets with other degradations. Applied before all `lq_` options. 0 turns it off.
+
+  Type: float
+### line_flat_prob
+
+  Chance for an image picked by `line_prob` to also get a patch of flat colour behind the lines.
+
+  Type: float
 ### lq_chroma_prob
 
   Chance for each LQ training image to get half resolution chroma, as 4:2:0 images have, scaled back up with nearest neighbour or bilinear, with the GT unchanged. Teaches a model to restore chroma. Applied after `lq_halftone_prob` and before `lq_noise_prob`. 0 turns it off.

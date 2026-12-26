@@ -30,6 +30,7 @@ from torch.utils.tensorboard.writer import SummaryWriter
 from traiNNer.metrics.net_cache import metric_net_cache
 from traiNNer.ops.batchaug import MOA_DEBUG_PATH, BatchAugment
 from traiNNer.ops.lq_noise import ChromaSubsample, ColorNoise, RandomHalftone
+from traiNNer.ops.thin_lines import ThinLines
 from traiNNer.optimizers import build_optimizer
 from traiNNer.schedulers.cosineannealingrestartlr_scheduler import (
     CosineAnnealingRestartLR,
@@ -173,6 +174,7 @@ class BaseModel:
         self.batch_augment = None
         self.lq_noise = None
         self.lq_chroma = None
+        self.thin_lines = None
         self.lq_halftone = None
         self.log_dict: dict[str, float | Tensor] = {}
         self.l_g_gan_ema = torch.tensor(0.0, device=self.device)
@@ -1286,6 +1288,10 @@ class BaseModel:
     def setup_batchaug(self) -> None:
         assert self.opt.train is not None
         logger = get_root_logger()
+        if self.opt.train.line_prob > 0:
+            self.thin_lines = ThinLines(
+                self.opt.train.line_prob, self.opt.scale, self.opt.train.line_flat_prob
+            )
         if self.opt.train.lq_chroma_prob > 0:
             self.lq_chroma = ChromaSubsample(self.opt.train.lq_chroma_prob).to(
                 self.device

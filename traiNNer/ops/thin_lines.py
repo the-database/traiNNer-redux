@@ -1,0 +1,147 @@
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F  # noqa: N812
+
+GROUPS = 3
+CURVES = 10  # most curves in a group
+MAX_RADIUS = 3.5  # GT px at scale 2
+MAX_EDGE = 2.9
+
+
+class ThinLines(nn.Module):
+    """Draws thin smooth curves in random colours on a random part of a batch (RGB in [0, 1]).
+
+    Photos have few thin coloured lines, and some networks then learn poorly to restore the colour of
+    such lines from half resolution chroma. Per picked sample: 1 to 3 groups of 3 to 10 nearly parallel
+    curves, a colour, a width and a spacing per group. Some samples (`flat_prob`) get a patch of flat
+    colour behind the lines. The lines are antialiased, 1.5 to 7 GT px wide at scale 2 (scaled along with
+    `scale`), taper towards their ends and have edges 1.4 to 2.9 px wide, as clean digital drawings do.
+
+    The LQ gets the bicubic downscale of the change made to the GT. Downscaling is linear, so this equals
+    a downscale of the new GT as long as the LQ is a plain bicubic downscale. Don't use it on LQs with
+    other degradations: the lines would look clean there.
+    """
+
+    def __init__(self, prob: float, scale: int, flat_prob: float = 0.5) -> None:
+        super().__init__()
+        for name, p in (("line_prob", prob), ("line_flat_prob", flat_prob)):
+            if not 0 <= p <= 1:
+                raise ValueError(f"{name} must be from 0 to 1, got {p}")
+        self.prob = prob
+        self.scale = scale
+        self.flat_prob = flat_prob
+
+    def coverage(self, n: int, h: int, w: int, dev: torch.device) -> Tensor:
+        """Coverage (n, 1, h, w) of one group of curves per sample."""
+
+        def u(lo: float, hi: float, *shape: int) -> Tensor:
+            return torch.empty(n, *shape, device=dev).uniform_(lo, hi)
+
+        px = self.scale / 2
+        size = torch.tensor([h, w], device=dev, dtype=torch.float32)
+        ctrl = u(-0.15, 1.15, 1, 4, 2) * size
+        angle = u(0, 2 * torch.pi, 1)
+        spacing = u(4, 16, 1) * px
+        step = torch.stack((angle.sin(), angle.cos()), -1) * spacing[..., None]
+        order = torch.arange(CURVES, device=dev).view(1, -1, 1) - CURVES / 2
+        wobble = (
+            torch.randn(n, CURVES, 4, 2, device=dev) * 0.35 * spacing[..., None, None]
+        )
+        ctrl = ctrl + (order * step)[:, :, None] + wobble
+        # points at most about 0.5 px apart: a cubic is no longer than its control polygon
+        count = min(int(2.2 * (h + w)), 2400)
+        t = torch.linspace(0, 1, count, device=dev)
+        s = 1 - t
+        basis = torch.stack((s**3, 3 * s**2 * t, 3 * s * t**2, t**3), 0)
+        pts = torch.einsum("nckd,kp->ncpd", ctrl, basis)
+        radius = u(0.75, MAX_RADIUS, 1, 1) * px
+        taper = 1 - u(0, 0.7, CURVES, 1) * (2 * t - 1).abs() ** u(2, 8, CURVES, 1)
+        radius = radius * taper
+        used = torch.arange(CURVES, device=dev).view(1, -1, 1) < torch.randint(
+            3, CURVES + 1, (n, 1, 1), device=dev
+        )
+        edge = u(1.4, MAX_EDGE, 1, 1, 1) * px
+
+        # signed distance to the nearest line: each point writes to the pixels around it
+        far = MAX_EDGE * px
+        r = int(MAX_RADIUS * px + far / 2 + 1)
+        off = torch.arange(-r, r + 1, device=dev)
+        off = torch.cartesian_prod(off, off)  # q, 2
+        off = off[(off.square().sum(1) <= r * r)]
+        out = torch.full((n, (h + 2 * r) * (w + 2 * r)), far, device=dev)
+        base = pts.round()
+        inside = ((base >= -r) & (base <= size - 1 + r)).all(-1) & used
+        by, bx = (base + r).long().clamp_min(0).unbind(-1)
+        by, bx = by.clamp(r, h + r - 1), bx.clamp(r, w + r - 1)
+        frac = pts - torch.stack((by - r, bx - r), -1)
+        dist = far + 1.0
+        for oy, ox in off.tolist():
+            d = torch.hypot(oy - frac[..., 0], ox - frac[..., 1]) - radius
+            d = torch.where(inside, d, dist)
+            idx = (by + oy) * (w + 2 * r) + bx + ox
+            out.scatter_reduce_(1, idx.flatten(1), d.flatten(1), "amin")
+        d = out.view(n, 1, h + 2 * r, w + 2 * r)[:, :, r : r + h, r : r + w]
+        x = (0.5 - d / (1.5 * edge)).clamp(0, 1)
+        return x * x * (3 - 2 * x)  # steepest slope 1 / edge
+
+    def patch(self, n: int, h: int, w: int, dev: torch.device) -> Tensor:
+        """Coverage (n, 1, h, w) of a rounded, turned box, often larger than the crop."""
+
+        def u(lo: float, hi: float) -> Tensor:
+            return torch.empty(n, 1, 1, device=dev).uniform_(lo, hi)
+
+        y = torch.arange(h, device=dev).view(1, -1, 1) - u(0.2, 0.8) * h
+        x = torch.arange(w, device=dev).view(1, 1, -1) - u(0.2, 0.8) * w
+        a = u(0, torch.pi)
+        p = torch.stack((y * a.cos() + x * a.sin(), x * a.cos() - y * a.sin()), 1).abs()
+        half = torch.stack((u(0.25, 1), u(0.25, 1)), 1) * min(h, w)
+        q = p - half * 0.8
+        d = q.clamp_min(0).norm(dim=1, keepdim=True) + q.amax(1, True).clamp_max(0)
+        d = d - 0.2 * half.amin(1, True)
+        x = (0.5 - d / (1.5 * self.scale)).clamp(0, 1)
+        return x * x * (3 - 2 * x)
+
+    @torch.no_grad()
+    def forward(self, lq: Tensor, gt: Tensor) -> tuple[Tensor, Tensor]:
+        n, c, h, w = gt.shape
+        s = self.scale
+        if c != 3 or lq.shape[1] != 3:
+            raise ValueError(f"line_prob needs RGB images, got {c} channels")
+        if (h, w) != (lq.shape[2] * s, lq.shape[3] * s):
+            raise ValueError(f"line_prob needs an LQ of 1/{s} of the GT's size")
+        pick = (torch.rand(n, device=gt.device) < self.prob).nonzero()[:, 0]
+        k = len(pick)
+        if k == 0:
+            return lq, gt
+        dev = gt.device
+        with torch.autocast(dev.type, enabled=False):
+            m = (
+                4 * s
+            )  # the downscale sees past the crop, as it did when the LQ was made
+            old = F.pad(gt[pick].float(), (m,) * 4, mode="replicate")
+            hh, ww = old.shape[2:]
+
+            def colour() -> Tensor:
+                return torch.rand(k, 3, 1, 1, device=dev)
+
+            new = old
+            flat = torch.rand(k, 1, 1, 1, device=dev) < self.flat_prob
+            new = torch.lerp(new, colour(), self.patch(k, hh, ww, dev) * flat)
+            groups = torch.randint(1, GROUPS + 1, (k, 1, 1, 1), device=dev)
+            for g in range(GROUPS):
+                new = torch.lerp(
+                    new, colour(), self.coverage(k, hh, ww, dev) * (g < groups)
+                )
+            new = (new * 255).round() / 255
+            change = F.interpolate(
+                new - old,
+                scale_factor=1 / s,
+                mode="bicubic",
+                antialias=True,
+                align_corners=False,
+            )[..., 4:-4, 4:-4]
+            small = ((lq[pick].float() + change).clamp(0, 1) * 255).round() / 255
+        lq, gt = lq.clone(), gt.clone()
+        lq[pick] = small.to(lq.dtype)
+        gt[pick] = new[..., m:-m, m:-m].to(gt.dtype)
+        return lq, gt
