@@ -10,6 +10,7 @@ import io
 import math
 import random
 from dataclasses import dataclass
+from typing import Any
 
 import cv2
 import numpy as np
@@ -27,7 +28,7 @@ CELL = 4 * 2**0.5
 SPACING = 5.65686  # CELL as Photoshop has it
 REACH = 6  # px from a dot's centre to its furthest pixel
 PAD = REACH + 5  # enlarged px around a strip that its dots depend on
-STRIP = 1024  # rows of the enlarged image at a time
+PART = 3_000_000  # px of the enlarged image at a time, for memory: a small image is enlarged whole
 FILTERS = ("bicubic", "bicubic_sharper", "bicubic_smoother", "bilinear")
 
 
@@ -267,7 +268,7 @@ class PhotoshopHalftone:
         out = torch.zeros(n * size, device=dev)
         o = torch.arange(-REACH, REACH, device=dev)
         o = (o[:, None] * row + o[None]).flatten()
-        for at, lv in zip(first.split(120000), level.split(120000), strict=True):
+        for at, lv in zip(first.split(30000), level.split(30000), strict=True):
             out.index_add_(0, (at[:, None] + o).flatten(), self.stamps[lv].flatten())
         out = out.view(n, h + 4 * REACH, row)
         out = out[:, 2 * REACH : -2 * REACH, 2 * REACH : -2 * REACH]
@@ -310,12 +311,13 @@ class PhotoshopHalftone:
             1, 2
         )
         strips = []
-        for top in range(ey[0], ey[1], STRIP):
-            a, b = max(ey[0], top - PAD), min(ey[1], top + STRIP + PAD)
+        rows = max(PART // (ex[1] - ex[0]), 64)
+        for top in range(ey[0], ey[1], rows):
+            a, b = max(ey[0], top - PAD), min(ey[1], top + rows + PAD)
             up = resize_last(x, big_h, "bicubic_smoother", lh * 4, y0 * 4, a, b)
             up = (up.transpose(1, 2) * 255).round().int()
             inks = self.table[(up[0] << 16) + (up[1] << 8) + up[2]]
-            keep = slice(top - a, min(ey[1], top + STRIP) - a)
+            keep = slice(top - a, min(ey[1], top + rows) - a)
             dots = self._dots(
                 inks.permute(2, 0, 1).float(), grids, a, ex[0], (big_h, big_w)
             )
@@ -327,14 +329,22 @@ class PhotoshopHalftone:
         del x
         dots = torch.cat(strips, 1)
         del strips
+
+        def in_parts(x: Tensor, *args: Any) -> Tensor:
+            parts = x.split(max(PART // x.shape[1], 1))
+            return torch.cat(
+                [
+                    (resize_last(p.float() / 255, *args) * 255).round().byte()
+                    for p in parts
+                ]
+            )
+
         out = []
         ins_y, ins_x = self._inside(y0, ch, lh), self._inside(x0, cw, lw)
         for ink in dots:  # one at a time, for memory
-            z = ink.float().transpose(0, 1) / 255
-            z = resize_last(z, small_h, recipe.first, big_h, ey[0], *sy)
-            z = z.transpose(0, 1)
-            z = resize_last(z, lw, recipe.second, small_w, sx[0], *ins_x)
-            z = z.transpose(0, 1)
+            z = in_parts(ink.T, small_h, recipe.first, big_h, ey[0], *sy)
+            z = in_parts(z.T, lw, recipe.second, small_w, sx[0], *ins_x)
+            z = z.T.float() / 255
             z = resize_last(z, lh, recipe.second, small_h, sy[0], *ins_y)
             out.append(1 - z.transpose(0, 1))
         edge = [

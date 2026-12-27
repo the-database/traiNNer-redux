@@ -875,7 +875,8 @@ class BaseModel:
         else:
             net = self.get_bare_model(net)
             if load_path.endswith(".safetensors"):
-                load_net: StateDict = load_file(load_path, device=str(self.device))
+                # not to "cuda", which safetensors takes as GPU 0 on every rank
+                load_net: StateDict = load_file(load_path)
             elif load_path.endswith(".pth"):
                 load_net = torch.load(
                     load_path,
