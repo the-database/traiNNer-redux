@@ -171,6 +171,7 @@ def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
         crop: torch.Tensor, whole: tuple[int, int], at: tuple[int, int], recipe: Any
     ) -> np.ndarray:
         assert recipe.angles == "halftone 108"
+        assert 0.7 <= recipe.spacing <= 1
         assert whole == (176, 300)
         assert at[0] % 16 == at[1] % 16 == 0
         x = crop.permute(1, 2, 0).numpy()
@@ -181,7 +182,11 @@ def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
     flips = set()
     for _ in range(24):
         batch = torch.utils.data.default_collate([dataset[0], dataset[0]])
-        model = SimpleNamespace(lq=batch["lq"].float(), photoshop_halftone=shrink)
+        model = SimpleNamespace(
+            lq=batch["lq"].float(),
+            photoshop_halftone=shrink,
+            opt=SimpleNamespace(train=SimpleNamespace(line_halftone_fine_prob=1)),
+        )
         SRModel._make_halftones(model, batch["halftone_hr"], batch["halftone_place"])  # type: ignore # noqa: SLF001
         flips |= {tuple(p[-3:]) for p in batch["halftone_place"].tolist()}
         gt = batch["gt"].float() / (255 if batch["gt"].dtype == torch.uint8 else 1)
@@ -197,8 +202,11 @@ def test_halftones_need_the_profile() -> None:
         SRModel._make_halftones(model, torch.zeros(1, 48), place)  # type: ignore # noqa: SLF001
 
 
+@pytest.mark.parametrize("spacing", [None, 0.7, 1.0])
 @pytest.mark.parametrize("whole", [(3267, 1063), (1080, 1920)])
-def test_halftone_crops_match_the_whole_image(whole: tuple[int, int]) -> None:
+def test_halftone_crops_match_the_whole_image(
+    whole: tuple[int, int], spacing: float | None
+) -> None:
     """Also for tall LRs, which are larger than the smallest first resize."""
     halftone = PhotoshopHalftone.__new__(PhotoshopHalftone)
     halftone.device = torch.device("cpu")
@@ -207,7 +215,7 @@ def test_halftone_crops_match_the_whole_image(whole: tuple[int, int]) -> None:
     halftone.stamps = _stamps()
     y0, x0, w = 1632 if whole[0] > 3000 else 528, 352, 352
     hr = torch.from_numpy(smooth_image(w * 4, whole[1] * 4)).permute(2, 0, 1)
-    recipe = HalftoneRecipe(0.2315, "bicubic", "bicubic_smoother", 0)
+    recipe = HalftoneRecipe(0.2315, "bicubic", "bicubic_smoother", 0, spacing=spacing)
     wide = halftone.ink(hr, whole, (y0, 0), recipe)
     crop = halftone.ink(hr[..., x0 * 4 : (x0 + w) * 4], whole, (y0, x0), recipe)
     a, b = (x[:, 17:-17] for x in (wide[..., x0 : x0 + w], crop))

@@ -9,6 +9,7 @@ import torch
 from traiNNer.data.ijn_degrade import HALFTONE_MARGIN
 from traiNNer.ops.photoshop_halftone import (
     ANGLES,
+    CELL,
     FILTERS,
     JPEG_TABLES,
     HalftoneRecipe,
@@ -80,6 +81,21 @@ def test_recipes_are_the_scripts() -> None:
     assert {r.first for r in recipes} == {r.second for r in recipes} == set(FILTERS)
     assert not any(r.first == r.second == "bicubic_sharper" for r in recipes)
     assert 0.23 < min(r.size for r in recipes) < max(r.size for r in recipes) < 1.26
+    assert all(r.spacing is None for r in recipes)
+    assert recipes[0].enlarged(500, 400) == (8598, 6878)
+
+
+def test_fine_dots_have_the_same_spacing_at_every_size() -> None:
+    random.seed(0)
+    recipes = [HalftoneRecipe.random(fine_prob=0.5) for _ in range(500)]
+    fine = [r for r in recipes if r.spacing is not None]
+    assert 200 < len(fine) < 300
+    for r in fine:
+        assert r.spacing is not None and 0.7 <= r.spacing <= 1
+        for lh, lw in ((270, 480), (3267, 1063)):
+            big = r.enlarged(lh, lw)
+            assert abs(CELL * lh / big[0] - r.spacing) < 1e-3
+            assert abs(CELL * lw / big[1] - r.spacing) < 1e-3
 
 
 @pytest.mark.skipif(

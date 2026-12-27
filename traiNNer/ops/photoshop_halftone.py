@@ -28,6 +28,7 @@ CELL = 4 * 2**0.5
 SPACING = 5.65686  # CELL as Photoshop has it
 REACH = 6  # px from a dot's centre to its furthest pixel
 PAD = REACH + 5  # enlarged px around a strip that its dots depend on
+FINE = (0.7, 1.0)  # LR px between dots that most often leave a fine regular pattern
 PART = 3_000_000  # px of the enlarged image at a time, for memory: a small image is enlarged whole
 FILTERS = ("bicubic", "bicubic_sharper", "bicubic_smoother", "bilinear")
 
@@ -130,14 +131,28 @@ class HalftoneRecipe:
     second: str
     jpeg: int  # index in JPEG_TABLES
     angles: str = "halftone"  # in ANGLES
+    # LR px between dots, set by how far the image is enlarged; None is the script's fixed height, whose dots
+    # vanish from small images
+    spacing: float | None = None
 
     @classmethod
-    def random(cls, angles: str = "halftone") -> "HalftoneRecipe":
+    def random(cls, angles: str = "halftone", fine_prob: float = 0) -> "HalftoneRecipe":
         size = (random.random() * (0.9 - 0.166667) + 0.166667) * 100 / 72
         first = random.choice(FILTERS)
         others = [f for f in FILTERS if f != "bicubic_sharper"]
         second = random.choice(others if first == "bicubic_sharper" else FILTERS)
-        return cls(size, first, second, random.randrange(len(JPEG_TABLES)), angles)
+        jpeg = random.randrange(len(JPEG_TABLES))
+        spacing = random.uniform(*FINE) if random.random() < fine_prob else None
+        return cls(size, first, second, jpeg, angles, spacing)
+
+    def enlarged(self, lh: int, lw: int) -> tuple[int, int]:
+        """Height and width of the enlarged image for an LR's."""
+        if self.spacing is not None:
+            return round(lh * CELL / self.spacing), round(lw * CELL / self.spacing)
+        big_w = round(lw * TALL / lh)
+        if big_w > WIDEST:
+            return round(lh * WIDEST / lw), WIDEST
+        return TALL, big_w
 
 
 def _stamps() -> Tensor:
@@ -287,9 +302,7 @@ class PhotoshopHalftone:
         are only right at the image's own edges."""
         lh, lw = whole
         ch, cw = hr.shape[1] // 4, hr.shape[2] // 4
-        big_h, big_w = TALL, round(lw * TALL / lh)
-        if big_w > WIDEST:
-            big_h, big_w = round(lh * WIDEST / lw), WIDEST
+        big_h, big_w = recipe.enlarged(lh, lw)
         small_h, small_w = round(big_h * recipe.size), round(big_w * recipe.size)
 
         def span(

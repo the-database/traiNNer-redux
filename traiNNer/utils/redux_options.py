@@ -669,6 +669,12 @@ class TrainOptions(StrictStruct):
             description="Path to `JapanColor2011Coated.icc`, which comes with Photoshop. Needed when the dataset's `line_sources` lists LRs with the recipe `halftone` or `halftone 108`: their new LRs are made on the GPU as Photoshop's Color Halftone makes them."
         ),
     ] = None
+    line_halftone_fine_prob: Annotated[
+        float,
+        Meta(
+            description="Share of those halftone LRs whose dots end up 0.7 to 1 LR px apart whatever the image's size, which often leaves a fine regular pattern like a printed scan's. The others are enlarged to a fixed height first, as in the Photoshop script, so small images keep little or no pattern."
+        ),
+    ] = 0
 
     eco: EcoOptions = field(default_factory=EcoOptions)
 

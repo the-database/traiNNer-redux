@@ -949,7 +949,9 @@ class SRModel(BaseModel):
                 hr,
                 (whole_h, whole_w),
                 (at_y, at_x),
-                HalftoneRecipe.random(HALFTONES[kind]),
+                HalftoneRecipe.random(
+                    HALFTONES[kind], self.opt.train.line_halftone_fine_prob
+                ),
             )
             size = self.lq.shape[-2:]
             if flips[2]:
