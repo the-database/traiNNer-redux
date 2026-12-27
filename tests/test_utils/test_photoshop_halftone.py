@@ -58,9 +58,14 @@ def test_match_average_as_opencv() -> None:
 
     diff = cv2.resize(box(hr) - box(lr), (480, 270), interpolation=cv2.INTER_CUBIC)
     want = np.round((lr / 255 + diff).clip(0, 1) * 255)
-    whole = match_average(lr, hr, (270, 480), (0, 0))
+
+    def match(lr: np.ndarray, hr: np.ndarray, at: tuple[int, int]) -> np.ndarray:
+        x, y = (torch.from_numpy(np.ascontiguousarray(v)) for v in (lr, hr))
+        return match_average(x, y, (270, 480), at).numpy()
+
+    whole = match(lr, hr, (0, 0))
     assert np.abs(whole - want).max() <= 1
-    crop = match_average(lr[48:, 96:336], hr[192:, 384:1344], (270, 480), (48, 96))
+    crop = match(lr[48:, 96:336], hr[192:, 384:1344], (48, 96))
     m = HALFTONE_MARGIN
     assert (
         np.abs(crop[m:, m:-m].astype(int) - whole[48 + m :, 96 + m : 336 - m]).max()

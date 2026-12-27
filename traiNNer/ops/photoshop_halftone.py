@@ -153,10 +153,11 @@ def _stamps() -> Tensor:
 
 
 def match_average(
-    lr: np.ndarray, hr: np.ndarray, whole: tuple[int, int], at: tuple[int, int]
-) -> np.ndarray:
+    lr: Tensor, hr: Tensor, whole: tuple[int, int], at: tuple[int, int]
+) -> Tensor:
     """Gives ``lr`` the average colour of ``hr`` in cells of 1% of the HR. Both are crops, at (y, x) ``at`` in LR px
-    of an LR of (height, width) ``whole``; right for pixels more than 2.5 cells (63 px) from the crop's edge."""
+    of an LR of (height, width) ``whole``; right for pixels more than 2.5 cells (63 px) from the crop's edge.
+    (h, w, 3), uint8, on the same device."""
     down_hr, down_lr, up = [], [], []
     for size, start, n in zip(whole, at, lr.shape[:2], strict=True):
         cells = max(math.ceil(size * 4 * 0.01), 1)
@@ -189,12 +190,14 @@ def match_average(
             np.add.at(m, (np.arange(n), np.clip(i0 - 1 + k, 0, cells - 1)), w[:, k])
         up.append(m)
 
-    def mean(x: np.ndarray, shares: list[np.ndarray]) -> np.ndarray:
-        return np.einsum("ay,bx,yxc->abc", *shares, x / 255.0, optimize=True)
+    def apply(x: Tensor, rows: np.ndarray, cols: np.ndarray) -> Tensor:
+        rows, cols = (torch.from_numpy(m).to(x) for m in (rows, cols))
+        return torch.stack([rows @ c @ cols.T for c in x.unbind(-1)], -1)
 
-    diff = mean(hr, down_hr) - mean(lr, down_lr)
-    diff = np.einsum("ya,xb,abc->yxc", up[0], up[1], diff, optimize=True)
-    return np.round((lr / 255.0 + diff).clip(0, 1) * 255).astype(np.uint8)
+    hr, lr = hr.double() / 255, lr.double() / 255
+    diff = apply(hr, *down_hr) - apply(lr, *down_lr)
+    lr = lr + apply(diff, *up)
+    return (lr.clamp(0, 1) * 255).round().byte()
 
 
 class PhotoshopHalftone:
@@ -368,5 +371,7 @@ class PhotoshopHalftone:
             buf, "JPEG", qtables=JPEG_TABLES[recipe.jpeg], subsampling=2 if half else 0
         )
         lr = np.asarray(Image.open(buf).convert("RGB"))
-        lr = match_average(lr, hr.permute(1, 2, 0).cpu().numpy(), whole, at)
+        lr = torch.tensor(lr, device=self.device)
+        lr = match_average(lr, hr.to(self.device).permute(1, 2, 0), whole, at)
+        lr = lr.cpu().numpy()
         return random_half_chroma(cv2.cvtColor(lr, cv2.COLOR_RGB2BGR))[..., ::-1].copy()
