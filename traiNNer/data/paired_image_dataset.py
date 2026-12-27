@@ -22,6 +22,7 @@ from traiNNer.data.data_util import (
     paired_paths_from_lmdb,
     paired_paths_from_meta_info_file,
 )
+from traiNNer.data.ijn_degrade import LinedPairs
 from traiNNer.data.manifest import ManifestPaths, log_manifest, read_manifest
 from traiNNer.data.transforms import (
     augment_np_pair,
@@ -164,6 +165,11 @@ class PairedImageDataset(BaseDataset):
         self.mean = opt.mean
         self.std = opt.std
         self.color = opt.color != "y"
+        self.lined: LinedPairs | None = None
+        if opt.line_sources is not None and opt.phase == "train":
+            if opt.scale != 2:
+                raise ValueError(f"line_sources needs scale 2, got {opt.scale}")
+            self.lined = LinedPairs(opt.line_sources, opt.line_prob)
 
         if opt.manifest is not None:
             self._init_manifest(opt)
@@ -318,9 +324,16 @@ class PairedImageDataset(BaseDataset):
             crop_size: tuple[int, int] = (
                 (gt_patch_h, gt_patch_w) if do_rot90 else (gt_patch_w, gt_patch_h)
             )
-            img_gt, img_lq = paired_random_crop_vips(
-                vips_img_gt, vips_img_lq, crop_size, scale, lq_path, gt_path
-            )
+            source = self.lined.pick(lq_path) if self.lined else None
+            if self.lined and source:
+                size = (crop_size[0] // scale, crop_size[1] // scale)
+                img_gt, img_lq = self.lined.make(
+                    self._read_image(source[0]), vips_img_lq, source[1], size
+                )
+            else:
+                img_gt, img_lq = paired_random_crop_vips(
+                    vips_img_gt, vips_img_lq, crop_size, scale, lq_path, gt_path
+                )
             img_gt, img_lq = augment_np_pair(
                 (img_gt, img_lq),
                 force_hflip=do_hflip,

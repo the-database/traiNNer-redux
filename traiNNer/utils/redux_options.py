@@ -311,6 +311,16 @@ class DatasetOptions(StrictStruct):
             description="Path to a manifest file listing the training pairs of `PairedImageDataset`, used instead of `dataroot_gt` and `dataroot_lq`. Each line is `count<TAB>lq_path<TAB>gt_path`, with an optional fourth `group` column; the pair is used `count` times per epoch, so the counts set each category's share without a folder of symlinks. Relative paths are resolved against the manifest's folder, and lines starting with `#` are skipped. Training only, with the default `disk` io_backend. `scripts/data_preparation/symlinks_to_manifest.py` converts an existing symlink dataset."
         ),
     ] = None
+    line_sources: Annotated[
+        str | None,
+        Meta(
+            description="Path to a text file with one `lq_path<TAB>hr4x_path<TAB>recipe` per line. Pairs whose LR is listed get thin smooth curves drawn on their 4x HR with a chance of `line_prob`, and a new 2x GT and LR made from it with the degradations their saved LR was made with (`dejpeg`, `dejpeg gg` or `dejpeg128 gg`, IllustrationJaNai's denoise LRs). Teaches a model to restore the colour of thin lines on degraded LRs too. `PairedImageDataset` at scale 2 only. Needs ImageMagick 7 and `pip install wand`."
+        ),
+    ] = None
+    line_prob: Annotated[
+        float,
+        Meta(description="Chance for each pair listed in `line_sources` to get lines."),
+    ] = 0.5
     filename_tmpl: Annotated[
         str,
         Meta(

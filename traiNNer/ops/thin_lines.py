@@ -64,6 +64,8 @@ class ThinLines(nn.Module):
         ctrl = ctrl + (order * step)[:, :, None] + wobble
         # points at most about 0.5 px apart: a cubic is no longer than its control polygon
         count = min(int(2.2 * (h + w)), 2400)
+        if dev.type == "cpu" and self.scale > 2:
+            count //= 2  # still finer than the lines' own softness
         t = torch.linspace(0, 1, count, device=dev)
         s = 1 - t
         basis = torch.stack((s**3, 3 * s**2 * t, 3 * s * t**2, t**3), 0)
@@ -89,13 +91,27 @@ class ThinLines(nn.Module):
         base = pts.round()
         inside = ((base >= -r) & (base <= size - 1 + r)).all(-1) & used
         base = torch.minimum(base.clamp_min(0), size - 1)
+        if dev.type == "cpu":  # picking the points that count is worth it here
+            i, j, k = inside.nonzero(as_tuple=True)
+            at = base[i, j, k]
+            near = off.to(at.dtype)
+            d = (near + (at - pts[i, j, k])[:, None]).square().sum(-1).sqrt()
+            d = d - radius[i, j, k][:, None]
+            first = i * out.shape[1] + ((at[:, 0] + r) * row + at[:, 1] + r).long()
+            idx = first[:, None] + off[:, 0] * row + off[:, 1]
+            out.view(-1).scatter_reduce_(0, idx.view(-1), d.view(-1), "amin")
+            return self._soft(out, r, h, w, edge)
         # one point per row, one pixel around it per column
         d = torch.hypot(*(off + (base - pts)[..., None, :]).unbind(-1))
         d = torch.where(inside, -radius, far)[..., None] + d
         first = (base[..., 0] + r) * row + base[..., 1] + r
         idx = first.long()[..., None] + off[:, 0] * row + off[:, 1]
         out.scatter_reduce_(1, idx.flatten(1), d.flatten(1), "amin")
-        d = out.view(n, 1, h + 2 * r, w + 2 * r)[:, :, r : r + h, r : r + w]
+        return self._soft(out, r, h, w, edge)
+
+    @staticmethod
+    def _soft(d: Tensor, r: int, h: int, w: int, edge: Tensor) -> Tensor:
+        d = d.view(len(d), 1, h + 2 * r, w + 2 * r)[:, :, r : r + h, r : r + w]
         x = (0.5 - d / (1.5 * edge)).clamp(0, 1)
         return x * x * (3 - 2 * x)  # steepest slope 1 / edge
 
@@ -111,10 +127,27 @@ class ThinLines(nn.Module):
         p = torch.stack((y * a.cos() + x * a.sin(), x * a.cos() - y * a.sin()), 1).abs()
         half = torch.stack((u(0.25, 1), u(0.25, 1)), 1) * min(h, w)
         q = p - half * 0.8
-        d = q.clamp_min(0).norm(dim=1, keepdim=True) + q.amax(1, True).clamp_max(0)
+        d = torch.hypot(*q.clamp_min(0).split(1, 1)) + q.amax(1, True).clamp_max(0)
         d = d - 0.2 * half.amin(1, True)
         x = (0.5 - d / (1.5 * self.scale)).clamp(0, 1)
         return x * x * (3 - 2 * x)
+
+    @torch.no_grad()
+    def draw(self, img: Tensor) -> Tensor:
+        """Every image of the batch (RGB in [0, 1], at `scale` times the LQ's size) with lines on it."""
+        k, _, h, w = img.shape
+        dev = img.device
+
+        def colour() -> Tensor:
+            return torch.rand(k, 3, 1, 1, device=dev)
+
+        flat = torch.rand(k, 1, 1, 1, device=dev) < self.flat_prob
+        img = torch.lerp(img, colour(), self.patch(k, h, w, dev) * flat)
+        groups = torch.randint(1, GROUPS + 1, (k, 1, 1, 1), device=dev)
+        used = GROUPS if dev.type != "cpu" else int(groups.max())
+        for g in range(used):
+            img = torch.lerp(img, colour(), self.coverage(k, h, w, dev) * (g < groups))
+        return (img * 255).round() / 255
 
     @torch.no_grad()
     def forward(self, lq: Tensor, gt: Tensor) -> tuple[Tensor, Tensor]:
@@ -136,20 +169,7 @@ class ThinLines(nn.Module):
                 4 * s
             )  # the downscale sees past the crop, as it did when the LQ was made
             old = F.pad(gt[pick].float(), (m,) * 4, mode="replicate")
-            hh, ww = old.shape[2:]
-
-            def colour() -> Tensor:
-                return torch.rand(k, 3, 1, 1, device=dev)
-
-            new = old
-            flat = torch.rand(k, 1, 1, 1, device=dev) < self.flat_prob
-            new = torch.lerp(new, colour(), self.patch(k, hh, ww, dev) * flat)
-            groups = torch.randint(1, GROUPS + 1, (k, 1, 1, 1), device=dev)
-            for g in range(GROUPS):
-                new = torch.lerp(
-                    new, colour(), self.coverage(k, hh, ww, dev) * (g < groups)
-                )
-            new = (new * 255).round() / 255
+            new = self.draw(old)
             small = _shrink(new, s)[..., 4:-4, 4:-4]
             # next to the crop's edge the downscale needs pixels the crop doesn't have; the
             # given LQ has seen them, so there it only gets the change

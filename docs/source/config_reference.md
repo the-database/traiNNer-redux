@@ -480,6 +480,16 @@
   Path to a manifest file listing the training pairs of `PairedImageDataset`, used instead of `dataroot_gt` and `dataroot_lq`. Each line is `count<TAB>lq_path<TAB>gt_path`, with an optional fourth `group` column; the pair is used `count` times per epoch, so the counts set each category's share without a folder of symlinks. Relative paths are resolved against the manifest's folder, and lines starting with `#` are skipped. Training only, with the default `disk` io_backend. `scripts/data_preparation/symlinks_to_manifest.py` converts an existing symlink dataset.
 
   Type: str
+### line_sources
+
+  Path to a text file with one `lq_path<TAB>hr4x_path<TAB>recipe` per line. Pairs whose LR is listed get thin smooth curves drawn on their 4x HR with a chance of `line_prob`, and a new 2x GT and LR made from it with the degradations their saved LR was made with (`dejpeg`, `dejpeg gg` or `dejpeg128 gg`, IllustrationJaNai's denoise LRs). Teaches a model to restore the colour of thin lines on degraded LRs too. `PairedImageDataset` at scale 2 only. Needs ImageMagick 7 and `pip install wand`.
+
+  Type: str
+### line_prob
+
+  Chance for each pair listed in `line_sources` to get lines.
+
+  Type: float
 ### filename_tmpl
 
   Filename template to use for LR images. Commonly used values might be `{}x2` or `{}x4`, which should be used if the HR dataset filename is in the format `filename.png` while the LR dataset filename is in the format `filenamex2.png` or `filenamex4.png`. This is common on some research datasets such as DIV2K or DF2K. With a template other than `{}`, HR files with no matching LR file are skipped with one warning, unless none pair or a wrapper folder is the likely cause, which raises an error. Sidecar files such as Thumbs.db, readme.txt or a caption next to each image are left out on both sides.
