@@ -675,6 +675,12 @@ class TrainOptions(StrictStruct):
             description="Share of those halftone LRs whose dots end up 0.7 to 1 LR px apart whatever the image's size, which often leaves a fine regular pattern like a printed scan's. The others are enlarged to a fixed height first, as in the Photoshop script, so small images keep little or no pattern."
         ),
     ] = 0
+    line_halftone_grey_prob: Annotated[
+        float,
+        Meta(
+            description="Share of those halftone LRs whose pattern loses a random part of its colour, from none to all. Scanned prints can have a nearly grey pattern, which a model that has only seen colourful ones leaves in. The image's own colours stay."
+        ),
+    ] = 0
 
     eco: EcoOptions = field(default_factory=EcoOptions)
 

@@ -950,7 +950,9 @@ class SRModel(BaseModel):
                 (whole_h, whole_w),
                 (at_y, at_x),
                 HalftoneRecipe.random(
-                    HALFTONES[kind], self.opt.train.line_halftone_fine_prob
+                    HALFTONES[kind],
+                    self.opt.train.line_halftone_fine_prob,
+                    self.opt.train.line_halftone_grey_prob,
                 ),
             )
             size = self.lq.shape[-2:]

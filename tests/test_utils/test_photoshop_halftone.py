@@ -14,6 +14,7 @@ from traiNNer.ops.photoshop_halftone import (
     JPEG_TABLES,
     HalftoneRecipe,
     PhotoshopHalftone,
+    fade_colour,
     match_average,
 )
 from traiNNer.ops.photoshop_resize import photoshop_resize, resize_last
@@ -81,7 +82,7 @@ def test_recipes_are_the_scripts() -> None:
     assert {r.first for r in recipes} == {r.second for r in recipes} == set(FILTERS)
     assert not any(r.first == r.second == "bicubic_sharper" for r in recipes)
     assert 0.23 < min(r.size for r in recipes) < max(r.size for r in recipes) < 1.26
-    assert all(r.spacing is None for r in recipes)
+    assert all(r.spacing is None and r.colour == 1 for r in recipes)
     assert recipes[0].enlarged(500, 400) == (8598, 6878)
 
 
@@ -117,3 +118,25 @@ def test_halftone_of_a_crop_matches_the_whole(angles: str) -> None:
         d = crop[:, 12:-12, 12:-12] - whole[:, 44:212, 76:308]
         assert d.abs().max() * 255 < 2
         assert whole.std() > 0.02
+
+
+def test_fading_takes_only_the_patterns_colour() -> None:
+    rng = np.random.default_rng(0)
+    art = np.full((64, 64, 3), (200, 90, 60), np.uint8)
+    art[:, 32:] = (60, 120, 190)
+    hr = torch.from_numpy(art.repeat(4, 0).repeat(4, 1))
+    noise = rng.integers(-20, 21, art.shape)
+    lr = torch.from_numpy((art + noise).astype(np.uint8))
+    luma = np.array([0.299, 0.587, 0.114])
+
+    def parts(keep: float) -> tuple[np.ndarray, np.ndarray]:
+        d = fade_colour(lr, hr, keep).numpy().astype(float) - art
+        y = d @ luma
+        return y, d - y[..., None]
+
+    assert (fade_colour(lr, hr, 1) == lr).all()
+    y0, c0 = noise @ luma, noise - (noise @ luma)[..., None]
+    for keep in (0, 0.5):
+        y, c = parts(keep)
+        assert np.abs(y - y0).max() < 1
+        assert abs(c.std() / c0.std() - keep) < 0.12

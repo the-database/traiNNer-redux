@@ -29,6 +29,7 @@ SPACING = 5.65686  # CELL as Photoshop has it
 REACH = 6  # px from a dot's centre to its furthest pixel
 PAD = REACH + 5  # enlarged px around a strip that its dots depend on
 FINE = (0.7, 1.0)  # LR px between dots that most often leave a fine regular pattern
+LUMA = (0.299, 0.587, 0.114)
 PART = 3_000_000  # px of the enlarged image at a time, for memory: a small image is enlarged whole
 FILTERS = ("bicubic", "bicubic_sharper", "bicubic_smoother", "bilinear")
 
@@ -134,16 +135,23 @@ class HalftoneRecipe:
     # LR px between dots, set by how far the image is enlarged; None is the script's fixed height, whose dots
     # vanish from small images
     spacing: float | None = None
+    colour: float = 1  # how much of the pattern's colour stays; 0 leaves it grey
 
     @classmethod
-    def random(cls, angles: str = "halftone", fine_prob: float = 0) -> "HalftoneRecipe":
+    def random(
+        cls,
+        angles: str = "halftone",
+        fine_prob: float = 0,
+        grey_prob: float = 0,
+    ) -> "HalftoneRecipe":
         size = (random.random() * (0.9 - 0.166667) + 0.166667) * 100 / 72
         first = random.choice(FILTERS)
         others = [f for f in FILTERS if f != "bicubic_sharper"]
         second = random.choice(others if first == "bicubic_sharper" else FILTERS)
         jpeg = random.randrange(len(JPEG_TABLES))
         spacing = random.uniform(*FINE) if random.random() < fine_prob else None
-        return cls(size, first, second, jpeg, angles, spacing)
+        colour = random.random() if random.random() < grey_prob else 1
+        return cls(size, first, second, jpeg, angles, spacing, colour)
 
     def enlarged(self, lh: int, lw: int) -> tuple[int, int]:
         """Height and width of the enlarged image for an LR's."""
@@ -214,6 +222,17 @@ def match_average(
     diff = apply(hr, *down_hr) - apply(lr, *down_lr)
     lr = lr + apply(diff, *up)
     return (lr.clamp(0, 1) * 255).round().byte()
+
+
+def fade_colour(lr: Tensor, hr: Tensor, keep: float) -> Tensor:
+    """``lr`` with only a share of its pattern's colour. What the pattern is, the 4x ``hr`` tells: its brightness, the
+    image's own colours and colour shifts over wide areas stay. (h, w, 3), uint8, on the same device."""
+    x = lr.permute(2, 0, 1)[None].float()
+    noise = x - F.avg_pool2d(hr.permute(2, 0, 1)[None].float(), 4)
+    noise = noise - F.avg_pool2d(noise, 13, 1, 6, count_include_pad=False)
+    luma = (noise * noise.new_tensor(LUMA).view(1, 3, 1, 1)).sum(1, keepdim=True)
+    x = x - (1 - keep) * (noise - luma)
+    return x[0].permute(1, 2, 0).round().clamp(0, 255).byte()
 
 
 class PhotoshopHalftone:
@@ -399,6 +418,9 @@ class PhotoshopHalftone:
         )
         lr = np.asarray(Image.open(buf).convert("RGB"))
         lr = torch.tensor(lr, device=self.device)
-        lr = match_average(lr, hr.to(self.device).permute(1, 2, 0), whole, at)
+        clean = hr.to(self.device).permute(1, 2, 0)
+        lr = match_average(lr, clean, whole, at)
+        if recipe.colour < 1:
+            lr = fade_colour(lr, clean, recipe.colour)
         lr = lr.cpu().numpy()
         return random_half_chroma(cv2.cvtColor(lr, cv2.COLOR_RGB2BGR))[..., ::-1].copy()

@@ -172,6 +172,7 @@ def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
     ) -> np.ndarray:
         assert recipe.angles == "halftone 108"
         assert 0.7 <= recipe.spacing <= 1
+        assert recipe.colour < 1
         assert whole == (176, 300)
         assert at[0] % 16 == at[1] % 16 == 0
         x = crop.permute(1, 2, 0).numpy()
@@ -185,7 +186,11 @@ def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
         model = SimpleNamespace(
             lq=batch["lq"].float(),
             photoshop_halftone=shrink,
-            opt=SimpleNamespace(train=SimpleNamespace(line_halftone_fine_prob=1)),
+            opt=SimpleNamespace(
+                train=SimpleNamespace(
+                    line_halftone_fine_prob=1, line_halftone_grey_prob=1
+                )
+            ),
         )
         SRModel._make_halftones(model, batch["halftone_hr"], batch["halftone_place"])  # type: ignore # noqa: SLF001
         flips |= {tuple(p[-3:]) for p in batch["halftone_place"].tolist()}
