@@ -3,7 +3,8 @@
 A port of the generator's own steps (scale, halo, compression), limited to the ones its settings use, with
 the same order of random draws: the same seeds give the same pixels. Images are HWC uint8 BGR.
 
-Resizing goes through ImageMagick, so this needs ImageMagick 7 and the Python package ``wand``.
+Resizing goes through ImageMagick, so this needs ImageMagick 7 and the Python package ``wand``. The text
+images' LRs come from another generator, which resizes with the package ``chainner_ext``.
 """
 
 import io
@@ -54,6 +55,14 @@ PS_TWICE = (
 )
 CODECS = (*("jpeg",) * 6, "webp", "webp", "png8")
 CHROMA = ("chroma420", "passthrough")
+TEXT = "text"
+TEXT_DOWN_UP_RANGE = (0.25, 0.85)
+TEXT_DOWN = (
+    *("Linear", "CubicCatrom", "CubicMitchell"),
+    *("CubicBSpline", "Lanczos", "Gauss"),
+)
+TEXT_UP = ("Linear", "CubicCatrom", "CubicMitchell", "Lanczos")
+TEXT_QUALITY = (60, 90)
 # reads an LR of the whole image, and the crop's y and x in it
 Whole = tuple[Callable[[], np.ndarray], int, int]
 # recipe -> (scale filters, compressions)
@@ -256,9 +265,38 @@ def _compress(
     return out
 
 
+def _degrade_text(hr: np.ndarray) -> np.ndarray:
+    """JPEG, down and up to 1/4 with random filters, JPEG."""
+    from chainner_ext import ResizeFilter
+    from chainner_ext import resize as chainner_resize
+
+    def jpeg(img: np.ndarray) -> np.ndarray:
+        args = [cv2.IMWRITE_JPEG_QUALITY, random.randint(*TEXT_QUALITY)]
+        ok, data = cv2.imencode(".jpg", img, args)
+        assert ok
+        out = cv2.imdecode(data, cv2.IMREAD_COLOR)
+        assert out is not None
+        return out
+
+    img = jpeg(hr).astype(np.float32) / 255
+    h, w = img.shape[:2]
+    down, up = random.choice(TEXT_DOWN), random.choice(TEXT_UP)
+    f = np.random.uniform(*TEXT_DOWN_UP_RANGE)  # noqa: NPY002
+    for size, kind in (
+        ((int(w * f), int(h * f)), down),
+        ((int(w * SCALE), int(h * SCALE)), up),
+    ):
+        img = chainner_resize(
+            img, size, getattr(ResizeFilter, kind), gamma_correction=False
+        )
+    return jpeg((img * 255).astype(np.uint8))
+
+
 def degrade(hr: np.ndarray, recipe: str, whole: Whole | None = None) -> np.ndarray:
     """A new LR, 1/4 of the size of ``hr``. If ``hr`` is a crop, ``whole`` is an LR of the
     whole image and the crop's (y, x) in it."""
+    if recipe == TEXT:
+        return _degrade_text(hr)
     kinds, codecs = RECIPES[recipe]
     return _compress(_halo(_scale(hr, kinds)), codecs, whole)
 
@@ -297,7 +335,7 @@ class LinedPairs:
                 if line.startswith("#") or not line.strip():
                     continue
                 lq, hr, recipe = line.rstrip("\n").split("\t")
-                if recipe not in RECIPES and recipe not in HALFTONES:
+                if recipe not in (*RECIPES, *HALFTONES, TEXT):
                     raise ValueError(f"{sources}, line {n}: unknown recipe {recipe}")
                 self.sources[lq] = (hr, recipe)
 

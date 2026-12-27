@@ -111,6 +111,26 @@ def test_all_codecs_run(recipe: str, monkeypatch: pytest.MonkeyPatch) -> None:
         assert degrade(smooth_image(384, 384), recipe).shape == (96, 96, 3), codec
 
 
+def test_text_lines_up_with_its_target(pairs: LinedPairs) -> None:
+    pytest.importorskip("chainner_ext")
+    img = smooth_image(768, 1024)
+    hr = pyvips.Image.new_from_array(img[..., ::-1].copy()).copy(interpretation="srgb")
+    lq = pyvips.Image.black(256, 192, bands=3)
+    random.seed(0)
+    np.random.seed(0)  # noqa: NPY002
+    for _ in range(8):
+        gt, lr = pairs.make(hr, lq, "text", (96, 64))
+        assert gt.shape == (128, 192, 3)
+        assert lr.shape == (64, 96, 3)
+        small = cv2.resize(gt, (96, 64), interpolation=cv2.INTER_AREA).astype(float)
+        errors = {
+            (y, x): np.abs(np.roll(lr, (y, x), (0, 1)) - small)[4:-4, 4:-4].mean()
+            for y in (-1, 0, 1)
+            for x in (-1, 0, 1)
+        }
+        assert min(errors, key=lambda k: errors[k]) == (0, 0)
+
+
 def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
     """Dataset to model, with a plain shrink in place of the halftone."""
     hr = smooth_image(704, 1200)
