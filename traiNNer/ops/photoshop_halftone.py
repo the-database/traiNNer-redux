@@ -1,7 +1,7 @@
 """A printed halftone LR, as Photoshop makes it from a 4x HR, for crops and on the GPU.
 
 Reproduces a Photoshop script: enlarge to 8598 px high, convert to Japan Color 2011 Coated, Color Halftone
-(radius 4, angles 15, 45, 0, 75), resize to a random size and then to the LR's size with random filters, and
+(radius 4), resize to a random size and then to the LR's size with random filters, and
 Save for Web as JPEG with a random quality from 50 to 99. Then the steps of the IllustrationJaNai denoise LRs:
 the average colour of the HR in 1% cells, and 4:2:0 chroma scaled up with nearest or bilinear.
 """
@@ -24,22 +24,39 @@ from traiNNer.ops.photoshop_resize import resize_last
 TALL = 8598
 WIDEST = 16000
 CELL = 4 * 2**0.5
+SPACING = 5.65686  # CELL as Photoshop has it
 REACH = 6  # px from a dot's centre to its furthest pixel
 PAD = REACH + 5  # enlarged px around a strip that its dots depend on
-STRIP = 512  # rows of the enlarged image at a time
+STRIP = 1024  # rows of the enlarged image at a time
 FILTERS = ("bicubic", "bicubic_sharper", "bicubic_smoother", "bilinear")
 
-# The grid's two frequencies per ink (C, M, Y, K), in cycles per px for x and y. Photoshop's 45 degree grid is
-# off by a hair, which decides how its dot centres round, as they fall on ties.
-_T, _S = math.pi / 4 - 1.186e-4, 2**0.5 / 8 * (1 + 8.786e-6)
-GRIDS = (
-    ((0.1707526, 0.0457591), (0.0457591, -0.1707526)),
-    ((math.cos(_T) * _S, -math.sin(_T) * _S), (math.sin(_T) * _S, math.cos(_T) * _S)),
-    ((0.1767767, 0.0), (0.0, 0.1767767)),
-    ((0.0457186, 0.1707627), (0.1707627, -0.0457186)),
-)
-# where the grids sit at the image's centre, in cells
-OFFSETS = ((0.0913, -0.0913), (-0.0911, 0.0911), (0.0913, 0.0913), (0.0913, -0.0913))
+
+def _grid(x: float, y: float, turn: float = 0, scale: float = 0) -> tuple:
+    """A dot grid's two frequencies in cycles per px, (x, y) each, from the direction of the first."""
+    a = math.atan2(y, x) + turn
+    c, s = (f(a) / CELL * (1 + scale) for f in (math.cos, math.sin))
+    return ((c, s), (-s, c))
+
+
+# (first direction, turn, scale), then the signs of the grid's offset at the image's centre, per ink (C, M, Y, K).
+# Measured on Photoshop's own output. Its 45 degree grids are off by a hair, which decides how their dot centres
+# round, as they fall on ties. The offset itself is half the image's diagonal, in dots.
+ANGLES = {
+    # the "color halftone" action of 2025: 15, 45, 0, 75
+    "halftone": (
+        (_grid(0.1707526, 0.0457591, 3.157e-7, 4.355e-6), (1, 1)),
+        (_grid(0.125, -0.125, 1.192e-4, 6.749e-6), (-1, 1)),
+        (_grid(1, 0, 0, -1.02e-6), (1, 1)),
+        (_grid(0.0457186, 0.1707627, 4.194e-7, 4.605e-6), (1, 1)),
+    ),
+    # and of 2024: 108, 162, 90, 45
+    "halftone 108": (
+        (_grid(0.054677, -0.168109, -9.12e-7, 6.226e-6), (-1, -1)),
+        (_grid(0.054551, 0.168147, -4.611e-7, -9.122e-6), (-1, 1)),
+        (_grid(0.000043, -0.176777, 8.742e-7, 1.416e-5), (-1, -1)),
+        (_grid(0.125, -0.125, 1.192e-4, 6.749e-6), (-1, 1)),
+    ),
+}
 
 # Photoshop's JPEG tables for quality 99 down to 50, luma then chroma, a letter per number (A = 0)
 _TABLES = (
@@ -111,14 +128,15 @@ class HalftoneRecipe:
     first: str
     second: str
     jpeg: int  # index in JPEG_TABLES
+    angles: str = "halftone"  # in ANGLES
 
     @classmethod
-    def random(cls) -> "HalftoneRecipe":
+    def random(cls, angles: str = "halftone") -> "HalftoneRecipe":
         size = (random.random() * (0.9 - 0.166667) + 0.166667) * 100 / 72
         first = random.choice(FILTERS)
         others = [f for f in FILTERS if f != "bicubic_sharper"]
         second = random.choice(others if first == "bicubic_sharper" else FILTERS)
-        return cls(size, first, second, random.randrange(len(JPEG_TABLES)))
+        return cls(size, first, second, random.randrange(len(JPEG_TABLES)), angles)
 
 
 def _stamps() -> Tensor:
@@ -201,56 +219,55 @@ class PhotoshopHalftone:
         self.device = device
 
     def _dots(
-        self, ink: Tensor, c: int, y0: int, x0: int, whole: tuple[int, int]
+        self, ink: Tensor, grids: tuple, y0: int, x0: int, whole: tuple[int, int]
     ) -> Tensor:
-        """Halftone of one ink (0 to 255) on a crop at (y0, x0) of the enlarged image."""
-        h, w = ink.shape
+        """Halftone of some inks (n, h, w), 0 to 255, with a grid each, on a crop at (y0, x0) of the enlarged image."""
+        n, h, w = ink.shape
         dev = self.device
-        f = torch.tensor(GRIDS[c], dtype=torch.float64)
         centre = torch.tensor((whole[1] / 2, whole[0] / 2), dtype=torch.float64)
-        phase = torch.tensor(OFFSETS[c], dtype=torch.float64) - f @ centre
-        corners = (
-            torch.tensor(
-                [[x0 + i, y0 + j] for i in (-8, w + 8) for j in (-8, h + 8)],
-                dtype=torch.float64,
-            )
-            @ f.T
-            + phase
+        # Photoshop lays the dots out from half the diagonal away
+        away = math.hypot(*whole) / 2 / SPACING % 1
+        corners = torch.tensor(
+            [[x0 + i, y0 + j] for i in (-8, w + 8) for j in (-8, h + 8)],
+            dtype=torch.float64,
         )
-        lo, hi = corners.amin(0).floor(), corners.amax(0).ceil()
-        u, v = (
-            torch.arange(int(a), int(b) + 1, device=dev, dtype=torch.float64)
-            for a, b in zip(lo, hi, strict=True)
-        )
-        inv = torch.linalg.inv(f)
-        u, v = u - phase[0], v - phase[1]
-        x = (u[:, None] * inv[0, 0] + v[None] * inv[0, 1] + 1e-7).round().long() - x0
-        y = (u[:, None] * inv[1, 0] + v[None] * inv[1, 1] + 1e-7).round().long() - y0
-        near = (
-            (x > -REACH - 1)
-            & (x < w + REACH + 1)
-            & (y > -REACH - 1)
-            & (y < h + REACH + 1)
-        )
-        x, y = x[near], y[near]
-        mean = F.avg_pool2d(F.pad(ink[None, None], (4,) * 4, mode="replicate"), 8, 1)[
-            0, 0
-        ]
-        level = torch.ceil(mean[y.clamp(0, h), x.clamp(0, w)] - 1e-3).long()
-        on = level > 0
-        x, y, level = x[on], y[on], level[on]
         # a border as wide as a dot, so no pixel needs a check
         row = w + 4 * REACH
-        out = torch.zeros((h + 4 * REACH) * row, device=dev)
+        size = (h + 4 * REACH) * row
+        mean = F.avg_pool2d(F.pad(ink[:, None], (4,) * 4, mode="replicate"), 8, 1)
+        mean = torch.ceil(mean[:, 0] - 1e-3).long()
+        first, level = [], []
+        for i, (freq, sign) in enumerate(grids):
+            f = torch.tensor(freq, dtype=torch.float64)
+            phase = torch.tensor(sign, dtype=torch.float64) * away - f @ centre
+            ends = corners @ f.T + phase
+            u, v = (
+                torch.arange(int(a), int(b) + 1, device=dev, dtype=torch.float64) - p
+                for a, b, p in zip(
+                    ends.amin(0).floor().tolist(),
+                    ends.amax(0).ceil().tolist(),
+                    phase.tolist(),
+                    strict=True,
+                )
+            )
+            (xu, xv), (yu, yv) = torch.linalg.inv(f).tolist()
+            x = (u[:, None] * xu + v[None] * xv + 1e-7).round().long() - x0
+            y = (u[:, None] * yu + v[None] * yv + 1e-7).round().long() - y0
+            lv = mean[i][y.clamp(0, h), x.clamp(0, w)]
+            near = (x > -REACH - 1) & (x < w + REACH + 1)
+            near &= (y > -REACH - 1) & (y < h + REACH + 1) & (lv > 0)
+            at = i * size + (y + 2 * REACH) * row + x + 2 * REACH
+            both = torch.stack((at, lv))[:, near]
+            first.append(both[0])
+            level.append(both[1])
+        first, level = torch.cat(first), torch.cat(level)
+        out = torch.zeros(n * size, device=dev)
         o = torch.arange(-REACH, REACH, device=dev)
         o = (o[:, None] * row + o[None]).flatten()
-        first = (y + 2 * REACH) * row + x + 2 * REACH
-        for i in range(0, len(first), 60000):
-            at = (first[i : i + 60000, None] + o).flatten()
-            out.index_add_(0, at, self.stamps[level[i : i + 60000]].flatten())
-        out = out.view(h + 4 * REACH, row)[
-            2 * REACH : -2 * REACH, 2 * REACH : -2 * REACH
-        ]
+        for at, lv in zip(first.split(120000), level.split(120000), strict=True):
+            out.index_add_(0, (at[:, None] + o).flatten(), self.stamps[lv].flatten())
+        out = out.view(n, h + 4 * REACH, row)
+        out = out[:, 2 * REACH : -2 * REACH, 2 * REACH : -2 * REACH]
         return torch.ceil((1 - out.exp()) * 255 - 1e-2)
 
     @torch.no_grad()
@@ -277,6 +294,7 @@ class PhotoshopHalftone:
                 n_out, int(b / n_in * n_out) + pad
             )
 
+        grids = ANGLES[recipe.angles]
         y0, x0 = at
         ey = span(y0, y0 + ch, lh, big_h, 0)
         ex = span(x0, x0 + cw, lw, big_w, 0)
@@ -295,15 +313,12 @@ class PhotoshopHalftone:
             up = (up.transpose(1, 2) * 255).round().int()
             inks = self.table[(up[0] << 16) + (up[1] << 8) + up[2]]
             keep = slice(top - a, min(ey[1], top + STRIP) - a)
+            dots = self._dots(
+                inks.permute(2, 0, 1).float(), grids, a, ex[0], (big_h, big_w)
+            )
             # Photoshop keeps ink inverted, which its rounding shows
-            paper = [
-                1
-                - self._dots(inks[..., c].float(), c, a, ex[0], (big_h, big_w))[keep]
-                / 255
-                for c in range(4)
-            ]
             strip = resize_last(
-                torch.stack(paper), small_w, recipe.first, big_w, ex[0], *sx
+                1 - dots[:, keep] / 255, small_w, recipe.first, big_w, ex[0], *sx
             )
             strips.append((strip * 255).round().byte())
         del x

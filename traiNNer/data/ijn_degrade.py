@@ -269,7 +269,8 @@ def target2x(hr: np.ndarray) -> np.ndarray:
     return magick_resize(hr, (w // 2, h // 2), "catrom", gaussian=0.5)
 
 
-HALFTONE = "halftone"  # made on the GPU by PhotoshopHalftone, from what LinedPairs.halftone gives
+# made on the GPU by PhotoshopHalftone, from what LinedPairs.halftone gives
+HALFTONES = ("halftone", "halftone 108")
 HALFTONE_MARGIN = 80  # LR px
 
 
@@ -292,7 +293,7 @@ class LinedPairs:
                 if line.startswith("#") or not line.strip():
                     continue
                 lq, hr, recipe = line.rstrip("\n").split("\t")
-                if recipe not in RECIPES and recipe != HALFTONE:
+                if recipe not in RECIPES and recipe not in HALFTONES:
                     raise ValueError(f"{sources}, line {n}: unknown recipe {recipe}")
                 self.sources[lq] = (hr, recipe)
 
@@ -308,7 +309,7 @@ class LinedPairs:
 
     @property
     def has_halftone(self) -> bool:
-        return any(recipe == HALFTONE for _, recipe in self.sources.values())
+        return any(recipe in HALFTONES for _, recipe in self.sources.values())
 
     @staticmethod
     def halftone_side(side: int) -> int:

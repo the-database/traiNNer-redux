@@ -1,6 +1,7 @@
 import random
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import cv2
 import numpy as np
@@ -107,7 +108,9 @@ def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
     cv2.imwrite(paths["lq"], cv2.resize(hr, (300, 176), interpolation=cv2.INTER_AREA))
     manifest, sources = tmp_path / "m.tsv", tmp_path / "s.tsv"
     manifest.write_text(f"1\t{paths['lq']}\t{paths['gt']}\n", encoding="utf-8")
-    sources.write_text(f"{paths['lq']}\t{paths['hr']}\thalftone\n", encoding="utf-8")
+    sources.write_text(
+        f"{paths['lq']}\t{paths['hr']}\thalftone 108\n", encoding="utf-8"
+    )
     dataset = PairedImageDataset(
         DatasetOptions(
             name="t",
@@ -125,8 +128,9 @@ def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
     )
 
     def shrink(
-        crop: torch.Tensor, whole: tuple[int, int], at: tuple[int, int]
+        crop: torch.Tensor, whole: tuple[int, int], at: tuple[int, int], recipe: Any
     ) -> np.ndarray:
+        assert recipe.angles == "halftone 108"
         assert whole == (176, 300)
         assert at[0] % 16 == at[1] % 16 == 0
         x = crop.permute(1, 2, 0).numpy()
@@ -148,6 +152,6 @@ def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
 
 def test_halftones_need_the_profile() -> None:
     model = SimpleNamespace(lq=torch.zeros(1, 3, 8, 8), photoshop_halftone=None)
-    place = torch.ones(1, 11, dtype=torch.long)
+    place = torch.ones(1, 12, dtype=torch.long)
     with pytest.raises(ValueError, match="line_halftone_profile"):
         SRModel._make_halftones(model, torch.zeros(1, 48), place)  # type: ignore # noqa: SLF001

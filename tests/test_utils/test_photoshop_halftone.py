@@ -8,6 +8,7 @@ import pytest
 import torch
 from traiNNer.data.ijn_degrade import HALFTONE_MARGIN
 from traiNNer.ops.photoshop_halftone import (
+    ANGLES,
     FILTERS,
     JPEG_TABLES,
     HalftoneRecipe,
@@ -79,7 +80,8 @@ def test_recipes_are_the_scripts() -> None:
 @pytest.mark.skipif(
     not (PROFILE and torch.cuda.is_available()), reason="needs JAPAN_COLOR_ICC and CUDA"
 )
-def test_halftone_of_a_crop_matches_the_whole() -> None:
+@pytest.mark.parametrize("angles", list(ANGLES))
+def test_halftone_of_a_crop_matches_the_whole(angles: str) -> None:
     op = PhotoshopHalftone(PROFILE, torch.device("cuda"))
     hr = torch.from_numpy(noise(1080, 1920)).permute(2, 0, 1)
     for size, first, second in (
@@ -87,7 +89,7 @@ def test_halftone_of_a_crop_matches_the_whole() -> None:
         (0.62, "bicubic_smoother", "bilinear"),
         (1.2, "bilinear", "bicubic_smoother"),
     ):
-        recipe = HalftoneRecipe(size, first, second, 0)
+        recipe = HalftoneRecipe(size, first, second, 0, angles)
         whole = op.ink(hr, (270, 480), (0, 0), recipe)
         crop = op.ink(hr[:, 128:896, 256:1280], (270, 480), (32, 64), recipe)
         assert whole.shape == (4, 270, 480)

@@ -23,7 +23,7 @@ from traiNNer.data.data_util import (
     paired_paths_from_lmdb,
     paired_paths_from_meta_info_file,
 )
-from traiNNer.data.ijn_degrade import HALFTONE, LinedPairs
+from traiNNer.data.ijn_degrade import HALFTONES, LinedPairs
 from traiNNer.data.manifest import ManifestPaths, log_manifest, read_manifest
 from traiNNer.data.transforms import (
     augment_np_pair,
@@ -334,14 +334,17 @@ class PairedImageDataset(BaseDataset):
                 (gt_patch_h, gt_patch_w) if do_rot90 else (gt_patch_w, gt_patch_h)
             )
             source = self.lined.pick(lq_path) if self.lined else None
-            if self.lined and source and source[1] == HALFTONE:
+            if self.lined and source and source[1] in HALFTONES:
                 size = (crop_size[0] // scale, crop_size[1] // scale)
                 img_gt, halftone_hr, place = self.lined.halftone(
                     self._read_image(source[0]), vips_img_lq, size
                 )
                 img_lq = np.zeros((size[1], size[0], 3), np.uint8)
                 flips = (int(do_hflip), int(do_vflip), int(do_rot90))
-                halftone = (halftone_hr, (*place, *flips))
+                halftone = (
+                    halftone_hr,
+                    (HALFTONES.index(source[1]), *place, *flips),
+                )
             elif self.lined and source:
                 size = (crop_size[0] // scale, crop_size[1] // scale)
                 img_gt, img_lq = self.lined.make(
@@ -404,7 +407,7 @@ class PairedImageDataset(BaseDataset):
             w, h = (s // scale for s in patch_wh(self.opt.gt_size))
             side = LinedPairs.halftone_side(w) * LinedPairs.halftone_side(h)
             hr = np.zeros(side * 16 * 3, np.uint8)
-            place = np.zeros(11, np.int64)
+            place = np.zeros(12, np.int64)
             if halftone is not None:
                 crop = halftone[0]
                 hr[: crop.size] = crop.ravel()

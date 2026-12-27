@@ -482,7 +482,7 @@
   Type: str
 ### line_sources
 
-  Path to a text file with one `lq_path<TAB>hr4x_path<TAB>recipe` per line. Pairs whose LR is listed get thin smooth curves drawn on their 4x HR with a chance of `line_prob`, and a new 2x GT and LR made from it with the degradations their saved LR was made with (`dejpeg`, `dejpeg gg`, `dejpeg128 gg` or `halftone`, IllustrationJaNai's denoise LRs; `halftone` needs `line_halftone_profile` in the train section). Teaches a model to restore the colour of thin lines on degraded LRs too. `PairedImageDataset` at scale 2 only. Needs ImageMagick 7 and `pip install wand`.
+  Path to a text file with one `lq_path<TAB>hr4x_path<TAB>recipe` per line. Pairs whose LR is listed get thin smooth curves drawn on their 4x HR with a chance of `line_prob`, and a new 2x GT and LR made from it with the degradations their saved LR was made with (`dejpeg`, `dejpeg gg`, `dejpeg128 gg`, `halftone` or `halftone 108`, IllustrationJaNai's denoise LRs; the halftones need `line_halftone_profile` in the train section). Teaches a model to restore the colour of thin lines on degraded LRs too. `PairedImageDataset` at scale 2 only. Needs ImageMagick 7 and `pip install wand`.
 
   Type: str
 ### line_prob
@@ -727,7 +727,7 @@
   Type: float
 ### line_halftone_profile
 
-  Path to `JapanColor2011Coated.icc`, which comes with Photoshop. Needed when the dataset's `line_sources` lists LRs with the recipe `halftone`: their new LRs are made on the GPU as Photoshop's Color Halftone makes them.
+  Path to `JapanColor2011Coated.icc`, which comes with Photoshop. Needed when the dataset's `line_sources` lists LRs with the recipe `halftone` or `halftone 108`: their new LRs are made on the GPU as Photoshop's Color Halftone makes them.
 
   Type: str
 

@@ -29,6 +29,7 @@ from traiNNer.archs.arch_info import (
 from traiNNer.archs.dis2_arch import DIS2
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.degradations import resize_pt
+from traiNNer.data.ijn_degrade import HALFTONES
 from traiNNer.data.transforms import augment_np
 from traiNNer.losses import build_loss
 from traiNNer.losses.adists_loss import ADISTSLoss
@@ -46,6 +47,7 @@ from traiNNer.losses.perceptual_loss import PerceptualLoss
 from traiNNer.losses.resnet_perceptual_loss import ResNetPerceptualLoss
 from traiNNer.metrics import calculate_metric
 from traiNNer.models.base_model import BaseModel, val_dataset_identity
+from traiNNer.ops.photoshop_halftone import HalftoneRecipe
 from traiNNer.utils import get_root_logger, imwrite, tensor2img
 from traiNNer.utils.amp_util import (
     grad_scaler_scale,
@@ -934,7 +936,7 @@ class SRModel(BaseModel):
         """Fill in the LRs of the samples the dataset left to the GPU."""
         assert self.lq is not None
         for i, place in enumerate(places.tolist()):
-            h, w, whole_h, whole_w, at_y, at_x, y, x, *flips = place
+            h, w, kind, whole_h, whole_w, at_y, at_x, y, x, *flips = place
             if not h:
                 continue
             if self.photoshop_halftone is None:
@@ -943,7 +945,12 @@ class SRModel(BaseModel):
                     "needs line_halftone_profile."
                 )
             hr = hrs[i, : h * w * 3].view(h, w, 3).permute(2, 0, 1)
-            lr = self.photoshop_halftone(hr, (whole_h, whole_w), (at_y, at_x))
+            lr = self.photoshop_halftone(
+                hr,
+                (whole_h, whole_w),
+                (at_y, at_x),
+                HalftoneRecipe.random(HALFTONES[kind]),
+            )
             size = self.lq.shape[-2:]
             if flips[2]:
                 size = size[::-1]

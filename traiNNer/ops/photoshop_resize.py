@@ -1,3 +1,5 @@
+from functools import lru_cache
+
 import numpy as np
 import torch
 from torch import Tensor
@@ -30,6 +32,42 @@ def _box(x: Tensor, m: int, n: int, i0: int, k0: int, k1: int) -> Tensor:
     return torch.cat(parts, -2) if x.ndim > 1 else parts[0]
 
 
+@lru_cache(64)
+def _weights(
+    m: int,
+    mode: str,
+    n: int,
+    i0: int,
+    k0: int,
+    k1: int,
+    size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[list[Tensor], list[Tensor]]:
+    """Per tap, which of the ``size`` input pixels each output pixel reads, and their weights."""
+    s = min(m / n, 1.0)
+    pos = (torch.arange(k0, k1, device=device, dtype=torch.float64) + 0.5) * n / m
+    pos = torch.floor((pos - 0.5) * 128 + 0.5) / 128
+    if mode == "bilinear":
+        c, width = 0.0, 1.0
+    elif mode == "bicubic":
+        c, width = 0.75, 2 / s
+    elif mode == "bicubic_smoother":
+        c, width = 1.125 - 0.5 * s, 2 * 1.15 / s
+    elif mode == "bicubic_sharper":
+        c, width = 2.6 - 1.6 * s, 2 * 1.05 / s
+    else:
+        raise ValueError(f"unknown Photoshop filter: {mode}")
+    taps = 2 * int(width + 1) + 1
+    first = pos.floor().long() - taps // 2
+    idx = first[:, None] + torch.arange(taps, device=device)
+    d = pos[:, None] - idx
+    w = (1 - d.abs()).clamp(min=0) if mode == "bilinear" else _cubic(d * 2 / width, c)
+    w = (w / w.sum(1, keepdim=True)).to(dtype)
+    idx = (idx.clamp(0, n - 1) - i0).clamp(0, size - 1)
+    return list(idx.T.contiguous()), list(w.T.contiguous())
+
+
 def resize_last(
     x: Tensor, m: int, mode: str, n: int = 0, i0: int = 0, k0: int = 0, k1: int = 0
 ) -> Tensor:
@@ -45,29 +83,10 @@ def resize_last(
         a, b = max(0, 4 * k0 - 12), min(4 * m, 4 * k1 + 12)
         x = _box(x, 4 * m, n, i0, a, b)
         n, i0 = 4 * m, a
-    s = min(m / n, 1.0)
-    pos = (torch.arange(k0, k1, device=x.device, dtype=torch.float64) + 0.5) * n / m
-    pos = torch.floor((pos - 0.5) * 128 + 0.5) / 128
-    if mode == "bilinear":
-        c, width = 0.0, 1.0
-    elif mode == "bicubic":
-        c, width = 0.75, 2 / s
-    elif mode == "bicubic_smoother":
-        c, width = 1.125 - 0.5 * s, 2 * 1.15 / s
-    elif mode == "bicubic_sharper":
-        c, width = 2.6 - 1.6 * s, 2 * 1.05 / s
-    else:
-        raise ValueError(f"unknown Photoshop filter: {mode}")
-    taps = 2 * int(width + 1) + 1
-    first = pos.floor().long() - taps // 2
-    idx = first[:, None] + torch.arange(taps, device=x.device)
-    d = pos[:, None] - idx
-    w = (1 - d.abs()).clamp(min=0) if mode == "bilinear" else _cubic(d * 2 / width, c)
-    w = (w / w.sum(1, keepdim=True)).to(x.dtype)
-    idx = (idx.clamp(0, n - 1) - i0).clamp(0, x.shape[-1] - 1)
+    idx, w = _weights(m, mode, n, i0, k0, k1, x.shape[-1], x.device, x.dtype)
     out = torch.zeros(*x.shape[:-1], k1 - k0, device=x.device, dtype=x.dtype)
-    for t in range(taps):
-        out += x[..., idx[:, t]] * w[:, t]
+    for i, v in zip(idx, w, strict=True):
+        out.addcmul_(x.index_select(-1, i), v)
     return _round8(out)
 
 
