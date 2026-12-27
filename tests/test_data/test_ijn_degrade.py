@@ -14,6 +14,11 @@ pyvips = pytest.importorskip("pyvips")
 from traiNNer.data.ijn_degrade import RECIPES, LinedPairs, degrade, target2x  # noqa: E402
 from traiNNer.data.paired_image_dataset import PairedImageDataset  # noqa: E402
 from traiNNer.models.sr_model import SRModel  # noqa: E402
+from traiNNer.ops.photoshop_halftone import (  # noqa: E402
+    HalftoneRecipe,
+    PhotoshopHalftone,
+    _stamps,
+)
 from traiNNer.utils.redux_options import DatasetOptions  # noqa: E402
 
 
@@ -187,3 +192,20 @@ def test_halftones_need_the_profile() -> None:
     place = torch.ones(1, 12, dtype=torch.long)
     with pytest.raises(ValueError, match="line_halftone_profile"):
         SRModel._make_halftones(model, torch.zeros(1, 48), place)  # type: ignore # noqa: SLF001
+
+
+@pytest.mark.parametrize("whole", [(3267, 1063), (1080, 1920)])
+def test_halftone_crops_match_the_whole_image(whole: tuple[int, int]) -> None:
+    """Also for tall LRs, which are larger than the smallest first resize."""
+    halftone = PhotoshopHalftone.__new__(PhotoshopHalftone)
+    halftone.device = torch.device("cpu")
+    grey = torch.arange(1 << 24, dtype=torch.int32) >> 16
+    halftone.table = (255 - grey).byte()[:, None].repeat(1, 4)
+    halftone.stamps = _stamps()
+    y0, x0, w = 1632 if whole[0] > 3000 else 528, 352, 352
+    hr = torch.from_numpy(smooth_image(w * 4, whole[1] * 4)).permute(2, 0, 1)
+    recipe = HalftoneRecipe(0.2315, "bicubic", "bicubic_smoother", 0)
+    wide = halftone.ink(hr, whole, (y0, 0), recipe)
+    crop = halftone.ink(hr[..., x0 * 4 : (x0 + w) * 4], whole, (y0, x0), recipe)
+    a, b = (x[:, 17:-17] for x in (wide[..., x0 : x0 + w], crop))
+    assert torch.equal(a[..., 17:-17], b[..., 17:-17])
