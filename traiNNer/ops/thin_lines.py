@@ -27,7 +27,7 @@ class ThinLines(nn.Module):
 
     Photos have few thin coloured lines, and some networks then learn poorly to restore the colour of
     such lines from half resolution chroma. Per picked sample: 1 to 3 groups of 3 to 10 nearly parallel
-    curves, a colour, a width and a spacing per group. Some samples (`flat_prob`) get a patch of flat
+    curves, a colour, a width and a spacing (4 to 16 GT px at scale 2) per group. Some samples (`flat_prob`) get a patch of flat
     colour behind the lines. The lines are antialiased, 1.5 to 7 GT px wide at scale 2 (scaled along with
     `scale`), taper towards their ends and have edges 1.4 to 2.9 px wide, as clean digital drawings do.
 
@@ -55,12 +55,12 @@ class ThinLines(nn.Module):
         size = torch.tensor([h, w], dtype=torch.float32).to(dev, non_blocking=True)
         ctrl = u(-0.15, 1.15, 1, 4, 2) * size
         angle = u(0, 2 * torch.pi, 1)
-        spacing = u(4, 16, 1) * px
+        # as many groups from 4 to 8 px apart as from 8 to 16: closely packed lines are the hard ones
+        spacing = 4 * 2 ** u(0, 2, 1) * px
         step = torch.stack((angle.sin(), angle.cos()), -1) * spacing[..., None]
         order = torch.arange(CURVES, device=dev).view(1, -1, 1) - CURVES / 2
-        wobble = (
-            torch.randn(n, CURVES, 4, 2, device=dev) * 0.35 * spacing[..., None, None]
-        )
+        wobble = torch.randn(n, CURVES, 4, 2, device=dev) * u(0, 0.35, 1, 1, 1)
+        wobble = wobble * spacing[..., None, None]
         ctrl = ctrl + (order * step)[:, :, None] + wobble
         # points at most about 0.5 px apart: a cubic is no longer than its control polygon
         count = min(int(2.2 * (h + w)), 2400)
@@ -68,7 +68,9 @@ class ThinLines(nn.Module):
         s = 1 - t
         basis = torch.stack((s**3, 3 * s**2 * t, 3 * s * t**2, t**3), 0)
         pts = torch.einsum("nckd,kp->ncpd", ctrl, basis)
-        radius = u(0.75, MAX_RADIUS, 1, 1) * px
+        # at most 60% of the spacing, or a tight group would become one blob
+        widest = (0.3 * spacing[..., None] / px).clamp_max(MAX_RADIUS)
+        radius = (0.75 + u(0, 1, 1, 1) * (widest - 0.75)) * px
         taper = 1 - u(0, 0.7, CURVES, 1) * (2 * t - 1).abs() ** u(2, 8, CURVES, 1)
         radius = radius * taper
         used = torch.arange(CURVES, device=dev).view(1, -1, 1) < torch.randint(
