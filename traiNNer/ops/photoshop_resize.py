@@ -16,27 +16,38 @@ def _round8(x: Tensor) -> Tensor:
     return (x.clamp(0, 1) * 255 + 0.5).floor() / 255
 
 
-def _box(x: Tensor, m: int) -> Tensor:
+def _box(x: Tensor, m: int, n: int, i0: int, k0: int, k1: int) -> Tensor:
     """Average along the last dim, with block edges rounded down to whole pixels."""
-    n = x.shape[-1]
     # on the CPU, as GPUs divide by multiplying with 1 / m, which moves some whole-number edges
-    edge = torch.from_numpy((np.arange(m + 1) / m * n).astype(np.int64)).to(x.device)
-    total = torch.nn.functional.pad(x.double().cumsum(-1), (1, 0))[..., edge]
-    return _round8((total.diff(dim=-1) / edge.diff()).to(x.dtype))
+    edge = (np.arange(k0, k1 + 1) / m * n).astype(np.int64) - i0
+    if edge[0] < 0 or edge[-1] > x.shape[-1]:
+        raise ValueError("the crop does not hold all pixels its output needs")
+    e = torch.from_numpy(edge).to(x.device)
+    parts = []
+    for part in x.split(1024, -2) if x.ndim > 1 else [x]:  # float64, so in parts
+        total = torch.nn.functional.pad(part.double().cumsum(-1), (1, 0))[..., e]
+        parts.append(_round8((total.diff(dim=-1) / e.diff()).to(x.dtype)))
+    return torch.cat(parts, -2) if x.ndim > 1 else parts[0]
 
 
-def _resize_last(x: Tensor, m: int, mode: str) -> Tensor:
-    n = x.shape[-1]
+def resize_last(
+    x: Tensor, m: int, mode: str, n: int = 0, i0: int = 0, k0: int = 0, k1: int = 0
+) -> Tensor:
+    """Resize the last dim to ``m``. For a crop, ``n`` is the whole image's size, ``i0`` where ``x``
+    starts in it and ``k0`` to ``k1`` the part of the output to make."""
+    n = n or x.shape[-1]
+    k1 = k1 or m
     if m == n:
-        return x
+        return x[..., k0 - i0 : k1 - i0]
     if mode == "bilinear" and m < n / 2:
-        return _box(x, m)
+        return _box(x, m, n, i0, k0, k1)
     if mode != "bilinear" and m < n / 4:
-        x = _box(x, 4 * m)
-        n = 4 * m
+        a, b = max(0, 4 * k0 - 12), min(4 * m, 4 * k1 + 12)
+        x = _box(x, 4 * m, n, i0, a, b)
+        n, i0 = 4 * m, a
     s = min(m / n, 1.0)
-    pos = (torch.arange(m, device=x.device, dtype=torch.float64) + 0.5) * n / m - 0.5
-    pos = torch.floor(pos * 128 + 0.5) / 128
+    pos = (torch.arange(k0, k1, device=x.device, dtype=torch.float64) + 0.5) * n / m
+    pos = torch.floor((pos - 0.5) * 128 + 0.5) / 128
     if mode == "bilinear":
         c, width = 0.0, 1.0
     elif mode == "bicubic":
@@ -53,9 +64,10 @@ def _resize_last(x: Tensor, m: int, mode: str) -> Tensor:
     d = pos[:, None] - idx
     w = (1 - d.abs()).clamp(min=0) if mode == "bilinear" else _cubic(d * 2 / width, c)
     w = (w / w.sum(1, keepdim=True)).to(x.dtype)
-    out = torch.zeros(*x.shape[:-1], m, device=x.device, dtype=x.dtype)
+    idx = (idx.clamp(0, n - 1) - i0).clamp(0, x.shape[-1] - 1)
+    out = torch.zeros(*x.shape[:-1], k1 - k0, device=x.device, dtype=x.dtype)
     for t in range(taps):
-        out += x[..., idx[:, t].clamp(0, n - 1)] * w[:, t]
+        out += x[..., idx[:, t]] * w[:, t]
     return _round8(out)
 
 
@@ -65,5 +77,5 @@ def photoshop_resize(x: Tensor, size: tuple[int, int], mode: str) -> Tensor:
     Measured on Photoshop 25.3: columns first, then rows, rounded and clipped to 8 bits after every
     step. Photoshop's "automatic" is bicubic_sharper when shrinking.
     """
-    x = _resize_last(x, size[1], mode)
-    return _resize_last(x.transpose(-1, -2), size[0], mode).transpose(-1, -2)
+    x = resize_last(x, size[1], mode)
+    return resize_last(x.transpose(-1, -2), size[0], mode).transpose(-1, -2)

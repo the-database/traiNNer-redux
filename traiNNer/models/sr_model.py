@@ -8,6 +8,7 @@ from os import path as osp
 from typing import Any, cast
 
 import cv2
+import numpy as np
 import torch
 from ema_pytorch import EMA
 from torch import Tensor, nn
@@ -28,6 +29,7 @@ from traiNNer.archs.arch_info import (
 from traiNNer.archs.dis2_arch import DIS2
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.degradations import resize_pt
+from traiNNer.data.transforms import augment_np
 from traiNNer.losses import build_loss
 from traiNNer.losses.adists_loss import ADISTSLoss
 from traiNNer.losses.basic_loss import HSLuvLoss
@@ -928,6 +930,31 @@ class SRModel(BaseModel):
                 "SCHEDULEFREE" in train_opt.optim_d["type"].upper()
             )
 
+    def _make_halftones(self, hrs: Tensor, places: Tensor) -> None:
+        """Fill in the LRs of the samples the dataset left to the GPU."""
+        assert self.lq is not None
+        for i, place in enumerate(places.tolist()):
+            h, w, whole_h, whole_w, at_y, at_x, y, x, *flips = place
+            if not h:
+                continue
+            if self.photoshop_halftone is None:
+                raise ValueError(
+                    "The dataset's line_sources lists halftone LRs, so the train section "
+                    "needs line_halftone_profile."
+                )
+            hr = hrs[i, : h * w * 3].view(h, w, 3).permute(2, 0, 1)
+            lr = self.photoshop_halftone(hr, (whole_h, whole_w), (at_y, at_x))
+            size = self.lq.shape[-2:]
+            if flips[2]:
+                size = size[::-1]
+            lr = augment_np(
+                lr[y : y + size[0], x : x + size[1]],
+                *(bool(f) for f in flips),
+                randomize=False,
+            )
+            lr = torch.from_numpy(np.ascontiguousarray(lr)).permute(2, 0, 1)
+            self.lq[i] = lr.to(self.lq) / 255
+
     def feed_data(self, data: DataFeed) -> None:
         if "lq" not in data:
             # GT-only dataset with per-batch GPU-side LQ synthesis.
@@ -965,6 +992,9 @@ class SRModel(BaseModel):
                 self.gt = teacher_out.clone(memory_format=self.memory_format)
             elif "gt" in data:
                 self.gt = batch_to_device(data["gt"], self.device, self.memory_format)
+
+        if "halftone_place" in data and "halftone_hr" in data:
+            self._make_halftones(data["halftone_hr"], data["halftone_place"])
 
         # Optional recurrent metadata (per-step reset/skip/cut masks, stream slot, scene key)
         if self.is_recurrent:

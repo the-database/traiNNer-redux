@@ -30,6 +30,7 @@ from torch.utils.tensorboard.writer import SummaryWriter
 from traiNNer.metrics.net_cache import metric_net_cache
 from traiNNer.ops.batchaug import MOA_DEBUG_PATH, BatchAugment
 from traiNNer.ops.lq_noise import ChromaSubsample, ColorNoise, RandomHalftone
+from traiNNer.ops.photoshop_halftone import PhotoshopHalftone
 from traiNNer.ops.thin_lines import ThinLines
 from traiNNer.optimizers import build_optimizer
 from traiNNer.schedulers.cosineannealingrestartlr_scheduler import (
@@ -176,6 +177,7 @@ class BaseModel:
         self.lq_chroma = None
         self.thin_lines = None
         self.lq_halftone = None
+        self.photoshop_halftone: PhotoshopHalftone | None = None
         self.log_dict: dict[str, float | Tensor] = {}
         self.l_g_gan_ema = torch.tensor(0.0, device=self.device)
         self.adaptive_d = False
@@ -1306,6 +1308,10 @@ class BaseModel:
             self.lq_halftone = RandomHalftone(
                 self.opt.train.lq_halftone_prob, self.opt.scale
             ).to(self.device)
+        if self.opt.train.line_halftone_profile is not None:
+            self.photoshop_halftone = PhotoshopHalftone(
+                self.opt.train.line_halftone_profile, self.device
+            )
         if self.opt.train.use_moa:
             self.batch_augment = BatchAugment(self.opt.scale, self.opt.train)
             logger.info(

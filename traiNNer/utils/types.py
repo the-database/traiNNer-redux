@@ -16,6 +16,8 @@ class DataFeed(TypedDict):
     kernel2: NotRequired[Tensor]
     sinc_kernel: NotRequired[Tensor]
     lq_resize_mode: NotRequired[str]
+    halftone_hr: NotRequired[Tensor]
+    halftone_place: NotRequired[Tensor]
 
 
 class TrainingState(TypedDict):

@@ -1,14 +1,19 @@
 import random
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
+import torch
 
 pytest.importorskip("wand.image", exc_type=ImportError)
 pyvips = pytest.importorskip("pyvips")
 
 from traiNNer.data.ijn_degrade import RECIPES, LinedPairs, degrade, target2x  # noqa: E402
+from traiNNer.data.paired_image_dataset import PairedImageDataset  # noqa: E402
+from traiNNer.models.sr_model import SRModel  # noqa: E402
+from traiNNer.utils.redux_options import DatasetOptions  # noqa: E402
 
 
 def smooth_image(h: int, w: int) -> np.ndarray:
@@ -91,3 +96,58 @@ def test_all_codecs_run(recipe: str, monkeypatch: pytest.MonkeyPatch) -> None:
     for codec in set(codecs):
         monkeypatch.setitem(RECIPES, recipe, (scales, (codec,)))
         assert degrade(smooth_image(384, 384), recipe).shape == (96, 96, 3), codec
+
+
+def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
+    """Dataset to model, with a plain shrink in place of the halftone."""
+    hr = smooth_image(704, 1200)
+    paths = {n: str(tmp_path / f"{n}.png") for n in ("hr", "gt", "lq")}
+    cv2.imwrite(paths["hr"], hr)
+    cv2.imwrite(paths["gt"], target2x(hr))
+    cv2.imwrite(paths["lq"], cv2.resize(hr, (300, 176), interpolation=cv2.INTER_AREA))
+    manifest, sources = tmp_path / "m.tsv", tmp_path / "s.tsv"
+    manifest.write_text(f"1\t{paths['lq']}\t{paths['gt']}\n", encoding="utf-8")
+    sources.write_text(f"{paths['lq']}\t{paths['hr']}\thalftone\n", encoding="utf-8")
+    dataset = PairedImageDataset(
+        DatasetOptions(
+            name="t",
+            type="PairedImageDataset",
+            io_backend={"type": "disk"},
+            manifest=str(manifest),
+            line_sources=str(sources),
+            line_prob=1.0,
+            gt_size=128,
+            use_hflip=True,
+            use_rot=True,
+            scale=2,
+            phase="train",
+        )
+    )
+
+    def shrink(
+        crop: torch.Tensor, whole: tuple[int, int], at: tuple[int, int]
+    ) -> np.ndarray:
+        assert whole == (176, 300)
+        assert at[0] % 16 == at[1] % 16 == 0
+        x = crop.permute(1, 2, 0).numpy()
+        size = (x.shape[1] // 4, x.shape[0] // 4)
+        return cv2.resize(x, size, interpolation=cv2.INTER_AREA)
+
+    random.seed(0)
+    flips = set()
+    for _ in range(24):
+        batch = torch.utils.data.default_collate([dataset[0], dataset[0]])
+        model = SimpleNamespace(lq=batch["lq"].float(), photoshop_halftone=shrink)
+        SRModel._make_halftones(model, batch["halftone_hr"], batch["halftone_place"])  # type: ignore # noqa: SLF001
+        flips |= {tuple(p[-3:]) for p in batch["halftone_place"].tolist()}
+        gt = batch["gt"].float() / (255 if batch["gt"].dtype == torch.uint8 else 1)
+        small = torch.nn.functional.avg_pool2d(gt, 2)
+        assert (model.lq - small).abs().mean() < 0.02
+    assert len(flips) == 8
+
+
+def test_halftones_need_the_profile() -> None:
+    model = SimpleNamespace(lq=torch.zeros(1, 3, 8, 8), photoshop_halftone=None)
+    place = torch.ones(1, 11, dtype=torch.long)
+    with pytest.raises(ValueError, match="line_halftone_profile"):
+        SRModel._make_halftones(model, torch.zeros(1, 48), place)  # type: ignore # noqa: SLF001

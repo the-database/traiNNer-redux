@@ -269,6 +269,10 @@ def target2x(hr: np.ndarray) -> np.ndarray:
     return magick_resize(hr, (w // 2, h // 2), "catrom", gaussian=0.5)
 
 
+HALFTONE = "halftone"  # made on the GPU by PhotoshopHalftone, from what LinedPairs.halftone gives
+HALFTONE_MARGIN = 80  # LR px
+
+
 class LinedPairs:
     """Training pairs with thin lines drawn on the 4x HR, before its 2x target and its LR are made.
 
@@ -288,7 +292,7 @@ class LinedPairs:
                 if line.startswith("#") or not line.strip():
                     continue
                 lq, hr, recipe = line.rstrip("\n").split("\t")
-                if recipe not in RECIPES:
+                if recipe not in RECIPES and recipe != HALFTONE:
                     raise ValueError(f"{sources}, line {n}: unknown recipe {recipe}")
                 self.sources[lq] = (hr, recipe)
 
@@ -296,6 +300,55 @@ class LinedPairs:
         """The 4x HR and recipe if this sample gets lines."""
         source = self.sources.get(lq_path)
         return source if source and random.random() < self.prob else None
+
+    def _draw(self, img: np.ndarray) -> np.ndarray:
+        x = torch.from_numpy(img.copy()).permute(2, 0, 1)[None].float() / 255
+        x = self.lines.draw(x)[0].permute(1, 2, 0)
+        return (x * 255).round().byte().numpy()
+
+    @property
+    def has_halftone(self) -> bool:
+        return any(recipe == HALFTONE for _, recipe in self.sources.values())
+
+    @staticmethod
+    def halftone_side(side: int) -> int:
+        """The longest side in LR px of ``halftone``'s HR for crops of ``side``."""
+        return side + 2 * HALFTONE_MARGIN + LinedPairs.GRID - 1
+
+    def halftone(
+        self,
+        hr: pyvips.Image,
+        lq: pyvips.Image,
+        size: tuple[int, int],
+        draw: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, tuple[int, ...]]:
+        """A 2x target, the HR around it to make its halftone LR from (both RGB), and where they are, in LR
+        px: height and width of the whole LR, the HR's y and x, and the crop's y and x in it."""
+        whole = (lq.width, lq.height)
+        if (hr.width, hr.height) != (whole[0] * 4, whole[1] * 4):
+            raise ValueError(f"The HR must be 4x its LR, got {hr.width}x{hr.height}")
+        at = [random.randint(0, w - s) for w, s in zip(whole, size, strict=True)]
+        lo = [max(0, (a - HALFTONE_MARGIN) // self.GRID * self.GRID) for a in at]
+        hi = [
+            min(w, a + s + HALFTONE_MARGIN)
+            for a, s, w in zip(at, size, whole, strict=True)
+        ]
+        big = single_crop_vips(
+            hr, ((hi[0] - lo[0]) * 4, (hi[1] - lo[1]) * 4), lo[0] * 4, lo[1] * 4
+        ).copy()
+        # lines and target only around the crop, as in ``make``
+        x0, y0 = (max(0, a - b - self.MARGIN) for a, b in zip(at, lo, strict=True))
+        near = np.s_[
+            y0 * 4 : (at[1] - lo[1] + size[1] + self.MARGIN) * 4,
+            x0 * 4 : (at[0] - lo[0] + size[0] + self.MARGIN) * 4,
+        ]
+        if draw:
+            big[near] = self._draw(big[near])
+        gt = target2x(big[near][..., ::-1].copy())
+        x, y = at[0] - lo[0], at[1] - lo[1]
+        gx, gy = (x - x0) * 2, (y - y0) * 2
+        gt = gt[gy : gy + size[1] * 2, gx : gx + size[0] * 2, ::-1].copy()
+        return gt, big, (whole[1], whole[0], lo[1], lo[0], y, x)
 
     def make(
         self,
@@ -322,9 +375,7 @@ class LinedPairs:
             hr, ((hi[0] - lo[0]) * 4, (hi[1] - lo[1]) * 4), lo[0] * 4, lo[1] * 4
         )
         if draw:
-            x = torch.from_numpy(big.copy()).permute(2, 0, 1)[None].float() / 255
-            x = self.lines.draw(x)[0].permute(1, 2, 0)
-            big = (x * 255).round().byte().numpy()
+            big = self._draw(big)
         big = big[..., ::-1].copy()
 
         def read() -> np.ndarray:  # only some recipes need the whole LR

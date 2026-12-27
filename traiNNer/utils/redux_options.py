@@ -314,7 +314,7 @@ class DatasetOptions(StrictStruct):
     line_sources: Annotated[
         str | None,
         Meta(
-            description="Path to a text file with one `lq_path<TAB>hr4x_path<TAB>recipe` per line. Pairs whose LR is listed get thin smooth curves drawn on their 4x HR with a chance of `line_prob`, and a new 2x GT and LR made from it with the degradations their saved LR was made with (`dejpeg`, `dejpeg gg` or `dejpeg128 gg`, IllustrationJaNai's denoise LRs). Teaches a model to restore the colour of thin lines on degraded LRs too. `PairedImageDataset` at scale 2 only. Needs ImageMagick 7 and `pip install wand`."
+            description="Path to a text file with one `lq_path<TAB>hr4x_path<TAB>recipe` per line. Pairs whose LR is listed get thin smooth curves drawn on their 4x HR with a chance of `line_prob`, and a new 2x GT and LR made from it with the degradations their saved LR was made with (`dejpeg`, `dejpeg gg`, `dejpeg128 gg` or `halftone`, IllustrationJaNai's denoise LRs; `halftone` needs `line_halftone_profile` in the train section). Teaches a model to restore the colour of thin lines on degraded LRs too. `PairedImageDataset` at scale 2 only. Needs ImageMagick 7 and `pip install wand`."
         ),
     ] = None
     line_prob: Annotated[
@@ -650,6 +650,13 @@ class TrainOptions(StrictStruct):
             description="Chance for each LQ training image to be replaced with a downscaled CMYK halftone of its GT, made on the fly with random dot spacing, screen angle, resizing and JPEG quality. Gives a dataset of offline halftone LQs patterns that never repeat. Applied before `lq_noise_prob`. 0 turns it off."
         ),
     ] = 0
+
+    line_halftone_profile: Annotated[
+        str | None,
+        Meta(
+            description="Path to `JapanColor2011Coated.icc`, which comes with Photoshop. Needed when the dataset's `line_sources` lists LRs with the recipe `halftone`: their new LRs are made on the GPU as Photoshop's Color Halftone makes them."
+        ),
+    ] = None
 
     eco: EcoOptions = field(default_factory=EcoOptions)
 

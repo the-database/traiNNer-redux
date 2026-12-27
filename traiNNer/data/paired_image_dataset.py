@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 import pyvips
+import torch
 
 from traiNNer.data.base_dataset import BaseDataset
 from traiNNer.data.content_augment import (
@@ -22,7 +23,7 @@ from traiNNer.data.data_util import (
     paired_paths_from_lmdb,
     paired_paths_from_meta_info_file,
 )
-from traiNNer.data.ijn_degrade import LinedPairs
+from traiNNer.data.ijn_degrade import HALFTONE, LinedPairs
 from traiNNer.data.manifest import ManifestPaths, log_manifest, read_manifest
 from traiNNer.data.transforms import (
     augment_np_pair,
@@ -170,6 +171,12 @@ class PairedImageDataset(BaseDataset):
             if opt.scale != 2:
                 raise ValueError(f"line_sources needs scale 2, got {opt.scale}")
             self.lined = LinedPairs(opt.line_sources, opt.line_prob)
+            if self.lined.has_halftone and (
+                self.mean is not None or ContentAugProbs.from_opt(opt).any
+            ):
+                raise ValueError(
+                    "line_sources with halftones can't be used with mean, std or content augmentation"
+                )
 
         if opt.manifest is not None:
             self._init_manifest(opt)
@@ -303,6 +310,8 @@ class PairedImageDataset(BaseDataset):
         vips_img_gt = self._read_image(gt_path)
         vips_img_lq = self._read_image(lq_path)
 
+        halftone: tuple[np.ndarray, tuple[int, ...]] | None = None
+
         # augmentation for training
         if self.opt.phase == "train":
             assert self.opt.gt_size is not None
@@ -325,7 +334,15 @@ class PairedImageDataset(BaseDataset):
                 (gt_patch_h, gt_patch_w) if do_rot90 else (gt_patch_w, gt_patch_h)
             )
             source = self.lined.pick(lq_path) if self.lined else None
-            if self.lined and source:
+            if self.lined and source and source[1] == HALFTONE:
+                size = (crop_size[0] // scale, crop_size[1] // scale)
+                img_gt, halftone_hr, place = self.lined.halftone(
+                    self._read_image(source[0]), vips_img_lq, size
+                )
+                img_lq = np.zeros((size[1], size[0], 3), np.uint8)
+                flips = (int(do_hflip), int(do_vflip), int(do_rot90))
+                halftone = (halftone_hr, (*place, *flips))
+            elif self.lined and source:
                 size = (crop_size[0] // scale, crop_size[1] // scale)
                 img_gt, img_lq = self.lined.make(
                     self._read_image(source[0]), vips_img_lq, source[1], size
@@ -375,12 +392,26 @@ class PairedImageDataset(BaseDataset):
             normalize_(img_lq_tensor, self.mean, self.std)
             normalize_(img_gt_tensor, self.mean, self.std)
 
-        return {
+        out: DataFeed = {
             "lq": img_lq_tensor,
             "gt": img_gt_tensor,
             "lq_path": lq_path,
             "gt_path": gt_path,
         }
+        if self.lined and self.lined.has_halftone:
+            # the model makes these LRs on the GPU; the same size for every sample, so they can be batched
+            assert self.opt.gt_size is not None
+            w, h = (s // scale for s in patch_wh(self.opt.gt_size))
+            side = LinedPairs.halftone_side(w) * LinedPairs.halftone_side(h)
+            hr = np.zeros(side * 16 * 3, np.uint8)
+            place = np.zeros(11, np.int64)
+            if halftone is not None:
+                crop = halftone[0]
+                hr[: crop.size] = crop.ravel()
+                place[:] = (*crop.shape[:2], *halftone[1])
+            out["halftone_hr"] = torch.from_numpy(hr)
+            out["halftone_place"] = torch.from_numpy(place)
+        return out
 
     def __len__(self) -> int:
         return len(self.paths)
