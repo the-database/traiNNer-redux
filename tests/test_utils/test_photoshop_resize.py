@@ -1,6 +1,6 @@
 import pytest
 import torch
-from traiNNer.ops.photoshop_resize import FILTERS, _resize_last, photoshop_resize
+from traiNNer.ops.photoshop_resize import FILTERS, photoshop_resize, resize_last
 
 
 @pytest.mark.parametrize("mode", FILTERS)
@@ -18,11 +18,11 @@ def test_measured_weights() -> None:
     x[48] = 1
     # 1200 -> 300, bicubic: distances of 0.375 and 0.625 output pixels, on a grey so nothing clips
     x = x * 0.5 + 0.25
-    out = (_resize_last(x[None], 300, "bicubic")[0] - 0.25) / 0.5
+    out = (resize_last(x[None], 300, "bicubic")[0] - 0.25) / 0.5
     assert out[12].item() == pytest.approx(0.1874, abs=0.005)
     assert out[11].item() == pytest.approx(0.1064, abs=0.005)
     # below 1/2, bilinear averages whole pixels; edges sometimes lose a pixel to rounding
     x = torch.zeros(1200)
     x[436] = 1
-    out = _resize_last(x[None], 300, "bilinear")[0]
+    out = resize_last(x[None], 300, "bilinear")[0]
     assert out[109].item() == pytest.approx(1 / 3, abs=1 / 255)
