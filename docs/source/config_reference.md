@@ -490,6 +490,11 @@
   Chance for each pair listed in `line_sources` to get lines.
 
   Type: float
+### line_flat_prob
+
+  Share of the pairs with lines that also get a patch of flat colour behind them, which often covers most of the crop.
+
+  Type: float
 ### remake_prob
 
   Chance for each pair listed in `line_sources` that gets no lines to be made anew from its 4x HR all the same, so its LR has new random settings each time. 1 makes every listed pair on the fly.

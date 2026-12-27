@@ -156,6 +156,7 @@ def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
             manifest=str(manifest),
             line_sources=str(sources),
             line_prob=1.0,
+            line_flat_prob=0.25,
             gt_size=128,
             use_hflip=True,
             use_rot=True,
@@ -163,6 +164,8 @@ def test_halftones_line_up_with_their_targets(tmp_path: Path) -> None:
             phase="train",
         )
     )
+
+    assert dataset.lined is not None and dataset.lined.lines.flat_prob == 0.25
 
     def shrink(
         crop: torch.Tensor, whole: tuple[int, int], at: tuple[int, int], recipe: Any

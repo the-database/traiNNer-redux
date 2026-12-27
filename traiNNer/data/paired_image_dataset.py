@@ -170,7 +170,9 @@ class PairedImageDataset(BaseDataset):
         if opt.line_sources is not None and opt.phase == "train":
             if opt.scale != 2:
                 raise ValueError(f"line_sources needs scale 2, got {opt.scale}")
-            self.lined = LinedPairs(opt.line_sources, opt.line_prob, opt.remake_prob)
+            self.lined = LinedPairs(
+                opt.line_sources, opt.line_prob, opt.remake_prob, opt.line_flat_prob
+            )
             if self.lined.has_halftone and (
                 self.mean is not None or ContentAugProbs.from_opt(opt).any
             ):

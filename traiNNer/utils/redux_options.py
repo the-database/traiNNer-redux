@@ -321,6 +321,12 @@ class DatasetOptions(StrictStruct):
         float,
         Meta(description="Chance for each pair listed in `line_sources` to get lines."),
     ] = 0.5
+    line_flat_prob: Annotated[
+        float,
+        Meta(
+            description="Share of the pairs with lines that also get a patch of flat colour behind them, which often covers most of the crop."
+        ),
+    ] = 0.5
     remake_prob: Annotated[
         float,
         Meta(
