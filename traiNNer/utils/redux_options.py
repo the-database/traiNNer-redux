@@ -321,6 +321,12 @@ class DatasetOptions(StrictStruct):
         float,
         Meta(description="Chance for each pair listed in `line_sources` to get lines."),
     ] = 0.5
+    remake_prob: Annotated[
+        float,
+        Meta(
+            description="Chance for each pair listed in `line_sources` that gets no lines to be made anew from its 4x HR all the same, so its LR has new random settings each time. 1 makes every listed pair on the fly."
+        ),
+    ] = 0
     filename_tmpl: Annotated[
         str,
         Meta(

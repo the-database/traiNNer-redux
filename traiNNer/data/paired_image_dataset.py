@@ -170,7 +170,7 @@ class PairedImageDataset(BaseDataset):
         if opt.line_sources is not None and opt.phase == "train":
             if opt.scale != 2:
                 raise ValueError(f"line_sources needs scale 2, got {opt.scale}")
-            self.lined = LinedPairs(opt.line_sources, opt.line_prob)
+            self.lined = LinedPairs(opt.line_sources, opt.line_prob, opt.remake_prob)
             if self.lined.has_halftone and (
                 self.mean is not None or ContentAugProbs.from_opt(opt).any
             ):
@@ -337,7 +337,7 @@ class PairedImageDataset(BaseDataset):
             if self.lined and source and source[1] in HALFTONES:
                 size = (crop_size[0] // scale, crop_size[1] // scale)
                 img_gt, halftone_hr, place = self.lined.halftone(
-                    self._read_image(source[0]), vips_img_lq, size
+                    self._read_image(source[0]), vips_img_lq, size, draw=source[2]
                 )
                 img_lq = np.zeros((size[1], size[0], 3), np.uint8)
                 flips = (int(do_hflip), int(do_vflip), int(do_rot90))
@@ -348,7 +348,11 @@ class PairedImageDataset(BaseDataset):
             elif self.lined and source:
                 size = (crop_size[0] // scale, crop_size[1] // scale)
                 img_gt, img_lq = self.lined.make(
-                    self._read_image(source[0]), vips_img_lq, source[1], size
+                    self._read_image(source[0]),
+                    vips_img_lq,
+                    source[1],
+                    size,
+                    draw=source[2],
                 )
             else:
                 img_gt, img_lq = paired_random_crop_vips(

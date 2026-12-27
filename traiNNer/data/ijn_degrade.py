@@ -278,14 +278,18 @@ class LinedPairs:
     """Training pairs with thin lines drawn on the 4x HR, before its 2x target and its LR are made.
 
     ``sources`` is a text file with one ``lq_path<TAB>hr4x_path<TAB>recipe`` per line, for the LRs whose
-    recipe is known; pairs of other LRs stay as they are.
+    recipe is known; pairs of other LRs stay as they are. ``remake`` is the chance for a listed pair without
+    lines to be made anew too, with new random settings.
     """
 
     MARGIN = 32  # LR px around the crop, more than any of the filters reach
     GRID = 16  # LR px: crops keep the JPEG and chroma grid of the whole image
 
-    def __init__(self, sources: str, prob: float, flat_prob: float = 0.5) -> None:
+    def __init__(
+        self, sources: str, prob: float, remake: float = 0, flat_prob: float = 0.5
+    ) -> None:
         self.prob = prob
+        self.remake = remake
         self.lines = ThinLines(1, 4, flat_prob)
         self.sources: dict[str, tuple[str, str]] = {}
         with open(sources, encoding="utf-8") as f:
@@ -297,10 +301,13 @@ class LinedPairs:
                     raise ValueError(f"{sources}, line {n}: unknown recipe {recipe}")
                 self.sources[lq] = (hr, recipe)
 
-    def pick(self, lq_path: str) -> tuple[str, str] | None:
-        """The 4x HR and recipe if this sample gets lines."""
+    def pick(self, lq_path: str) -> tuple[str, str, bool] | None:
+        """The 4x HR, the recipe and whether to draw lines, if this sample is to be made anew."""
         source = self.sources.get(lq_path)
-        return source if source and random.random() < self.prob else None
+        if source is None:
+            return None
+        draw = random.random() < self.prob
+        return (*source, draw) if draw or random.random() < self.remake else None
 
     def _draw(self, img: np.ndarray) -> np.ndarray:
         x = torch.from_numpy(img.copy()).permute(2, 0, 1)[None].float() / 255

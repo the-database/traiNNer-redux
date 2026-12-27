@@ -30,8 +30,20 @@ def pairs(tmp_path: Path) -> LinedPairs:
 
 
 def test_only_listed_pairs_get_lines(pairs: LinedPairs) -> None:
-    assert pairs.pick("a.png") == ("b.png", "dejpeg")
+    assert pairs.pick("a.png") == ("b.png", "dejpeg", True)
     assert pairs.pick("other.png") is None
+
+
+def test_pairs_without_lines_can_be_made_anew(pairs: LinedPairs) -> None:
+    pairs.prob = 0
+    assert pairs.pick("a.png") is None
+    pairs.remake = 1
+    assert pairs.pick("a.png") == ("b.png", "dejpeg", False)
+    assert pairs.pick("other.png") is None
+    pairs.prob = 0.5
+    picks = [pairs.pick("a.png") for _ in range(200)]
+    assert all(picks)
+    assert 60 < sum(p[2] for p in picks if p) < 140
 
 
 @pytest.mark.parametrize("recipe", list(RECIPES))
