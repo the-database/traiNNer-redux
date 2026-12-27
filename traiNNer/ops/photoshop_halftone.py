@@ -283,7 +283,8 @@ class PhotoshopHalftone:
         recipe: HalftoneRecipe,
     ) -> Tensor:
         """The LR in CMYK (4, h, w), 0 to 1, of an RGB uint8 HR crop (3, 4h, 4w) at (y, x) ``at`` in LR px, of
-        an LR of (height, width) ``whole``. Its outer 12 px are only right at the image's own edges."""
+        an LR of (height, width) ``whole``. Its outer 12 px, or up to 17 for tall LRs,
+        are only right at the image's own edges."""
         lh, lw = whole
         ch, cw = hr.shape[1] // 4, hr.shape[2] // 4
         big_h, big_w = TALL, round(lw * TALL / lh)
@@ -303,7 +304,8 @@ class PhotoshopHalftone:
         ey = span(y0, y0 + ch, lh, big_h, 0)
         ex = span(x0, x0 + cw, lw, big_w, 0)
         # what the second resize can be fed with, a little less than the enlarged crop covers
-        gap = 6
+        ratio = small_h / lh
+        gap = max(6, math.ceil(4.5 / ratio))
         sy = span(y0 + gap * (y0 > 0), y0 + ch - gap * (y0 + ch < lh), lh, small_h, 0)
         sx = span(x0 + gap * (x0 > 0), x0 + cw - gap * (x0 + cw < lw), lw, small_w, 0)
         x = hr.to(self.device).float() / 255
@@ -340,7 +342,9 @@ class PhotoshopHalftone:
             )
 
         out = []
-        ins_y, ins_x = self._inside(y0, ch, lh), self._inside(x0, cw, lw)
+        # what is right after both resizes; more for tall LRs, which the second one enlarges
+        rim = max(12, gap + math.ceil(4 / min(ratio, 1)))
+        ins_y, ins_x = self._inside(y0, ch, lh, rim), self._inside(x0, cw, lw, rim)
         for ink in dots:  # one at a time, for memory
             z = in_parts(ink.T, small_h, recipe.first, big_h, ey[0], *sy)
             z = in_parts(z.T, lw, recipe.second, small_w, sx[0], *ins_x)
@@ -350,13 +354,13 @@ class PhotoshopHalftone:
         edge = [
             v
             for a, n, m in ((x0, cw, lw), (y0, ch, lh))
-            for v in (12 * (a > 0), 12 * (a + n < m))
+            for v in (rim * (a > 0), rim * (a + n < m))
         ]
         return F.pad(torch.stack(out)[None], edge, mode="replicate")[0]
 
     @staticmethod
-    def _inside(a: int, n: int, whole: int) -> tuple[int, int]:
-        return a + 12 * (a > 0), a + n - 12 * (a + n < whole)
+    def _inside(a: int, n: int, whole: int, rim: int) -> tuple[int, int]:
+        return a + rim * (a > 0), a + n - rim * (a + n < whole)
 
     def __call__(
         self,
