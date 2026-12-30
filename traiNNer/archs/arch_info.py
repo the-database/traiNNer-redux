@@ -126,6 +126,7 @@ RVSR_BACKBONES = {
     "fdat_large",
     "fdat_xl",
     "flashrelay",
+    "flashrelay_details",
     "hat_s",
     "hat_m",
     "hat_l",
@@ -1339,6 +1340,13 @@ ALL_ARCHS: list[ArchInfo] = [
         "scales": [2],
         "extras": {
             "use_check": "false  # Selective checkpointing: about 78% less activation VRAM for about 15% more compute."
+        },
+    },
+    {
+        "names": ["FlashRelay_Details"],
+        "scales": [2],
+        "extras": {
+            "use_check": "false  # Checkpointing: much less activation VRAM for more compute."
         },
     },
     {

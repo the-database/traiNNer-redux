@@ -932,6 +932,82 @@ def _run_group(
     return x + _fast_conv2d_nhwc(group.conv, xc)
 
 
+def _run_details_group(
+    group: Any,
+    x: Tensor,
+    check: bool,
+    helpers: Any,
+    fp32_blocks: frozenset[int],
+    fp32_exit: bool,
+    lowp_dtype: torch.dtype,
+    local: Any,
+) -> Tensor:
+    """`DetailsGroup.forward`: the blocks with local branches beside blocks 0, 2 and 4, and an exit that
+    reads every block's output. Without checkpointing each block's residual sum is fused into the next
+    one's LayerNorm, as in `_run_group`."""
+    amp_bound = float(helpers._AMP_BOUND)
+    seed_state: tuple[Tensor, Tensor] | None = None
+    reuse_ids: Tensor | None = None
+    reads: list[Tensor] = []
+    prev_d: Tensor | None = None  # the last block's FFN output (and local detail), not yet added to x
+    for i, blk in enumerate(group.blocks):
+        role = group.iet_roles.get(i, "std")
+        y: Tensor | None = None
+        if prev_d is not None:
+            if i in fp32_blocks:
+                x = x + prev_d
+            else:
+                w1, w_gain1 = _ln_weight_and_gain(blk.norm1)
+                x, y = fops.res_ln128_gain(x, prev_d, w1, blk.norm1.bias, w_gain1, float(blk.norm1.eps))
+            prev_d = None
+            reads.append(x)
+        block_input = x
+        if i in fp32_blocks:
+            if role != "std":
+                x, seed_state, ids = _fp32_iet_block(blk, x, role, seed_state, reuse_ids, check, helpers)
+                reuse_ids = ids
+            else:
+                x = _fp32_bifocal_block(blk, x, check)
+        else:
+            x = x.to(lowp_dtype)
+            if check:
+                if role != "std":
+                    x, seed_state, reuse_ids = _fast_iet_block(blk, x, role, seed_state, reuse_ids, True, helpers)
+                else:
+                    x = _run_selective_ckpt(partial(_fast_bifocal_block, blk, amp_bound=amp_bound, helpers=helpers), x)
+            else:
+                if y is None:
+                    y = _fast_ln128(blk.norm1, x)
+                if role != "std":
+                    x, prev_d, seed_state, reuse_ids = _fast_iet_block_body(
+                        blk, x, y, role, seed_state, reuse_ids, helpers
+                    )
+                else:
+                    x, prev_d = _fast_bifocal_block_body(blk, x, y, amp_bound, helpers)
+        if local is not None and i in (0, 2, 4):
+            if i in fp32_blocks:
+                with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                    detail = local[i // 2](block_input.float())
+            else:
+                detail = local[i // 2](block_input.to(lowp_dtype))
+            if prev_d is None:
+                x = x + detail.to(x.dtype)
+            else:
+                prev_d = prev_d + detail.to(prev_d.dtype)
+        mid = group.mid_conv is not None and i + 1 == group.mid_idx
+        if prev_d is not None and (mid or i + 1 == len(group.blocks)):
+            x, prev_d = x + prev_d, None
+        if prev_d is None:
+            reads.append(x)
+        if mid:
+            x = x.to(lowp_dtype)
+            x = x + _fast_conv2d_nhwc(group.mid_conv, x)
+    if fp32_exit:
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            return group.six([tap.float() for tap in reads], x.float(), use_check=check)
+    return group.six([tap.to(lowp_dtype) for tap in reads], x.to(lowp_dtype), use_check=check)
+
+
 def _run_blocks(blocks: Any, roles: Any, x: Tensor, taps: tuple[int, ...], helpers: Any) -> tuple[Tensor, list[Tensor]]:
     """A chain of blocks without checkpointing, each block's residual sum fused into the next one's LayerNorm
     (as `_run_group`); also the outputs of the blocks in `taps`."""
@@ -1030,7 +1106,8 @@ def stem(model: Any, x: Tensor, helpers: Any) -> tuple[Tensor, dict[str, Any]]:
             feat = xp.float() - model.mean.float()
             full_f = F.gelu(model.stem_full(feat))
             x_full_f = torch.cat((feat, full_f), dim=1)
-            first = model.stem_pack(F.pixel_unshuffle(x_full_f, 2)).to(lowp_dtype)
+            first_f = model.stem_pack(F.pixel_unshuffle(x_full_f, 2))
+            first = first_f.to(lowp_dtype)
             s_state = (
                 model.stem_pack(helpers._pack_origin11_nchw(x_full_f))
                 .permute(0, 2, 3, 1)
@@ -1047,6 +1124,8 @@ def stem(model: Any, x: Tensor, helpers: Any) -> tuple[Tensor, dict[str, Any]]:
     ctx = {"x": x, "h": h, "w": w, "full": full, "s": s_state, "protect": protect, "lowp": lowp_dtype}
     if full_f is not None:
         ctx["full_f"] = full_f
+        if hasattr(model, "plus"):  # details: G0 starts from the FP32 stem
+            ctx["first_f"] = first_f
     return first, ctx
 
 
@@ -1059,22 +1138,30 @@ def trunk(model: Any, first: Tensor, ctx: dict[str, Any], check: bool, helpers: 
     fp32_g0 = getattr(helpers, "_FP32_G0_BLOCKS", frozenset((0, 1, 2))) if protect else frozenset()
     fp32_g5 = getattr(helpers, "_FP32_G5_BLOCKS", frozenset((0,))) if protect else frozenset()
     dev = first.device.type
-    state = first.permute(0, 2, 3, 1).contiguous()
+    state = ctx.get("first_f", first).permute(0, 2, 3, 1).contiguous()
+    plus = getattr(model, "plus", None)
     x_g2: Tensor | None = None
     s_g2: Tensor | None = None
     for g_idx, group in enumerate(model.groups):
-        state = _run_group(
-            group,
-            state,
-            check,
-            helpers,
-            fp32_blocks=fp32_g0 if g_idx == 0 else frozenset(),
-            fp32_conv=(protect and g_idx == 4),
-            lowp_dtype=lowp_dtype if protect else None,
-        )
-        if model.chan_attn is not None:
+        fp32_blocks = fp32_g0 if g_idx == 0 else frozenset()
+        if plus is not None:
+            group_input = state
+            local = plus.local[3 * g_idx : 3 * g_idx + 3] if g_idx < 2 else None
+            state = _run_details_group(group, state, check, helpers, fp32_blocks, g_idx == 4, lowp_dtype, local)
+            state = (state.float() + group_input.float() * plus.group_gain[g_idx]).to(state)
+        else:
+            state = _run_group(
+                group,
+                state,
+                check,
+                helpers,
+                fp32_blocks=fp32_blocks,
+                fp32_conv=(protect and g_idx == 4),
+                lowp_dtype=lowp_dtype if protect else None,
+            )
+        if getattr(model, "chan_attn", None) is not None:
             state = model.chan_attn[g_idx](state)
-        if g_idx == 0 and model.restore is not None:
+        if g_idx == 0 and getattr(model, "restore", None) is not None:
             state = model.restore(state)
         if g_idx == 0:
             s_state = _fast_phase_crossing(model.cross_g0, s_state, state.to(lowp_dtype) if protect else state, helpers)

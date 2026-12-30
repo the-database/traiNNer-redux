@@ -74,6 +74,7 @@ src = ["traiNNer"]
 # Vendored from github.com/Rift73/FlashRelay; kept as upstream ships them.
 extend-exclude = [
     "traiNNer/archs/flashrelay_arch.py",
+    "traiNNer/archs/flashrelay_details_arch.py",
     "traiNNer/ops/flashrelay_accel.py",
     "traiNNer/ops/flashrelay_ops.py",
     "traiNNer/csrc/flashrelay/build.py",
