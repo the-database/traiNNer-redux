@@ -843,6 +843,14 @@ img_range: 1.0
 type: flashrelay
 use_check: false
 ```
+### FlashRelayDetails
+#### flashrelay_details
+
+
+```yaml
+type: flashrelay_details
+use_check: false
+```
 ### FlashRelayFull
 #### flashrelayfull_l
 
