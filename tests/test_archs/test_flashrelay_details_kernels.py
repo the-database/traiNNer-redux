@@ -1,16 +1,25 @@
 """FlashRelay details on the fused training kernels against plain PyTorch, both compared with fp32."""
 
+from collections.abc import Callable
+
 import pytest
 import torch
-from traiNNer.archs.flashrelay_details_arch import flashrelay_details
+from torch import nn
+from traiNNer.archs.flashrelay_details_arch import (
+    flashrelay_denoise_w8,
+    flashrelay_details,
+)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 @pytest.mark.parametrize("size", [(64, 64), (128, 128), (50, 41)])
 @pytest.mark.parametrize("check", [False, True])
-def test_fused_kernels_match_plain_pytorch(size: tuple[int, int], check: bool) -> None:
+@pytest.mark.parametrize("arch", [flashrelay_details, flashrelay_denoise_w8])
+def test_fused_kernels_match_plain_pytorch(
+    arch: Callable[..., nn.Module], size: tuple[int, int], check: bool
+) -> None:
     torch.manual_seed(0)
-    model = flashrelay_details(use_check=check).cuda().train()
+    model = arch(use_check=check).cuda().train()
     if not model._cuda_accel_ready:  # noqa: SLF001
         pytest.skip("the fused kernels aren't built")
     with torch.no_grad():

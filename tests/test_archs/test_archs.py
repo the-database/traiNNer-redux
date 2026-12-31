@@ -128,6 +128,11 @@ EXCLUDE_ARCH_SCALES = {
         {"scale": 3, "extra_arch_params": {}},
         {"scale": 4, "extra_arch_params": {}},
     ],
+    "flashrelay_denoise_w8": [
+        {"scale": 1, "extra_arch_params": {}},
+        {"scale": 3, "extra_arch_params": {}},
+        {"scale": 4, "extra_arch_params": {}},
+    ],
     "docres_base": [
         {"scale": 2, "extra_arch_params": {}},
         {"scale": 3, "extra_arch_params": {}},

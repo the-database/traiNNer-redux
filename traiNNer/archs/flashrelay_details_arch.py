@@ -3,6 +3,7 @@
 Details uses W8 near attention, dense edge-enhanced group exits, six early
 local branches and parallel high-resolution reconstruction.
 Denoise retains the native-lattice contour decoder and its original schema.
+Denoise W8 (upstream 61374ff, `flashrelay_denoise` there) is Details followed by `LumaGuard`.
 Use from_state_dict for automatic revision checks and prepare_for_export on
 an FP32 CPU eval model for a frozen copy. Save raw training weights only.
 """
@@ -633,6 +634,7 @@ def _tile_gather(x: Tensor, ids: Tensor) -> Tensor:
 _SCHEMA_DENOISE = 12
 # Six revision 4: near window, no overlap window or exits, trunk width, RGB phases.
 _DETAILS_SCHEMA = (-6, 4, 8, 0, 0, 128, 12)
+_DENOISE_W8_SCHEMA = (-6, 5, 8, 0, 0, 128, 12)
 _RGB_MEAN = (0.4488, 0.4371, 0.4040)
 _AMP_BOUND = 2.0
 _SQRT_2 = math.sqrt(2.0)
@@ -2561,12 +2563,19 @@ def resolve_checkpoint_schema(
     """Validate `_flashrelay_schema` and return `(family, slow_gains_folded, wn_folded)`."""
     raw = state_dict.get(prefix + "_flashrelay_schema")
     if isinstance(raw, Tensor) and raw.dtype == torch.int32 and raw.ndim == 1:
-        if tuple(raw.tolist()) == _DETAILS_SCHEMA:
+        if tuple(raw.tolist()) in (_DETAILS_SCHEMA, _DENOISE_W8_SCHEMA):
             if any(k.startswith(prefix + "groups.") and ".six.ocab." in k for k in state_dict):
                 raise ValueError("FlashRelay Details W8 cannot load OCAB weights.")
             for name in ("hr_refine.weight", "plus.group_gain", "plus.project.weight", "plus.hr.weight"):
                 if prefix + name not in state_dict:
                     raise ValueError(f"FlashRelay Details is missing reconstruction weight {name}.")
+            if tuple(raw.tolist()) == _DENOISE_W8_SCHEMA:
+                strength = state_dict.get(prefix + "luma_guard.strength")
+                if not isinstance(strength, Tensor) or strength.shape != (2,):
+                    raise ValueError("FlashRelay Denoise W8 requires both luma guard strengths.")
+                return "flashrelay_denoise_w8", False, False
+            if any(k.startswith(prefix + "luma_guard.") for k in state_dict):
+                raise ValueError("FlashRelay Details cannot load Denoise W8 weights.")
             return "flashrelay_details", False, False
         if raw.numel() == 3:
             marker_id, sg_i, wn_i = raw.tolist()
@@ -4777,9 +4786,134 @@ _ACCEL_HELPERS = SimpleNamespace(
 )
 
 
+class LumaGuard(nn.Module):
+    """W8 reconstruction in 8-bit luma units; never mix the two opponent channels.
+
+    The four subpixel residuals are compared at the same PU2 origin. The
+    carrier estimate and the local grain estimate have separate confidences.
+    Both come from the LR image, not from the possibly textured prediction.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.strength = nn.Parameter(torch.zeros(2))
+        for n in (3, 5, 7, 9):
+            taps = torch.tensor([math.comb(n - 1, i) for i in range(n)], dtype=torch.float32)
+            self.register_buffer(f"b{n}", (taps / (1 << (n - 1))).view(1, 1, 1, n), persistent=False)
+
+    @staticmethod
+    def _pad(x: Tensor, r: int) -> Tensor:
+        # REFLECT_101, including narrow crops where reflection_pad2d rejects r.
+        h, w = x.shape[-2:]
+        if min(h, w) > r and not torch.are_deterministic_algorithms_enabled():
+            return F.pad(x, (r, r, r, r), mode="reflect")
+
+        def axis(n: int) -> Tensor:
+            j = torch.arange(-r, n + r, device=x.device).remainder(max(2 * n - 2, 1))
+            return n - 1 - (j - (n - 1)).abs()
+
+        return x.index_select(2, axis(h)).index_select(3, axis(w))
+
+    @classmethod
+    def _binomial(cls, x: Tensor, taps: Tensor, step: int = 1) -> Tensor:
+        # Treat every plane independently. FP32 powers of two are exact here.
+        t = taps.float()
+        a = cls._pad(x, (t.shape[-1] // 2) * step).flatten(0, 1).unsqueeze(1)
+        a = F.conv2d(a, t, dilation=(1, step))
+        return F.conv2d(a, t.transpose(-1, -2), dilation=(step, 1)).reshape_as(x)
+
+    @classmethod
+    def _mean(cls, x: Tensor, k: int) -> Tensor:
+        a = F.avg_pool2d(cls._pad(x, k // 2), (1, k), stride=1)
+        return F.avg_pool2d(a, (k, 1), stride=1)
+
+    @staticmethod
+    def _luma(x: Tensor) -> Tensor:
+        r, g, b = x.float().split(1, dim=1)
+        return (0.299 * r + 0.587 * g + 0.114 * b) * 255.
+
+    def _repetition(self, h: Tensor) -> tuple[Tensor, Tensor]:
+        # Axes and diagonals guard PU2 content. Include off-axis repeats
+        # for the grain check, or rotated dot screens can look random.
+        band = h * torch.rsqrt(1. + h.square() / 81.)
+        x = self._pad(band, 3)
+        height, width = h.shape[-2:]
+
+        def offset(y: int, x0: int) -> Tensor:
+            return x[:, :, 3 + y : 3 + y + height, 3 + x0 : 3 + x0 + width]
+
+        pairs = [band.square()]
+        for r in (2, 3):
+            for i, j in ((r, 0), (0, r), (r, r), (r, -r)):
+                pairs.append(0.5 * band * (offset(i, j) + offset(-i, -j)))
+        for a, b in ((2, 1), (3, 1), (3, 2)):
+            for i, j in ((a, b), (b, a), (-a, b), (b, -a)):
+                pairs.append(0.5 * band * (offset(i, j) + offset(-i, -j)))
+        stats = self._mean(torch.cat(pairs, dim=1), 13)
+        power, corr = stats[:, :1], stats[:, 1:].square()
+        grid = corr[:, :8].mean(1, keepdim=True) / (power + 0.55).square()
+        grain = corr.mean(1, keepdim=True) / (power + 0.23).square()
+        return grid, grain
+
+    def _guidance(self, a: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        # Sobel structure tensor; coherent edges need less intervention.
+        x = self._pad(a, 1)
+        dx = (x[:, :, :, 2:] - x[:, :, :, :-2]) * 0.125
+        dy = (x[:, :, 2:, :] - x[:, :, :-2, :]) * 0.125
+        dx = dx[:, :, 2:] + 2 * dx[:, :, 1:-1] + dx[:, :, :-2]
+        dy = dy[..., 2:] + 2 * dy[..., 1:-1] + dy[..., :-2]
+        h = a - self._binomial(a, self.b3)
+        carrier = self._binomial(h, self.b7, 2)
+        stats = torch.cat((dx.square(), dy.square(), dx * dy, h.square(), carrier.square()), 1)
+        xx, yy, xy, var, power = self._binomial(stats, self.b5).chunk(5, 1)
+        edge = xx + yy
+        direction = ((xx - yy).square() + 4 * xy.square()) / (edge + 2.25).square()
+        # A repeating pattern already in LR is not evidence of a PU2 error.
+        witness = power / (self._binomial(var, self.b5) + 0.18)
+        ink = ((0.98 - 0.96 * witness) / 0.83).clamp(0, 1).square()
+        repeat, detail = self._repetition(h)
+        gate = torch.rsqrt((1 + ((edge + 0.06 * var) / 290).square()) * (1 + 0.8 * direction))
+        gate = gate * ink / (1 + (repeat / 0.115).square())
+        w = ((1 + ((edge + 0.05 * var) / 145).pow(1.5)) * (1 + direction)).reciprocal()
+        # A sparse mark with little surrounding grain should survive.
+        avg_abs, avg_sq = self._mean(torch.cat((h.abs(), h.square()), 1), 7).chunk(2, 1)
+        density = ((avg_abs.square() / (avg_sq + 0.05) - 0.28) / 0.23).clamp(0, 1)
+        # Sobel energy also rises under noise. Discount the noise floor
+        # conservatively, while keeping a penalty for high-energy textures.
+        excess = ((edge - 0.5 * var).clamp_min(0) + 0.13 * var) / (25 + 0.12 * var)
+        grain = density / ((1 + excess.square()) * (1 + 1.35 * direction))
+        grain = grain / (1 + (detail / 0.012).pow(3))
+        return w.square(), gate, grain
+
+    def forward(self, image: Tensor, raw: Tensor, base: Tensor) -> Tensor:
+        with torch.amp.autocast(device_type=image.device.type, enabled=False):
+            w, gate, grain = self._guidance(self._luma(image))
+            y = self._luma(raw)
+            phases = F.pixel_unshuffle(y - self._luma(base), 2)
+            signal = phases - self._binomial(phases.mean(1, keepdim=True), self.b3)
+            w = w * torch.rsqrt(1. + signal.square().mean(1, keepdim=True) / 64.)
+            stats = self._binomial(torch.cat((w, signal * w), 1), self.b9, 2)
+            grid = F.pixel_shuffle(stats[:, 1:] / stats[:, :1].clamp_min(0.1), 2)
+            gate, grain = F.interpolate(
+                torch.cat((gate, grain), 1), scale_factor=2, mode="bilinear", align_corners=False
+            ).chunk(2, 1)
+            phase_gain, grain_gain = self.strength.float().tanh().unbind()
+            clean = y - grid * gate * (1 + 0.125 * phase_gain)
+            blend = grain * (0.84 + 0.16 * grain_gain)
+            clean = clean + blend * (self._binomial(clean, self.b9) - clean)
+            # Bound a shared RGB shift only in the direction of travel. A symmetric
+            # bound leaves the dark half of a grid stuck near black (and vice versa).
+            low = raw.amin(1, keepdim=True)
+            high = 1 - raw.amax(1, keepdim=True)
+            delta = ((clean - y) / 255.).clamp(min=-low, max=high)
+            return raw + torch.where((low > 0) & (high > 0), delta, 0.)
+
+
 class FlashRelayDetails(nn.Module):
     """Unfolded 2x model. SlowGain applies before adding the new branches."""
 
+    _family = "flashrelay_details"
+    _schema = _DETAILS_SCHEMA
     _cuda_accel_ready = False
     arch_version = 1  # flashrelay_accel: the first blocks of G0 and G5 and the high-gain convs run in FP32
 
@@ -4796,8 +4930,9 @@ class FlashRelayDetails(nn.Module):
             f"flashrelay-details-w8-hr59-local6-check{int(self.use_check)}"
         )
         self.register_buffer(
-            "_flashrelay_schema", torch.tensor(_DETAILS_SCHEMA, dtype=torch.int32)
+            "_flashrelay_schema", torch.tensor(self._schema, dtype=torch.int32)
         )
+        self.luma_guard: LumaGuard | None = None
         self.mean: Tensor
         self.register_buffer(
             "mean", torch.tensor(_RGB_MEAN).view(1, 3, 1, 1), persistent=False
@@ -5040,8 +5175,8 @@ class FlashRelayDetails(nn.Module):
     def map_state_dict(self, state_dict: dict[str, Tensor], prefix: str = "") -> dict[str, Tensor]:
         """Use the same version check for traiNNer's key preflight and PyTorch loading."""
         family, _, _ = resolve_checkpoint_schema(state_dict, prefix=prefix)
-        if family != "flashrelay_details":
-            raise ValueError("Expected a FlashRelay Details checkpoint.")
+        if family != self._family:
+            raise ValueError(f"Expected a {self._family} checkpoint.")
         return state_dict
 
     def _load_from_state_dict(self, state_dict, prefix, *args):
@@ -5142,9 +5277,10 @@ class FlashRelayDetails(nn.Module):
             base = F.interpolate(
                 x.float(), scale_factor=self.scale, mode="bicubic", align_corners=False
             )
-        return (
-            hr[:, :3].float() + correction.float() + extra.float() + base.float()
-        ).to(x.dtype)
+        raw = hr[:, :3].float() + correction.float() + extra.float() + base.float()
+        if self.luma_guard is not None:
+            raw = self.luma_guard(x, raw, base)
+        return raw.to(x.dtype)
 
     def _exit_tower(
         self,
@@ -5400,8 +5536,8 @@ class FlashRelayDetails(nn.Module):
         """Load raw W8 Details weights with both high-resolution paths."""
         weights = normalize_state_dict(state_dict)
         family, _, _ = resolve_checkpoint_schema(weights)
-        if family != "flashrelay_details":
-            raise ValueError("Expected a FlashRelay Details checkpoint.")
+        if family != cls._family:
+            raise ValueError(f"Expected a {cls._family} checkpoint.")
         model = cls(scale=scale, use_check=use_check)
         model.load_state_dict(weights, strict=True)
         return model
@@ -5409,7 +5545,7 @@ class FlashRelayDetails(nn.Module):
     @torch.no_grad()
     def prepare_for_export(self) -> FoldedFlashRelayDetails:
         """Return a frozen FP32 copy. Neither weights nor optimizer identities change on self."""
-        if type(self) is not FlashRelayDetails or self.training:
+        if type(self) not in (FlashRelayDetails, FlashRelayDenoiseW8) or self.training:
             raise ValueError("Call prepare_for_export() on an unfused eval model.")
         if any(p.dtype != torch.float32 for p in self.parameters()):
             raise ValueError("Folding requires FP32 parameters.")
@@ -5437,8 +5573,37 @@ class FlashRelayDetails(nn.Module):
             elif isinstance(layer, (GainConv2d, GainLinear, GainLayerNorm32)):
                 layer.weight.mul_(layer.w_gain)
                 layer.__class__ = type(layer).__bases__[0]
-        result.__class__ = FoldedFlashRelayDetails
+        result.__class__ = (
+            FoldedFlashRelayDenoiseW8 if isinstance(self, FlashRelayDenoiseW8) else FoldedFlashRelayDetails
+        )
         return result.eval()
+
+
+class FlashRelayDenoiseW8(FlashRelayDetails):
+    """W8 reconstruction with origin-aware luma and grain control."""
+
+    _family = "flashrelay_denoise_w8"
+    _schema = _DENOISE_W8_SCHEMA
+
+    def __init__(self, scale: int = 2, use_check: bool = False) -> None:
+        super().__init__(scale=scale, use_check=use_check)
+        self.luma_guard = LumaGuard()
+        self.compile_cache_key_tag = f"flashrelay-denoise-w8-guard4-check{int(self.use_check)}"
+
+    @classmethod
+    def from_details(
+        cls, state_dict: Mapping[str, Any], *, scale: int = 2, use_check: bool = False
+    ) -> FlashRelayDenoiseW8:
+        """Initialize from raw W8 Details weights, never from a training state."""
+        weights = normalize_state_dict(state_dict)
+        family, _, _ = resolve_checkpoint_schema(weights)
+        if family != "flashrelay_details":
+            raise ValueError("Denoise transfer requires an unfused W8 Details checkpoint.")
+        model = cls(scale=scale, use_check=use_check)
+        weights["_flashrelay_schema"] = model._flashrelay_schema.detach().clone()
+        weights["luma_guard.strength"] = model.luma_guard.strength.detach().clone()
+        model.load_state_dict(weights, strict=True)
+        return model
 
 
 class FoldedFlashRelayDetails(FlashRelayDetails):
@@ -5455,6 +5620,10 @@ class FoldedFlashRelayDetails(FlashRelayDetails):
         return super().train(False)
 
 
+class FoldedFlashRelayDenoiseW8(FoldedFlashRelayDetails, FlashRelayDenoiseW8):
+    """Frozen W8 Denoise reference, retaining the luma readout."""
+
+
 # ---------------------------------------------------------------------------
 # 9. Public Factories and Optional traiNNer Registration
 # ---------------------------------------------------------------------------
@@ -5463,6 +5632,11 @@ class FoldedFlashRelayDetails(FlashRelayDetails):
 def flashrelay_details(scale: int = 2, use_check: bool = False) -> FlashRelayDetails:
     """FlashRelay Details 2x (W8 bifocal attention and parallel HR reconstruction)."""
     return FlashRelayDetails(scale=scale, use_check=use_check)
+
+
+def flashrelay_denoise_w8(scale: int = 2, use_check: bool = False) -> FlashRelayDenoiseW8:
+    """FlashRelay Denoise W8 2x (Details with an LR-guided luma readout)."""
+    return FlashRelayDenoiseW8(scale=scale, use_check=use_check)
 
 
 def flashrelay_denoise(scale: int = 2, use_check: bool = False) -> FlashRelayDenoise:
@@ -5478,6 +5652,7 @@ except ModuleNotFoundError as error:
 else:
     for _name, _fn in (
         ("flashrelay_details", flashrelay_details),
+        ("flashrelay_denoise_w8", flashrelay_denoise_w8),
     ):
         if not callable(getattr(ARCH_REGISTRY, "_obj_map", {}).get(_name)):
             ARCH_REGISTRY.register(_fn)
