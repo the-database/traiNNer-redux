@@ -842,7 +842,7 @@ img_range: 1.0
 ```yaml
 type: flashrelay
 use_check: false
-direct_chroma: false
+chroma_path: 
 ```
 ### FlashRelayDenoiseW8
 #### flashrelay_denoise_w8
