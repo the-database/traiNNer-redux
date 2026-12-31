@@ -1740,9 +1740,10 @@ class PixelAttention(nn.Module):
 
 class ChromaPath(nn.Module):
     """Free colour residual from the body features: R-G and B-G with zero luma, so it can't put a pattern
-    into the luma. `NativeTransport` can only move or scale colour differences of the LR."""
+    into the luma. `NativeTransport` can only move or scale colour differences of the LR.
+    With `rgb` it writes R, G and B, as upstream Details' `plus.up` does."""
 
-    def __init__(self) -> None:
+    def __init__(self, rgb: bool = False) -> None:
         super().__init__()
         self.up = nn.Sequential(
             nn.Conv2d(128, 32, 3, padding=1),
@@ -1754,11 +1755,15 @@ class ChromaPath(nn.Module):
             PixelAttention(128),
             nn.PixelShuffle(2),
         )
-        self.out = nn.Conv2d(32, 2, 3, padding=1, bias=False)
+        self.rgb = rgb
+        self.out = nn.Conv2d(32, 3 if rgb else 2, 3, padding=1, bias=False)
         nn.init.zeros_(self.out.weight)
 
     def forward(self, body: Tensor, h: int, w: int) -> Tensor:
-        dr, db = self.out(self.up(body))[..., :h, :w].float().unbind(1)
+        x = self.out(self.up(body))[..., :h, :w].float()
+        if self.rgb:
+            return x
+        dr, db = x.unbind(1)
         dg = -0.299 * dr - 0.114 * db
         return torch.stack((dg + dr, dg, dg + db), 1)
 
@@ -2143,8 +2148,8 @@ class FlashRelay(nn.Module):
 
         # Native-lattice reconstruction head (constructed after trunk conditioning)
         self.finish = ContourHead()
-        if chroma_path not in ("", "add", "only"):
-            raise ValueError(f"chroma_path must be '', 'add' or 'only', got {chroma_path!r}")
+        if chroma_path not in ("", "add", "only", "rgb"):
+            raise ValueError(f"chroma_path must be '', 'add', 'only' or 'rgb', got {chroma_path!r}")
         self.chroma_only = chroma_path == "only"  # drop the transport's colour, keep its luma
 
         # Keep both side-to-primary returns and regional ATD gate open on the first backward.
@@ -2154,7 +2159,7 @@ class FlashRelay(nn.Module):
                 proj.weight.mul_(1.0 / 32.0)
             self.atd_g4.gate.fill_(1.0 / 32.0)
         # Last, so that it keeps PyTorch's default initialisation
-        self.chroma = ChromaPath() if chroma_path else None
+        self.chroma = ChromaPath(rgb=chroma_path == "rgb") if chroma_path else None
 
     def _init_trunk_weights(self) -> None:
         _init_linear_and_ln(self)

@@ -12,8 +12,8 @@ def _luma(x: Tensor) -> Tensor:
     return 0.299 * x[:, 0] + 0.587 * x[:, 1] + 0.114 * x[:, 2]
 
 
-@pytest.mark.parametrize("mode", ["add", "only"])
-def test_chroma_path_starts_neutral_and_keeps_luma(mode: str) -> None:
+@pytest.mark.parametrize("mode", ["add", "only", "rgb"])
+def test_chroma_path_starts_neutral(mode: str) -> None:
     torch.manual_seed(0)
     old = FlashRelay().eval()
     new = FlashRelay(chroma_path=mode).eval()
@@ -22,12 +22,13 @@ def test_chroma_path_starts_neutral_and_keeps_luma(mode: str) -> None:
     x = torch.rand(1, 3, 33, 30)
     with torch.inference_mode():
         base = old(x)
-        if mode == "add":
+        if mode != "only":
             torch.testing.assert_close(new(x), base, rtol=0, atol=0)
         assert new.chroma is not None
         torch.nn.init.normal_(new.chroma.out.weight, std=0.1)
         out = new(x)
         folded = copy.deepcopy(new).prepare_for_export()(x)
     assert (out - base).abs().max() > 1e-3
-    torch.testing.assert_close(_luma(out), _luma(base), rtol=0, atol=1e-5)
+    if mode != "rgb":
+        torch.testing.assert_close(_luma(out), _luma(base), rtol=0, atol=1e-5)
     torch.testing.assert_close(folded, out, rtol=0, atol=1e-3)
