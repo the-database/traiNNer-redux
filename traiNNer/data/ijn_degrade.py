@@ -69,6 +69,7 @@ Whole = tuple[Callable[[], np.ndarray], int, int]
 RECIPES = {
     "dejpeg": (SIMPLE, CODECS),
     "dejpeg gg": (SIMPLE, CHROMA),
+    "dejpeg128": (PS_MIXED, CODECS),
     "dejpeg128 gg": (PS_MIXED, CHROMA),
 }
 
