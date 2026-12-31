@@ -1730,7 +1730,7 @@ class _CommandRead(SpectralConv2d):
 class ContourHead(nn.Module):
     """Single native-lattice reconstruction head; attention steers local color transport."""
 
-    def __init__(self) -> None:
+    def __init__(self, direct_chroma: bool = False) -> None:
         super().__init__()
         self.context = AffineConv(128, 32)
         self.sample = NativeTransport()
@@ -1748,6 +1748,11 @@ class ContourHead(nn.Module):
             self.commands.bias.zero_()
             # Both outer apertures start at sigmoid(1).
             self.commands.bias[66:68].fill_(1.0)
+        # Direct R-G and B-G residuals beside the direct luma of `light`. The transport can only move or
+        # scale colour differences of the LR. Zero luma, so it can't put a pattern into the luma.
+        self.tint = AffineConv(64, 2) if direct_chroma else None
+        if self.tint is not None:
+            nn.init.zeros_(self.tint.coeff)
 
     def control_kernel(self) -> tuple[Tensor, Tensor]:
         mod = self.commands
@@ -1782,7 +1787,14 @@ class ContourHead(nn.Module):
         w_eff, bias = self.kernels()
         with torch.autocast(x.device.type, enabled=False):
             q = F.conv2d(x.float(), w_eff.float(), bias.float())
-        return self.sample(z, self.sample.extra_y(rgb, z), q, rgb)
+        detail = self.sample(z, self.sample.extra_y(rgb, z), q, rgb)
+        if self.tint is None:
+            return detail
+        w, b = self.tint.kernel()
+        with torch.autocast(x.device.type, enabled=False):
+            dr, db = F.pixel_shuffle(F.conv2d(x.float(), w.float(), b.float()), 2).unbind(1)
+            dg = -0.299 * dr - 0.114 * db
+            return detail + torch.stack((dg + dr, dg, dg + db), 1)
 
 
 def _apply_bounded_conditioning(
@@ -2003,7 +2015,7 @@ class FlashRelay(nn.Module):
     def compile_cache_key_tag(self) -> str:
         return "flashrelay-" + ("check" if self.use_check else "full")
 
-    def __init__(self, scale: int = 2, use_check: bool = False) -> None:
+    def __init__(self, scale: int = 2, use_check: bool = False, direct_chroma: bool = False) -> None:
         super().__init__()
         if scale != 2:
             raise ValueError("FlashRelay supports scale=2 only")
@@ -2106,7 +2118,7 @@ class FlashRelay(nn.Module):
         self.gain_counts = _apply_bounded_conditioning(self, gain=_SLOW_GAIN, pos_bound=True, scale_weights=True)
 
         # Native-lattice reconstruction head (constructed after trunk conditioning)
-        self.finish = ContourHead()
+        self.finish = ContourHead(direct_chroma)
 
         # Keep both side-to-primary returns and regional ATD gate open on the first backward.
         with torch.no_grad():
@@ -2421,9 +2433,9 @@ class FlashRelay(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def flashrelay(scale: int = 2, use_check: bool = False) -> FlashRelay:
+def flashrelay(scale: int = 2, use_check: bool = False, direct_chroma: bool = False) -> FlashRelay:
     """FlashRelay 2x super-resolution model."""
-    return FlashRelay(scale=scale, use_check=use_check)
+    return FlashRelay(scale=scale, use_check=use_check, direct_chroma=direct_chroma)
 
 
 try:
