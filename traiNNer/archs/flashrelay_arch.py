@@ -1770,12 +1770,13 @@ class ChromaPath(nn.Module):
 
 class TransposeHead(nn.Module):
     """FDAT's "transpose+conv" upsampler from the half-size body: it draws the whole RGB image, with no
-    bicubic under it. The last two layers run in FP32, since bf16 can't hold 8-bit steps near white."""
+    bicubic under it. The last two layers run in FP32, since bf16 can't hold 8-bit steps near white.
+    With `nearest` each transposed conv is a nearest 2x and a 3x3 conv, at the same cost (`NearestConvUp`)."""
 
-    def __init__(self, dim: int = 128) -> None:
+    def __init__(self, dim: int = 128, nearest: bool = False) -> None:
         super().__init__()
-        self.up = nn.ConvTranspose2d(dim, dim, 4, 2, 1)
-        self.to_rgb = nn.ConvTranspose2d(dim, 3, 4, 2, 1)
+        self.up = NearestConvUp(dim, dim) if nearest else nn.ConvTranspose2d(dim, dim, 4, 2, 1)
+        self.to_rgb = NearestConvUp(dim, 3) if nearest else nn.ConvTranspose2d(dim, 3, 4, 2, 1)
         self.out = nn.Conv2d(3, 3, 3, padding=1)
         nn.init.trunc_normal_(self.out.weight, std=0.02)
         nn.init.zeros_(self.out.bias)
@@ -1784,6 +1785,25 @@ class TransposeHead(nn.Module):
         x = F.gelu(self.up(body))
         with torch.autocast(x.device.type, enabled=False):
             return self.out(self.to_rgb(x.to(self.out.weight.dtype)))[..., :h, :w]
+
+
+class NearestConvUp(nn.Module):
+    """Nearest 2x and a 3x3 conv, run as the one 4x4 transposed conv they are equal to. Flat input gives
+    flat output, which a free transposed conv doesn't guarantee."""
+
+    def __init__(self, inputs: int, outputs: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(outputs, inputs, 3, 3))
+        self.bias = nn.Parameter(torch.zeros(outputs))
+        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+
+    def kernel(self) -> Tensor:
+        """The `conv_transpose2d` weight: the flipped 3x3 kernel, summed over each nearest 2x2 cell."""
+        w = self.weight.flip(2, 3).transpose(0, 1)
+        return F.pad(w, (0, 1, 0, 1)) + F.pad(w, (1, 0, 0, 1)) + F.pad(w, (0, 1, 1, 0)) + F.pad(w, (1, 0, 1, 0))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return F.conv_transpose2d(x, self.kernel(), self.bias, stride=2, padding=1)
 
 
 class ContourHead(nn.Module):
@@ -2172,11 +2192,11 @@ class FlashRelay(nn.Module):
         self.gain_counts = _apply_bounded_conditioning(self, gain=_SLOW_GAIN, pos_bound=True, scale_weights=True)
 
         # Native-lattice reconstruction head (constructed after trunk conditioning)
-        if head not in ("contour", "transpose"):
-            raise ValueError(f"head must be 'contour' or 'transpose', got {head!r}")
-        if head == "transpose" and chroma_path:
+        if head not in ("contour", "transpose", "nearest"):
+            raise ValueError(f"head must be 'contour', 'transpose' or 'nearest', got {head!r}")
+        if head != "contour" and chroma_path:
             raise ValueError("chroma_path needs the contour head")
-        self.finish = ContourHead() if head == "contour" else TransposeHead()
+        self.finish = ContourHead() if head == "contour" else TransposeHead(nearest=head == "nearest")
         if chroma_path not in ("", "add", "only", "rgb"):
             raise ValueError(f"chroma_path must be '', 'add', 'only' or 'rgb', got {chroma_path!r}")
         self.chroma_only = chroma_path == "only"  # drop the transport's colour, keep its luma

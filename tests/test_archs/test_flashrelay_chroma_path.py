@@ -4,8 +4,9 @@ import copy
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import Tensor
-from traiNNer.archs.flashrelay_arch import FlashRelay
+from traiNNer.archs.flashrelay_arch import FlashRelay, NearestConvUp
 
 
 def _luma(x: Tensor) -> Tensor:
@@ -63,3 +64,14 @@ def test_transpose_head_draws_the_image_without_a_bicubic() -> None:
     assert empty.abs().max() == 0  # nothing of the input is added to the output
     net.train()
     net(torch.rand(1, 3, 32, 32)).square().mean().backward()
+
+
+def test_nearest_head_is_nearest_and_conv_and_keeps_flat_areas_flat() -> None:
+    up = NearestConvUp(8, 5).double()
+    x = torch.rand(2, 8, 6, 7, dtype=torch.float64)
+    want = F.conv2d(F.interpolate(x, scale_factor=2, mode="nearest"), up.weight, up.bias, padding=1)
+    torch.testing.assert_close(up(x), want)
+    net = FlashRelay(head="nearest")
+    assert sum(p.numel() for p in net.parameters()) < sum(p.numel() for p in FlashRelay(head="transpose").parameters())
+    y = net.finish(torch.rand(1, 128, 1, 1).expand(-1, -1, 12, 12), 48, 48)[..., 8:-8, 8:-8]
+    assert y.shape[1] == 3 and (y - y[..., :1, :1]).abs().max() < 1e-5
