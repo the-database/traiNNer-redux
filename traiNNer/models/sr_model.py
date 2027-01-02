@@ -702,6 +702,8 @@ class SRModel(BaseModel):
                     auto_trial=AutoTrial(period=self.accum_iters) if auto else None,
                     on_graph=self._apply_graph_only_setup,
                     on_eager=self._undo_graph_only_setup,
+                    # with R1/R2, the steps with and without the penalties
+                    min_keys=2 if self.d_r1_weight > 0 or self.d_r2_weight > 0 else 1,
                 )
                 if auto:
                     trial = self.cuda_graph_step.auto_trial

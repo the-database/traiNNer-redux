@@ -289,11 +289,16 @@ class CudaGraphStep:
         auto_trial: AutoTrial | None = None,
         on_graph: Callable[[], bool] | None = None,
         on_eager: Callable[[], None] | None = None,
+        min_keys: int = 1,
     ) -> None:
         self.optimizers = optimizers
         self.scalers = scalers
         self.warmup_steps = warmup_steps
         self.max_graphs = max_graphs
+        # How many kinds of step (keys) to warm up before recording any. Graphs share
+        # one memory pool, but eager steps can't use it, so a kind that still has to
+        # warm up after the first recording needs its memory on top of the pool's.
+        self.min_keys = min_keys
         # use_cuda_graph: auto: compare eager with replay on the first input shapes
         self.auto_trial = auto_trial
         # With auto_trial, graph-only setup (Triton LayerNorm) that the eager timing
@@ -423,7 +428,11 @@ class CudaGraphStep:
             trial.add(full_key, (start, _timing_event()))
             return out
 
-        if self._calls[full_key] <= self.warmup_steps:
+        if self._calls[full_key] <= self.warmup_steps or (
+            not self._graphs
+            and sum(n >= self.warmup_steps for n in self._calls.values())
+            < self.min_keys
+        ):
             return self._run_eager(static_inputs, fn)
 
         try:
