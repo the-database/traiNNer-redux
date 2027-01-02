@@ -4,8 +4,8 @@ import copy
 
 import pytest
 import torch
-import torch.nn.functional as F
 from torch import Tensor
+from torch.nn import functional as F
 from traiNNer.archs.flashrelay_arch import FlashRelay, NearestConvUp
 
 
