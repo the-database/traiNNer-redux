@@ -47,3 +47,19 @@ def test_chroma_detach_keeps_colour_out_of_the_body() -> None:
             assert grad > 0, name
         else:
             assert grad < 1e-6, name
+
+
+def test_transpose_head_draws_the_image_without_a_bicubic() -> None:
+    torch.manual_seed(0)
+    net = FlashRelay(head="transpose").eval()
+    x = torch.rand(1, 3, 33, 30)
+    with torch.inference_mode():
+        out = net(x)
+        folded = copy.deepcopy(net).prepare_for_export()(x)
+        torch.nn.init.zeros_(net.finish.out.weight)
+        empty = net(x)
+    assert out.shape == (1, 3, 66, 60)
+    torch.testing.assert_close(folded, out, rtol=0, atol=1e-3)
+    assert empty.abs().max() == 0  # nothing of the input is added to the output
+    net.train()
+    net(torch.rand(1, 3, 32, 32)).square().mean().backward()

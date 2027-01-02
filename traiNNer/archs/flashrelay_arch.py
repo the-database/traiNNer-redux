@@ -1768,6 +1768,24 @@ class ChromaPath(nn.Module):
         return torch.stack((dg + dr, dg, dg + db), 1)
 
 
+class TransposeHead(nn.Module):
+    """FDAT's "transpose+conv" upsampler from the half-size body: it draws the whole RGB image, with no
+    bicubic under it. The last two layers run in FP32, since bf16 can't hold 8-bit steps near white."""
+
+    def __init__(self, dim: int = 128) -> None:
+        super().__init__()
+        self.up = nn.ConvTranspose2d(dim, dim, 4, 2, 1)
+        self.to_rgb = nn.ConvTranspose2d(dim, 3, 4, 2, 1)
+        self.out = nn.Conv2d(3, 3, 3, padding=1)
+        nn.init.trunc_normal_(self.out.weight, std=0.02)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, body: Tensor, h: int, w: int) -> Tensor:
+        x = F.gelu(self.up(body))
+        with torch.autocast(x.device.type, enabled=False):
+            return self.out(self.to_rgb(x.to(self.out.weight.dtype)))[..., :h, :w]
+
+
 class ContourHead(nn.Module):
     """Single native-lattice reconstruction head; attention steers local color transport."""
 
@@ -2045,7 +2063,12 @@ class FlashRelay(nn.Module):
         return "flashrelay-" + ("check" if self.use_check else "full")
 
     def __init__(
-        self, scale: int = 2, use_check: bool = False, chroma_path: str = "", chroma_detach: bool = False
+        self,
+        scale: int = 2,
+        use_check: bool = False,
+        chroma_path: str = "",
+        chroma_detach: bool = False,
+        head: str = "contour",
     ) -> None:
         super().__init__()
         if scale != 2:
@@ -2149,7 +2172,11 @@ class FlashRelay(nn.Module):
         self.gain_counts = _apply_bounded_conditioning(self, gain=_SLOW_GAIN, pos_bound=True, scale_weights=True)
 
         # Native-lattice reconstruction head (constructed after trunk conditioning)
-        self.finish = ContourHead()
+        if head not in ("contour", "transpose"):
+            raise ValueError(f"head must be 'contour' or 'transpose', got {head!r}")
+        if head == "transpose" and chroma_path:
+            raise ValueError("chroma_path needs the contour head")
+        self.finish = ContourHead() if head == "contour" else TransposeHead()
         if chroma_path not in ("", "add", "only", "rgb"):
             raise ValueError(f"chroma_path must be '', 'add', 'only' or 'rgb', got {chroma_path!r}")
         self.chroma_only = chroma_path == "only"  # drop the transport's colour, keep its luma
@@ -2204,8 +2231,10 @@ class FlashRelay(nn.Module):
         self._check = bool(value)
 
     def _require_coherent_weights(self) -> None:
-        raw = isinstance(self.finish.commands, SpectralConv2d)
-        if self._slow_gains_folded != self._wn_folded or self._slow_gains_folded == raw:
+        folded = self._slow_gains_folded
+        if isinstance(self.finish, ContourHead) and isinstance(self.finish.commands, SpectralConv2d) == folded:
+            raise RuntimeError("Partially folded FlashRelay model. Reload raw weights.")
+        if folded != self._wn_folded:
             raise RuntimeError("Partially folded FlashRelay model. Reload raw weights.")
 
     def _save_to_state_dict(self, destination: dict[str, Any], prefix: str, keep_vars: bool) -> None:
@@ -2460,7 +2489,10 @@ class FlashRelay(nn.Module):
         for blk in () if chained else self.refine:
             assert isinstance(blk, BifocalBlock)
             body = _block(blk, body, fast, grad and self.use_check)
-        detail = self.finish(rms(body).permute(0, 3, 1, 2), full, x)
+        body = rms(body).permute(0, 3, 1, 2)
+        if isinstance(self.finish, TransposeHead):
+            return self.finish(body, h * 2, w * 2).to(x.dtype)
+        detail = self.finish(body, full, x)
         with torch.autocast(x.device.type, enabled=False):
             base = F.interpolate(x.float(), scale_factor=2, mode="bicubic", align_corners=False)
             detail = detail.float()
@@ -2478,10 +2510,16 @@ class FlashRelay(nn.Module):
 
 
 def flashrelay(
-    scale: int = 2, use_check: bool = False, chroma_path: str = "", chroma_detach: bool = False
+    scale: int = 2,
+    use_check: bool = False,
+    chroma_path: str = "",
+    chroma_detach: bool = False,
+    head: str = "contour",
 ) -> FlashRelay:
     """FlashRelay 2x super-resolution model."""
-    return FlashRelay(scale=scale, use_check=use_check, chroma_path=chroma_path, chroma_detach=chroma_detach)
+    return FlashRelay(
+        scale=scale, use_check=use_check, chroma_path=chroma_path, chroma_detach=chroma_detach, head=head
+    )
 
 
 try:

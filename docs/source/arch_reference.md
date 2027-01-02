@@ -844,6 +844,7 @@ type: flashrelay
 use_check: false
 chroma_path: 
 chroma_detach: false
+head: contour
 ```
 ### FlashRelayDenoiseW8
 #### flashrelay_denoise_w8
