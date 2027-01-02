@@ -5,7 +5,7 @@ import copy
 import pytest
 import torch
 from torch import Tensor
-from torch.nn import functional as F
+from torch.nn.functional import conv2d, interpolate
 from traiNNer.archs.flashrelay_arch import FlashRelay, NearestConvUp
 
 
@@ -69,7 +69,7 @@ def test_transpose_head_draws_the_image_without_a_bicubic() -> None:
 def test_nearest_head_is_nearest_and_conv_and_keeps_flat_areas_flat() -> None:
     up = NearestConvUp(8, 5).double()
     x = torch.rand(2, 8, 6, 7, dtype=torch.float64)
-    want = F.conv2d(F.interpolate(x, scale_factor=2, mode="nearest"), up.weight, up.bias, padding=1)
+    want = conv2d(interpolate(x, scale_factor=2, mode="nearest"), up.weight, up.bias, padding=1)
     torch.testing.assert_close(up(x), want)
     net = FlashRelay(head="nearest")
     assert sum(p.numel() for p in net.parameters()) < sum(p.numel() for p in FlashRelay(head="transpose").parameters())
