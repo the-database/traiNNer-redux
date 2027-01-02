@@ -32,3 +32,18 @@ def test_chroma_path_starts_neutral(mode: str) -> None:
     if mode != "rgb":
         torch.testing.assert_close(_luma(out), _luma(base), rtol=0, atol=1e-5)
     torch.testing.assert_close(folded, out, rtol=0, atol=1e-3)
+
+
+def test_chroma_detach_keeps_colour_out_of_the_body() -> None:
+    torch.manual_seed(0)
+    net = FlashRelay(chroma_path="only", chroma_detach=True)
+    assert net.chroma is not None
+    torch.nn.init.normal_(net.chroma.out.weight, std=0.01)
+    out = net(torch.rand(1, 3, 32, 32)).float()
+    (out - _luma(out)[:, None]).square().mean().backward()  # colour only
+    for name, p in net.named_parameters():
+        grad = 0.0 if p.grad is None else p.grad.abs().max().item()
+        if name.startswith("chroma."):
+            assert grad > 0, name
+        else:
+            assert grad < 1e-6, name

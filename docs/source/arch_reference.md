@@ -843,6 +843,7 @@ img_range: 1.0
 type: flashrelay
 use_check: false
 chroma_path: 
+chroma_detach: false
 ```
 ### FlashRelayDenoiseW8
 #### flashrelay_denoise_w8

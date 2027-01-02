@@ -2044,7 +2044,9 @@ class FlashRelay(nn.Module):
     def compile_cache_key_tag(self) -> str:
         return "flashrelay-" + ("check" if self.use_check else "full")
 
-    def __init__(self, scale: int = 2, use_check: bool = False, chroma_path: str = "") -> None:
+    def __init__(
+        self, scale: int = 2, use_check: bool = False, chroma_path: str = "", chroma_detach: bool = False
+    ) -> None:
         super().__init__()
         if scale != 2:
             raise ValueError("FlashRelay supports scale=2 only")
@@ -2151,6 +2153,7 @@ class FlashRelay(nn.Module):
         if chroma_path not in ("", "add", "only", "rgb"):
             raise ValueError(f"chroma_path must be '', 'add', 'only' or 'rgb', got {chroma_path!r}")
         self.chroma_only = chroma_path == "only"  # drop the transport's colour, keep its luma
+        self.chroma_detach = chroma_detach  # the colour path learns, but doesn't train the body
 
         # Keep both side-to-primary returns and regional ATD gate open on the first backward.
         with torch.no_grad():
@@ -2449,7 +2452,7 @@ class FlashRelay(nn.Module):
             else _rms_cond_nhwc
         )
         body = self.conv_after(rms(g).permute(0, 3, 1, 2)) + first
-        colour = None if self.chroma is None else self.chroma(body, h * 2, w * 2)
+        colour = None if self.chroma is None else self.chroma(body.detach() if self.chroma_detach else body, h * 2, w * 2)
         body = body.permute(0, 2, 3, 1).contiguous()
         chained = fast and not (grad and self.use_check) and _CUDA_ACCEL is not None
         if chained:
@@ -2474,9 +2477,11 @@ class FlashRelay(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def flashrelay(scale: int = 2, use_check: bool = False, chroma_path: str = "") -> FlashRelay:
+def flashrelay(
+    scale: int = 2, use_check: bool = False, chroma_path: str = "", chroma_detach: bool = False
+) -> FlashRelay:
     """FlashRelay 2x super-resolution model."""
-    return FlashRelay(scale=scale, use_check=use_check, chroma_path=chroma_path)
+    return FlashRelay(scale=scale, use_check=use_check, chroma_path=chroma_path, chroma_detach=chroma_detach)
 
 
 try:
